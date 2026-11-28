@@ -287,7 +287,7 @@ function Boot.checkLibrary()
     end
     return false
 end
-bootMark("boot", PL3BootT, 1, 7)
+bootMark("boot", PL3BootT, 1, 8)
 
 PL3BootT = PL3BootClock()
 do
@@ -351,8 +351,14 @@ do
             Pages.first[plTab] = Pages.first[plTab] or { key = key, page = Pages.pages[key] }
         end
     end
+
+    local enemies = Pages.pages["ESP/Enemies"]
+    if Aster.Scene and enemies then
+        local ok, card = pcall(enemies.Card, enemies, { name = "preview", id = "espv", side = "right" })
+        if ok then Pages.espCard = card end
+    end
 end
-bootMark("menu", PL3BootT, 2, 7)
+bootMark("menu", PL3BootT, 2, 8)
 
 PL3BootT = PL3BootClock()
 do
@@ -919,7 +925,7 @@ do
     Shim.ThemeManager, Shim.SaveManager = ThemeManager, SaveManager
     Shim.fastFlag, Shim.stats, Shim.opaque, Shim.plain = fastFlag, stats, OPAQUE, plain
 end
-bootMark("shim", PL3BootT, 3, 7)
+bootMark("shim", PL3BootT, 3, 8)
 
 PL3BootT = PL3BootClock()
 do
@@ -1034,7 +1040,14 @@ do
         local target = Store and Store.cfgName(name) or ""
         local saved = false
         if applied > 0 and target ~= "" and not Store.exists(target) then saved = (Store.save(target)) == true end
-        return applied, skipped, saved
+        local why
+        if not saved then
+            if applied == 0 then why = "nothing was applied"
+            elseif target == "" then why = "no usable config name"
+            elseif Store.exists(target) then why = "a config of that name exists"
+            else why = "could not save" end
+        end
+        return applied, skipped, saved, why
     end
 
     function Import.all()
@@ -1082,11 +1095,11 @@ do
         local pick = card:Dropdown({ name = "Old config", options = names, default = names[1], save = false })
         card:Button({ name = "Import", callback = function()
             local name = pick.Value
-            local applied, skipped, saved = Import.load(name)
+            local applied, skipped, saved, why = Import.load(name)
             if applied == nil then
                 Util.notify("could not read " .. tostring(name), "warn")
             else
-                Util.notify(tostring(name) .. ": " .. applied .. " settings applied, " .. skipped .. " skipped" .. (saved and ", saved as a config" or ", a config of that name exists"), "ok")
+                Util.notify(tostring(name) .. ": " .. applied .. " settings applied, " .. skipped .. " skipped" .. (saved and ", saved as a config" or ", not saved: " .. tostring(why)), "ok")
             end
         end })
         return card
@@ -1094,7 +1107,7 @@ do
 
     Shim.Import = Import
 end
-bootMark("import", PL3BootT, 4, 7)
+bootMark("import", PL3BootT, 4, 8)
 
 PL3BootT = PL3BootClock()
 do
@@ -1797,7 +1810,91 @@ do
         return ui
     end
 end
-bootMark("avatar_page", PL3BootT, 5, 7)
+bootMark("avatar_page", PL3BootT, 5, 8)
+
+PL3BootT = PL3BootClock()
+do
+    local ENEMY = "esp_enemy_"
+    local WEAPON = "M9"
+
+    function Shim.buildEspPreview()
+        local Scene, card = Aster.Scene, Pages.espCard
+        if not (Scene and card) then return nil end
+        local flag = Shim.fastFlag
+        local hp = 62
+
+        local function on(name)
+            return flag(ENEMY .. name, false) == true
+        end
+        local function hue(name)
+            return flag(ENEMY .. name)
+        end
+        local function opacity(name)
+            local el = Aster.Elements[ENEMY .. name]
+            if el and el.Kind == "color" and type(el.Alpha) == "function" then return el:Alpha() end
+            return 1
+        end
+        local function cased(text)
+            local mode = flag("esp_case", "Normal")
+            if mode == "lower" then return string.lower(text) end
+            if mode == "UPPER" then return string.upper(text) end
+            return text
+        end
+
+        local function espCfg()
+            return {
+                box = on("box") and (flag("esp_box_style", "Corners") == "Full" and "full" or "corner") or false,
+                boxColor = hue("box_color"), outline = flag("esp_outline", true) ~= false,
+                fill = on("fill"), fillColor = hue("fill_color"), fillAlpha = opacity("fill_color"),
+                health = on("hp"), hp = hp, maxHp = 100, healthMode = "gradient", healthSide = string.lower(flag("esp_hp_side", "Left")),
+                low = hue("hp_low"), mid = flag("esp_hp_mid"), high = hue("hp_full"), healthNumber = on("hp_num"),
+                name = on("name") and "display" or false, nameColor = hue("name_color"), display = cased("Dummy"), user = cased("dummy"), nameSize = flag("esp_text", 13),
+                skeleton = on("skeleton"), skeletonColor = hue("skeleton_color"), skeletonThickness = flag("esp_skel_thick", 1),
+                skeletonOutline = flag("esp_skel_outline", true) ~= false, joints = flag("esp_skel_joints", false) == true,
+                weapon = on("weapon") and WEAPON or false, weaponColor = hue("weapon_color"),
+                distance = on("show_dist"), distanceColor = hue("show_dist_color"),
+                flags = on("state") and { "Hostile", "Tased" } or {}, flagColor = hue("state_color"), flagColors = false,
+                tracer = on("tracer"),
+            }
+        end
+        local function chamsCfg(wall)
+            return {
+                enabled = on("chams"), walls = flag("cham_mode", "Through walls") ~= "Visible only", round = flag("cham_round_head", true) ~= false,
+                grow = flag("cham_grow", 0.1), visColor = hue("cham_vis"), visAlpha = opacity("cham_vis"), occColor = hue("cham_hid"), occAlpha = opacity("cham_hid"), wall = wall,
+            }
+        end
+
+        local view = card:Preview({ kind = "esp" })
+        local dummy = Scene.Dummy(view, { motion = "none" })
+        local wall = Scene.Wall(view, { cframe = CFrame.new(0, 2.5, 3), sweep = { from = -6.5, to = 6.5, move = 1.6, hold = 0.7 } })
+        local chams = Scene.Chams(view, dummy.Model, chamsCfg(wall))
+        local esp = Scene.Esp(view, dummy.Model, espCfg())
+        view:Fit()
+
+        Util.changed({ "esp_*", "cham_*" }, function()
+            esp:Set(espCfg())
+            chams:Set(chamsCfg(wall))
+        end)
+        view.SetButtons({
+            { "Damage", function()
+                hp = math.max(5, hp - 25)
+                esp:Set({ hp = hp })
+            end },
+            { "Heal", function()
+                hp = 100
+                esp:Set({ hp = hp })
+            end },
+        })
+
+        local made = { view = view, dummy = dummy, wall = wall, chams = chams, esp = esp, cfg = espCfg, chamsCfg = chamsCfg }
+        Shim.EspPreview = made
+        Util.onUnload(function()
+            if Shim.EspPreview == made then Shim.EspPreview = nil end
+        end)
+        return made
+    end
+end
+bootMark("esp_preview", PL3BootT, 6, 8)
 
 PL3BootT = PL3BootClock()
 PL_init = function(env)
@@ -7640,6 +7737,7 @@ do
     end
 
     function Tracers.make(rec, class, props, parent)
+        if class == "Trail" and props.Transparency ~= nil then props.Transparency = Tracers.dimSequence(props.Transparency) end
         local object = Instance.new(class)
         object.Name = Util.randomName()
         rec.objects[#rec.objects + 1] = object
@@ -8499,7 +8597,7 @@ do
         local props = {
             Texture = SMOKE, LightEmission = 0.3, LightInfluence = 0, Lifetime = NumberRange.new(rec.fade * 0.6, rec.fade), Speed = NumberRange.new(0.05, 0.25),
             SpreadAngle = Vector2.new(180, 180), Drag = 1, Acceleration = Vector3.new(0, 0.3, 0), Rotation = NumberRange.new(0, 360), RotSpeed = NumberRange.new(-20, 20),
-            Size = Tracers.curve(0, width * 2, 1, width * 3.5), Transparency = Tracers.curve(0, 0.5, 1, 1), Color = ColorSequence.new(color), LockedToPart = false,
+            Size = Tracers.curve(0, width * 2, 1, width * 3.5), Transparency = Tracers.dimSequence(Tracers.curve(0, 0.5, 1, 1)), Color = ColorSequence.new(color), LockedToPart = false,
         }
         for key, value in pairs(props) do emitter[key] = value end
         local last = #points
@@ -8603,7 +8701,11 @@ do
         local glow = Tracers.lay(rec, glowLayer, back, tip, {
             Width0 = 0.3 * s, Width1 = 0.9 * s, Color = ColorSequence.new(hot), Brightness = 2 * rec.bright, ZOffset = -0.05,
         })
-        local reach, shown = 2.2 * s, -1
+        local reach, shown, keep = 2.2 * s, -1, Tracers.opacity
+        local function dimmed(a)
+            if keep >= 1 then return a end
+            return 1 - (1 - a) * keep
+        end
         rec.tick = function(age)
             local u = math.clamp(age / travel, 0, 1)
             local at = ctx.origin + ctx.offset * u
@@ -8612,8 +8714,8 @@ do
             local k = math.floor(math.clamp((age - travel) / 0.12, 0, 1) * 16 + 0.5) / 16
             if u >= 1 and k ~= shown then
                 shown = k
-                head.Transparency = NumberSequence.new(1, k)
-                glow.Transparency = NumberSequence.new(1, 0.55 + 0.45 * k)
+                head.Transparency = NumberSequence.new(1, dimmed(k))
+                glow.Transparency = NumberSequence.new(1, dimmed(0.55 + 0.45 * k))
             end
         end
     end
@@ -19460,8 +19562,67 @@ do
         return nil
     end
 
+    local LOOK_CLASSES = { "Accessory", "Shirt", "Pants", "ShirtGraphic", "CharacterMesh", "BodyColors", "Clothing" }
+    local LOOK_LIMBS = { "Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg" }
+    local Original
+
+    local function isLook(child)
+        for _, class in ipairs(LOOK_CLASSES) do
+            if child:IsA(class) then return true end
+        end
+        return false
+    end
+
+    local function isSkin(child)
+        return child:IsA("SpecialMesh") or child:IsA("Decal") or child:IsA("SurfaceAppearance")
+    end
+
+    local function snapshotLook(char)
+        if Original and Original.char == char then return end
+        local snap = { char = char, look = {}, skin = {}, alpha = {} }
+        for _, child in ipairs(char:GetChildren()) do
+            if isLook(child) then pcall(function() snap.look[#snap.look + 1] = child:Clone() end) end
+        end
+        for _, name in ipairs(LOOK_LIMBS) do
+            local limb = char:FindFirstChild(name)
+            if limb then
+                local list = {}
+                for _, child in ipairs(limb:GetChildren()) do
+                    if isSkin(child) then pcall(function() list[#list + 1] = child:Clone() end) end
+                end
+                snap.skin[name], snap.alpha[name] = list, limb.Transparency
+            end
+        end
+        Original = snap
+    end
+
+    function Avatar.restoreLook()
+        local snap = Original
+        Original = nil
+        if not snap then return false end
+        local char = snap.char
+        if not (char and char.Parent and LocalPlayer.Character == char) then return false end
+        for _, child in ipairs(char:GetChildren()) do
+            if isLook(child) then pcall(function() child:Destroy() end) end
+        end
+        for name, list in pairs(snap.skin) do
+            local limb = char:FindFirstChild(name)
+            if limb then
+                for _, child in ipairs(limb:GetChildren()) do
+                    if isSkin(child) then pcall(function() child:Destroy() end) end
+                end
+                for _, saved in ipairs(list) do pcall(function() saved.Parent = limb end) end
+                pcall(function() limb.Transparency = snap.alpha[name] end)
+            end
+        end
+        for _, saved in ipairs(snap.look) do pcall(function() saved.Parent = char end) end
+        Avatar.wornKeys, Avatar.applied = {}, nil
+        return true
+    end
+
     local function stripAppearance(char)
         if not char then return end
+        snapshotLook(char)
         for _, v in ipairs(char:GetChildren()) do
             if v:IsA("Accessory") or v:IsA("Shirt") or v:IsA("Pants") or v:IsA("ShirtGraphic")
                 or v:IsA("CharacterMesh") or v:IsA("BodyColors") or v:IsA("Clothing") then
@@ -19651,6 +19812,7 @@ do
         local head, sourceHead = char:FindFirstChild("Head"), model:FindFirstChild("Head")
         if not (head and sourceHead) then return end
         local function clearFaces()
+            if Library.Unloaded then return end
             for _, d in ipairs(head:GetChildren()) do
                 if d:IsA("Decal") or d:IsA("Texture") or d:IsA("SurfaceAppearance") then pcall(function() d:Destroy() end) end
             end
@@ -19676,7 +19838,7 @@ do
             task.delay(0.75, clearFaces)
             task.delay(2, clearFaces)
             local watcher = head.ChildAdded:Connect(function(child)
-                if child:IsA("Decal") or child:IsA("Texture") then
+                if not Library.Unloaded and (child:IsA("Decal") or child:IsA("Texture")) then
                     task.defer(function() pcall(function() child:Destroy() end) end)
                 end
             end)
@@ -21721,6 +21883,7 @@ do
     end))
 
     Util.onUnload(function()
+        Avatar.restoreLook()
         for _, entry in pairs(modelCache) do pcall(function() entry.model:Destroy() end) end
         modelCache, cacheOrder = {}, {}
         Avatar.listeners = {}
@@ -22758,7 +22921,7 @@ getgenv().AsterPL = {
 Util.onUnload(function() getgenv().AsterPL = nil end)
 if env.yield then env.yield("99_loop", 18, 18) end
 end
-bootMark("pl", PL3BootT, 6, 7)
+bootMark("pl", PL3BootT, 7, 8)
 
 PL3BootT = PL3BootClock()
 do
@@ -22780,6 +22943,7 @@ do
     end
 
     if ok then Util.guard("avatar page", Shim.buildAvatar, env.AsterPL) end
+    if ok then Util.guard("esp preview", Shim.buildEspPreview) end
 
     Util.stage("importing pl configs", 0.86)
     Util.guard("pl config import", Shim.Import.first)
@@ -22852,4 +23016,4 @@ do
     for _, path in ipairs(Boot.missing) do Util.notify("could not load " .. path .. ", continuing without it", "warn") end
     Util.notify("loaded, press insert to toggle the menu", "ok")
 end
-bootMark("tail", PL3BootT, 7, 7)
+bootMark("tail", PL3BootT, 8, 8)

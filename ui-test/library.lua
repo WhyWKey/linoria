@@ -11865,4 +11865,4 @@ AsterBootT = AsterBootClock()
 -- [src] 99_tail.lua
 if Kinds.keybind then Aster.Keybinds = Kinds.keybind.List end
 AsterBootMarks[#AsterBootMarks + 1] = { "tail", (AsterBootClock() - AsterBootT) * 1000 }
-return Aste
+return Aster

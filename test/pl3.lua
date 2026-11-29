@@ -297,65 +297,204 @@ do
         user = { id = LocalPlayer and LocalPlayer.UserId or 0, display = LocalPlayer and LocalPlayer.DisplayName or "", name = LocalPlayer and LocalPlayer.Name or "" },
     })
 
-    local MENU = {
-        { "legit", "combat", { { "Legit/Aim", "aim" }, { "Legit/Silent", "silent" }, { "Legit/Trigger", "trigger" } } },
-        { "rage", "kill", { { "Rage/Ragebot", "ragebot" }, { "Rage/Void", "void" }, { "Rage/Gun", "gun" }, { "Rage/Other", "other" } } },
-        { "esp", "visuals", { { "ESP/Enemies", "enemies" }, { "ESP/Teammates", "teammates" }, { "ESP/Local", "local" } } },
+    local function C(name, main, subs)
+        return { name = name, main = type(main) == "table" and main or { main }, subs = subs or {} }
+    end
+    local function S(key, name, open)
+        return { key = key, name = name, open = open == true }
+    end
+    local PREVIEW = { name = "preview", id = "espv", main = {}, subs = {}, preview = true }
+
+    local LAYOUT = {
+        { "combat", "combat", {
+            { name = "legit",
+                left = { C("aim assist", "Legit/Aim/Aim assist"), C("checks", "Legit/Aim/Checks"), C("fov circle", "Legit/Aim/FOV circle") },
+                right = {
+                    C("smoothing", "Legit/Aim/Smoothing / Humanize"),
+                    C("triggerbot", "Legit/Trigger/Triggerbot", { S("Legit/Trigger/Timing / burst", "timing & burst", true), S("Legit/Trigger/Magnet", "magnet", true) }),
+                } },
+            { name = "silent",
+                left = { C("silent aim", "Legit/Silent/Silent aim"), C("auto fire", "Legit/Silent/Auto fire", { S("Legit/Silent/Weapon switch", "weapon switch", true) }) },
+                right = { C("prediction", "Legit/Silent/Prediction"), C("checks", "Legit/Silent/Checks"), C("fov circle", "Legit/Silent/FOV circle") } },
+            { name = "ragebot",
+                left = { C("ragebot", "Rage/Ragebot/Ragebot"), C("prediction", "Rage/Gun/Prediction & resolver"), C("status & safety", "Rage/Ragebot/Status and safety") },
+                right = { C("targets", "Rage/Ragebot/Target list"), C("target rules", "Rage/Ragebot/Target rules") } },
+            { name = "void & orbit",
+                left = { C("void spam", "Rage/Void/Void spam"), C("void safety", "Rage/Void/Void safety"), C("void pattern", "Rage/Void/Void pattern") },
+                right = { C("void hide", "Rage/Void/Void hide"), C("peek spot", "Rage/Void/Peek spot"), C("orbit target", "Rage/Other/Orbit target") } },
+            { name = "guns & wallbang",
+                left = { C("gun mods", "Rage/Gun/Gun mods"), C("weapon utility", "Rage/Gun/Weapon utility"), C("wallbang", "Rage/Gun/Wallbang") },
+                right = { C("wallbang assist", "Rage/Gun/Wallbang assist") } },
+            { name = "auto actions",
+                left = { C("melee aura", "Misc/Combat/Melee aura"), C("auto taze", "Misc/Combat/Auto taze") },
+                right = { C("auto arrest", "Misc/Combat/Auto arrest") } },
+        } },
+        { "visuals", "visuals", {
+            { name = "enemies",
+                left = { C("players esp", "ESP/Enemies/Players ESP"), C("arrows & lines", "ESP/Enemies/Arrows") },
+                right = { PREVIEW, C("chams", "ESP/Enemies/Chams") } },
+            { name = "team & self",
+                left = { C("players esp", { "ESP/Teammates/Players ESP", "ESP/Teammates/Chams" }) },
+                right = { C("arrows & lines", "ESP/Teammates/Team indicator"), C("self", { "ESP/Local/Local character", "ESP/Local/Tool visuals", "ESP/Local/Self chams" }) } },
+            { name = "screen",
+                left = { C("crosshair", { "World/Camera/Crosshair", "World/Camera/Crosshair motion" }), C("indicators", "Rage/Other/Indicators") },
+                right = { C("target info", "Players/Main/Target info"), C("field of view", "World/Camera/Camera FOV / zoom") } },
+            { name = "effects", views = {
+                { "shoot",
+                    left = { C("tracers", "Effects/When I shoot/Tracers"), C("tracer look", "Effects/When I shoot/Tracer look"), C("test", "Effects/When I shoot/Preview") },
+                    right = { C("impacts", "Effects/When I shoot/Impacts"), C("gun sounds", "Effects/When I shoot/Gun sounds") } },
+                { "hit",
+                    left = { C("hit marker", "Effects/When I hit/Hit marker"), C("damage numbers", "Effects/When I hit/Damage numbers"), C("hit sound", "Effects/When I hit/Hit sound") },
+                    right = { C("hit chams", "Effects/When I hit/Hit chams"), C("hit effects", "Effects/When I hit/Hit effects"), C("test", "Effects/When I hit/Preview") } },
+                { "kill",
+                    left = { C("kill sound", "Effects/When I kill/Kill sound"), C("kill notice", "Effects/When I kill/Kill notice"), C("kill streak", "Effects/When I kill/Kill streak") },
+                    right = { C("kill effects", "Effects/When I kill/Kill effects"), C("corpse", "Effects/When I kill/Corpse"), C("test", "Effects/When I kill/Preview") } },
+            } },
+        } },
         { "world", "atmosphere", {
-            { "World/Environment", "environment" }, { "World/Sky", "sky" }, { "World/Weather", "weather" }, { "World/Post", "post" }, { "World/Camera", "camera" },
+            { name = "environment",
+                left = { C("lighting", "World/Environment/Lighting"), C("map lights", "World/Environment/Map lights") },
+                right = {
+                    C("fog", "World/Environment/Fog"), C("xray", "World/Environment/Xray"),
+                    C("post effects", { "World/Post/Bloom", "World/Post/Colour correction", "World/Post/Atmosphere", "World/Post/Sun rays", "World/Post/Blur" }),
+                } },
+            { name = "sky",
+                left = {
+                    C("skybox", "World/Sky/Skybox", { S("Effects/Ambience/Skyboxes", "skybox images"), S("Effects/Ambience/Creator Store skies", "creator store") }),
+                    C("sun, time & clouds", { "World/Sky/Sun / moon", "World/Sky/Time", "World/Sky/Clouds / wind" }),
+                },
+                right = { C("dynamic sky", "World/Sky/Dynamic sky"), C("atmosphere presets", "Effects/Ambience/Atmosphere presets") } },
+            { name = "weather",
+                left = { C("weather", "World/Weather/Weather") },
+                right = { C("coverage", "World/Weather/Coverage"), C("wind & lightning", "World/Weather/Wind & lightning") } },
         } },
-        { "effects", "shoot", { { "Effects/When I shoot", "shoot" }, { "Effects/When I hit", "hit" }, { "Effects/When I kill", "kill" }, { "Effects/Ambience", "ambience" } } },
         { "misc", "misc", {
-            { "Misc/Movement", "movement" }, { "Misc/Jumps", "jumps & phase" }, { "Misc/Character", "character" }, { "Misc/Combat", "combat" }, { "Misc/Vehicles", "vehicles" },
-            { "Misc/Avatar", "avatar" }, { "Settings/Main", "server" },
+            { name = "movement",
+                left = { C("fly & climb", { "Misc/Movement/Fly", "Misc/Movement/Spider" }), C("speed", { "Misc/Movement/Speed", "Misc/Movement/Walk speed" }), C("click tp", "Misc/Movement/Click TP") },
+                right = { C("jumps", { "Misc/Movement/High / long jump", "Misc/Movement/Jump mult" }), C("phase", "Misc/Movement/Phase"), C("extras", "Misc/Movement/Movement extras") } },
+            { name = "character",
+                left = { C("character", "Misc/Character/Character"), C("desync", "Rage/Other/Desync") },
+                right = { C("invisibility", "Misc/Character/Invisibility"), C("protection", { "Misc/Character/Protection", "Misc/Combat/Anti taze" }) } },
+            { name = "vehicles",
+                left = { C("car spawner", "Misc/Vehicles/Car spawner"), C("car control", "Misc/Vehicles/Car control"), C("vehicle speed", "Misc/Vehicles/Vehicle fly / speed") },
+                right = { C("car orbit", "Misc/Vehicles/Car orbit") } },
+            { name = "teleport",
+                left = { C("places & doors", "Teleport/Main/Places"), C("team switch", "Teleport/Main/Team switch"), C("pickup options", "Teleport/Main/Settings"), C("server", "Settings/Main/Server") },
+                right = { C("get guns", "Teleport/Main/Get guns"), C("get items", "Teleport/Main/Get items") } },
+            { name = "avatar", key = "Misc/Avatar" },
         } },
-        { "teleport", "target", { { "Teleport/Main", "guns & items" }, { "Teleport/Places", "places" }, { "Teleport/Team", "team" } } },
-        { "players", "players", { { "Players/Main", "list" }, { "Players/Selected", "selected" }, { "Players/Detector", "detector" } } },
+        { "players", "players", {
+            { name = "players",
+                left = { C("player list", "Players/Main/Player list"), C("selected player", "Players/Main/Selected player") },
+                right = { C("cheat detector", "Players/Main/Cheat detector"), C("killer detector", "Rage/Other/Killer detector") } },
+        } },
     }
 
+    local HOME = { Legit = "combat", Rage = "combat", ESP = "visuals", Effects = "visuals", World = "world", Misc = "misc", Teleport = "misc", Players = "players", Settings = "misc" }
     local NO_PAGE = { "Settings/Theme", "Settings/Config" }
     local HIDDEN = {
         ["Settings/Main/Aster settings"] = true, ["Settings/Main/Layout"] = true, ["Settings/Main/Unload"] = true,
         ["Misc/Avatar/Catalog"] = true, ["Misc/Avatar/Body"] = true, ["Misc/Avatar/By ID"] = true, ["Misc/Avatar/Preview"] = true,
         ["Misc/Avatar/Outfits"] = true, ["Misc/Avatar/Players"] = true, ["Misc/Avatar/Favorites"] = true,
+        ["Effects/Ambience/Preview"] = true,
     }
 
-    local COLUMN = { "left", "right", "auto" }
-
-    local ROUTE = {
-        ["Teleport/Main/Places"] = "Teleport/Places", ["Teleport/Main/Team switch"] = "Teleport/Team", ["Teleport/Main/Settings"] = "Teleport/Team",
-        ["Players/Main/Selected player"] = "Players/Selected", ["Players/Main/Cheat detector"] = "Players/Detector",
-        ["Misc/Movement/High / long jump"] = "Misc/Jumps", ["Misc/Movement/Phase"] = "Misc/Jumps", ["Misc/Movement/Jump mult"] = "Misc/Jumps", ["Misc/Movement/Movement extras"] = "Misc/Jumps",
-    }
-    local SIDE = {
-        ["Players/Main/Target info"] = "right", ["Players/Main/Selected player"] = "left",
-        ["Misc/Movement/Speed"] = "right", ["Misc/Movement/High / long jump"] = "left", ["Misc/Movement/Phase"] = "right", ["Misc/Movement/Jump mult"] = "left", ["Misc/Movement/Movement extras"] = "right",
-    }
-
-    Pages.pages, Pages.first, Pages.tabOf, Pages.hidden, Pages.column, Pages.side = {}, {}, {}, HIDDEN, COLUMN, SIDE
-    Pages.route, Pages.sections, Pages.cards, Pages.names, Pages.order = ROUTE, {}, {}, {}, {}
+    Pages.pages, Pages.first, Pages.tabOf, Pages.hidden = {}, {}, {}, HIDDEN
+    Pages.slots, Pages.sections, Pages.seen, Pages.fallback, Pages.tree = {}, {}, {}, {}, {}
     for _, key in ipairs(NO_PAGE) do Pages.pages[key] = false end
 
-    for _, spec in ipairs(MENU) do
-        local tab = win:Tab({ name = spec[1], icon = spec[2] })
-        Pages.tabs[spec[1]] = tab
-        local listed = { tab = spec[1], pages = {} }
-        Pages.order[#Pages.order + 1] = listed
-        for _, entry in ipairs(spec[3]) do
-            listed.pages[#listed.pages + 1] = entry[1]
-            local key, name = entry[1], entry[2]
-            local plTab = string.match(key, "^([^/]+)/")
-            Pages.pages[key] = tab:Page({ name = name })
-            Pages.names[key] = name
-            Pages.tabOf[plTab] = Pages.tabOf[plTab] or tab
-            Pages.first[plTab] = Pages.first[plTab] or { key = key, page = Pages.pages[key] }
+    local function slug(text)
+        return (string.gsub(string.lower(text), "[^%w]+", "_"))
+    end
+
+    local votes, voted = {}, {}
+    local function vote(key, page)
+        local sub = string.match(key, "^([^/]+/[^/]+)/")
+        local row = votes[sub]
+        if not row then
+            row = {}
+            votes[sub] = row
+            voted[#voted + 1] = sub
+        end
+        for _, entry in ipairs(row) do
+            if entry.page == page then
+                entry.count = entry.count + 1
+                return
+            end
+        end
+        row[#row + 1] = { page = page, count = 1 }
+    end
+
+    local function stock(scope, page, tabName, pageName, view, spec)
+        local entry = { tab = tabName, page = pageName, view = view, left = {}, right = {} }
+        Pages.tree[#Pages.tree + 1] = entry
+        local where = "pl3." .. slug(tabName) .. "." .. slug(pageName) .. (view and ("." .. slug(view)) or "")
+        for _, side in ipairs({ "left", "right" }) do
+            for _, def in ipairs(spec[side] or {}) do
+                if not def.preview or Aster.Scene then
+                    local id = def.id or slug(def.name)
+                    local ok, card = pcall(scope.Card, scope, { name = def.name, id = id, side = side })
+                    if ok then
+                        entry[side][#entry[side] + 1] = { name = def.name, card = card, main = def.main, subs = def.subs }
+                        if def.preview then Pages.espCard = card end
+                        for _, key in ipairs(def.main) do
+                            Pages.slots[key] = { box = card }
+                            vote(key, page)
+                        end
+                        for _, sub in ipairs(def.subs) do
+                            Pages.slots[sub.key] = { card = card, name = sub.name, open = sub.open, key = where .. "." .. id .. "." .. slug(sub.name) }
+                        end
+                    else
+                        Util.note("menu card " .. def.name, "card", def.name, "failed:", card)
+                    end
+                end
+            end
         end
     end
 
-    local enemies = Pages.pages["ESP/Enemies"]
-    if Aster.Scene and enemies then
-        local ok, card = pcall(enemies.Card, enemies, { name = "preview", id = "espv", side = "right" })
-        if ok then Pages.espCard = card end
+    for _, spec in ipairs(LAYOUT) do
+        local tab = win:Tab({ name = spec[1], icon = spec[2] })
+        Pages.tabs[spec[1]] = tab
+        for _, plan in ipairs(spec[3]) do
+            local page = tab:Page({ name = plan.name })
+            if plan.key then
+                Pages.pages[plan.key] = page
+                Pages.tree[#Pages.tree + 1] = { tab = spec[1], page = plan.name, left = {}, right = {}, native = true }
+            elseif plan.views then
+                local items = {}
+                for _, view in ipairs(plan.views) do items[#items + 1] = { k = view[1], icon = view[1] } end
+                local strip = page:Strip({ items = items })
+                Pages.strips[plan.name] = strip
+                page:Variants(strip, function(name, scoped)
+                    for _, view in ipairs(plan.views) do
+                        if view[1] == name then stock(scoped, page, spec[1], plan.name, name, view) end
+                    end
+                end)
+            else
+                stock(page, page, spec[1], plan.name, nil, plan)
+            end
+        end
+    end
+
+    for _, sub in ipairs(voted) do
+        local best
+        for _, entry in ipairs(votes[sub]) do
+            if not best or entry.count > best.count then best = entry end
+        end
+        Pages.pages[sub] = best.page
+        local plTab = string.match(sub, "^([^/]+)/")
+        Pages.first[plTab] = Pages.first[plTab] or { key = sub, page = best.page }
+    end
+    for plTab, home in pairs(HOME) do Pages.tabOf[plTab] = Pages.tabs[home] end
+
+    function Pages.finish()
+        for _, entry in ipairs(Pages.tree) do
+            for _, side in ipairs({ "left", "right" }) do
+                for _, made in ipairs(entry[side]) do
+                    if #made.card.Elements == 0 then pcall(made.card.Label, made.card, { text = "not loaded" }) end
+                end
+            end
+        end
     end
 end
 bootMark("menu", PL3BootT, 2, 8)
@@ -612,8 +751,8 @@ do
     local Group = {}
     Group.__index = Group
 
-    local function newGroup(box, parent, conds)
-        local group = setmetatable({ box = box, conds = conds or (parent and parent.conds) or nil }, Group)
+    local function newGroup(box, parent, conds, slot)
+        local group = setmetatable({ box = box, slot = slot, conds = conds or (parent and parent.conds) or nil }, Group)
         group.root = parent and parent.root or group
         if not parent then group.count = 0 end
         group.dep = group.conds ~= nil and #group.conds > 0
@@ -629,13 +768,32 @@ do
         return group
     end
 
+    local function boxOf(group)
+        local slot = group.slot
+        if group.box == nil and slot ~= nil then
+            group.slot = nil
+            if slot.box == nil then
+                local ok, made = pcall(slot.card.Section, slot.card, { name = slot.name, key = slot.key, open = slot.open })
+                if ok and type(made) == "table" then
+                    slot.box = made
+                else
+                    stats.failed = stats.failed + 1
+                    Util.note("shim section " .. slot.key, "section", slot.key, "failed:", made)
+                end
+            end
+            group.box = slot.box
+        end
+        return group.box
+    end
+
     function Group:_make(method, flag, opts)
         self.root.count = self.root.count + 1
-        if not self.box then
+        local box = boxOf(self)
+        if not box then
             stats.dropped = stats.dropped + 1
             return setmetatable({ group = self }, Handle)
         end
-        local ok, el = pcall(self.box[method], self.box, opts)
+        local ok, el = pcall(box[method], box, opts)
         if not ok or type(el) ~= "table" then
             stats.failed = stats.failed + 1
             Util.note("shim row " .. tostring(flag or opts.name or method), "row", tostring(flag or opts.name or method), "failed:", el)
@@ -723,7 +881,7 @@ do
         return self:_make("Divider", nil, {})
     end
     function Group:Depends(conds, build)
-        local child = newGroup(self.box, self, merge(self.conds, conds))
+        local child = newGroup(boxOf(self), self, merge(self.conds, conds))
         if build then build(child) end
         return child
     end
@@ -787,18 +945,26 @@ do
         stats.sections = stats.sections + 1
         local name = tostring(info.Name)
         local key = self.key .. "/" .. name
-        if Pages.hidden[key] then stats.hidden = stats.hidden + 1 end
-        local routed = Pages.route[key]
-        local pageKey = routed or self.key
-        local page = routed and Pages.pages[routed] or self.page
-        if not page or Pages.hidden[key] then return newGroup(nil) end
+        Pages.seen[key] = true
+        if Pages.hidden[key] then
+            stats.hidden = stats.hidden + 1
+            return newGroup(nil)
+        end
+        local slot = Pages.slots[key]
+        if slot then
+            local group = newGroup(slot.box, nil, nil, slot)
+            Pages.sections[key] = group
+            return group
+        end
+        local page = self.page
+        if not page then return newGroup(nil) end
+        Pages.fallback[#Pages.fallback + 1] = key
         local load = loads[page]
         if not load then
             load = { 0, 0 }
             loads[page] = load
         end
-        local side = Pages.side[key] or Pages.column[tonumber(info.Column) or 3] or "auto"
-        if side == "auto" then side = load[1] <= load[2] and "left" or "right" end
+        local side = load[1] <= load[2] and "left" or "right"
         local index = side == "left" and 1 or 2
         load[index] = load[index] + 1
         local ok, card = pcall(page.Card, page, { name = string.lower(name), side = side })
@@ -809,12 +975,6 @@ do
         end
         local group = newGroup(card)
         Pages.sections[key] = group
-        local made = Pages.cards[pageKey]
-        if not made then
-            made = {}
-            Pages.cards[pageKey] = made
-        end
-        made[#made + 1] = string.lower(name)
         return group
     end
     function Surface:Canvas()
@@ -5315,7 +5475,7 @@ do
     function World.loadSky(id)
         if World.modelJobs[id] then return end
         World.modelJobs[id], World.models[id] = true, nil
-        World.skyNote(id, "Loading sky " .. id .. "…", 30)
+        World.skyNote(id, "Loading sky " .. id .. "â€¦", 30)
         task.spawn(function()
             local ok, entry, why = pcall(World.loadModel, id)
             if not ok then entry, why = nil, tostring(entry) end
@@ -5365,7 +5525,7 @@ do
         pcall(function() Options.world_sky_box:SetValue("Store asset") end)
         pcall(function() Toggles.world_skybox:SetValue(true) end)
         if World.modelJobs[id] then
-            World.skyNote(id, "Still loading sky " .. id .. "…", 30)
+            World.skyNote(id, "Still loading sky " .. id .. "â€¦", 30)
         elseif World.models[id] then
             World.skyNote(id, "Applied sky " .. id, 3)
         end
@@ -5385,7 +5545,7 @@ do
             entry = World.models[id]
         end
         if type(entry) ~= "table" then
-            if World.modelJobs[id] then World.skyNote(id, "Loading sky " .. id .. "…; press Save again once it has loaded", 30) end
+            if World.modelJobs[id] then World.skyNote(id, "Loading sky " .. id .. "â€¦; press Save again once it has loaded", 30) end
             return
         end
         local list, count = {}, 0
@@ -22944,6 +23104,7 @@ do
 
     if ok then Util.guard("avatar page", Shim.buildAvatar, env.AsterPL) end
     if ok then Util.guard("esp preview", Shim.buildEspPreview) end
+    Util.guard("menu finish", Pages.finish)
 
     Util.stage("importing pl configs", 0.86)
     Util.guard("pl config import", Shim.Import.first)

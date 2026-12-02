@@ -287,7 +287,7 @@ function Boot.checkLibrary()
     end
     return false
 end
-bootMark("boot", PL3BootT, 1, 8)
+bootMark("boot", PL3BootT, 1, 10)
 
 PL3BootT = PL3BootClock()
 do
@@ -303,94 +303,120 @@ do
     local function S(key, name, open)
         return { key = key, name = name, open = open == true }
     end
-    local PREVIEW = { name = "preview", id = "espv", main = {}, subs = {}, preview = true }
+    local function H(kind, id)
+        return { name = "preview", id = id, main = {}, subs = {}, host = kind }
+    end
 
     local LAYOUT = {
         { "combat", "combat", {
-            { name = "legit",
-                left = { C("aim assist", "Legit/Aim/Aim assist"), C("checks", "Legit/Aim/Checks"), C("fov circle", "Legit/Aim/FOV circle") },
-                right = {
-                    C("smoothing", "Legit/Aim/Smoothing / Humanize"),
-                    C("triggerbot", "Legit/Trigger/Triggerbot", { S("Legit/Trigger/Timing / burst", "timing & burst", true), S("Legit/Trigger/Magnet", "magnet", true) }),
-                } },
-            { name = "silent",
-                left = { C("silent aim", "Legit/Silent/Silent aim"), C("auto fire", "Legit/Silent/Auto fire", { S("Legit/Silent/Weapon switch", "weapon switch", true) }) },
-                right = { C("prediction", "Legit/Silent/Prediction"), C("checks", "Legit/Silent/Checks"), C("fov circle", "Legit/Silent/FOV circle") } },
-            { name = "ragebot",
-                left = { C("ragebot", "Rage/Ragebot/Ragebot"), C("prediction", "Rage/Gun/Prediction & resolver"), C("status & safety", "Rage/Ragebot/Status and safety") },
-                right = { C("targets", "Rage/Ragebot/Target list"), C("target rules", "Rage/Ragebot/Target rules") } },
-            { name = "void & orbit",
-                left = { C("void spam", "Rage/Void/Void spam"), C("void safety", "Rage/Void/Void safety"), C("void pattern", "Rage/Void/Void pattern") },
-                right = { C("void hide", "Rage/Void/Void hide"), C("peek spot", "Rage/Void/Peek spot"), C("orbit target", "Rage/Other/Orbit target") } },
-            { name = "guns & wallbang",
-                left = { C("gun mods", "Rage/Gun/Gun mods"), C("weapon utility", "Rage/Gun/Weapon utility"), C("wallbang", "Rage/Gun/Wallbang") },
-                right = { C("wallbang assist", "Rage/Gun/Wallbang assist") } },
-            { name = "auto actions",
-                left = { C("melee aura", "Misc/Combat/Melee aura"), C("auto taze", "Misc/Combat/Auto taze") },
-                right = { C("auto arrest", "Misc/Combat/Auto arrest") } },
+            { name = "legitbot", views = {
+                { name = "aimbot", icon = "target",
+                    left = { C("aim assist", "Legit/Aim/Aim assist") },
+                    right = { C("smoothing", "Legit/Aim/Smoothing / Humanize"), C("checks", "Legit/Aim/Checks"), C("fov circle", "Legit/Aim/FOV circle") } },
+                { name = "silent aim", icon = "ignore",
+                    left = { C("silent aim", "Legit/Silent/Silent aim"), C("checks", "Legit/Silent/Checks"), C("fov circle", "Legit/Silent/FOV circle") },
+                    right = { C("prediction", "Legit/Silent/Prediction"), C("auto fire", "Legit/Silent/Auto fire", { S("Legit/Silent/Weapon switch", "weapon switch", true) }) } },
+                { name = "trigger", icon = "shoot",
+                    left = { C("triggerbot", "Legit/Trigger/Triggerbot") },
+                    right = { C("timing & burst", "Legit/Trigger/Timing / burst"), C("magnet", "Legit/Trigger/Magnet") } },
+            } },
+            { name = "ragebot", views = {
+                { name = "ragebot", icon = "kill",
+                    left = { C("ragebot", "Rage/Ragebot/Ragebot"), C("prediction", "Rage/Gun/Prediction & resolver"), C("status & safety", "Rage/Ragebot/Status and safety") },
+                    right = { C("targets", "Rage/Ragebot/Target list"), C("target rules", "Rage/Ragebot/Target rules") } },
+                { name = "void & orbit", icon = "atmosphere",
+                    left = { C("void spam", "Rage/Void/Void spam"), C("void safety", "Rage/Void/Void safety"), C("void pattern", "Rage/Void/Void pattern") },
+                    right = { C("void hide", "Rage/Void/Void hide"), C("peek spot", "Rage/Void/Peek spot"), C("orbit target", "Rage/Other/Orbit target") } },
+            } },
+            { name = "others", views = {
+                { name = "guns & wallbang", icon = "rifles",
+                    left = { C("gun mods", "Rage/Gun/Gun mods"), C("weapon utility", "Rage/Gun/Weapon utility"), C("wallbang", "Rage/Gun/Wallbang") },
+                    right = { C("wallbang assist", "Rage/Gun/Wallbang assist") } },
+                { name = "auto actions", icon = "gear",
+                    left = { C("melee aura", "Misc/Combat/Melee aura"), C("auto taze", "Misc/Combat/Auto taze") },
+                    right = { C("auto arrest", "Misc/Combat/Auto arrest") } },
+                { name = "detectors", icon = "search",
+                    left = { C("cheat detector", "Players/Main/Cheat detector") },
+                    right = { C("killer detector", "Rage/Other/Killer detector") } },
+            } },
         } },
         { "visuals", "visuals", {
-            { name = "enemies",
-                left = { C("players esp", "ESP/Enemies/Players ESP"), C("arrows & lines", "ESP/Enemies/Arrows") },
-                right = { PREVIEW, C("chams", "ESP/Enemies/Chams") } },
-            { name = "team & self",
-                left = { C("players esp", { "ESP/Teammates/Players ESP", "ESP/Teammates/Chams" }) },
-                right = { C("arrows & lines", "ESP/Teammates/Team indicator"), C("self", { "ESP/Local/Local character", "ESP/Local/Tool visuals", "ESP/Local/Self chams" }) } },
+            { name = "esp", views = {
+                { name = "enemies", icon = "players",
+                    left = { C("players esp", "ESP/Enemies/Players ESP"), C("arrows & lines", "ESP/Enemies/Arrows") },
+                    right = { H("esp", "espv"), C("chams", "ESP/Enemies/Chams") } },
+                { name = "team & self", icon = "friend",
+                    left = { C("players esp", { "ESP/Teammates/Players ESP", "ESP/Teammates/Chams" }) },
+                    right = { C("arrows & lines", "ESP/Teammates/Team indicator"), C("self", { "ESP/Local/Local character", "ESP/Local/Tool visuals", "ESP/Local/Self chams" }) } },
+            } },
             { name = "screen",
-                left = { C("crosshair", { "World/Camera/Crosshair", "World/Camera/Crosshair motion" }), C("indicators", "Rage/Other/Indicators") },
-                right = { C("target info", "Players/Main/Target info"), C("field of view", "World/Camera/Camera FOV / zoom") } },
+                left = { C("target info", "Players/Main/Target info"), C("field of view", "World/Camera/Camera FOV / zoom") },
+                right = { C("crosshair", { "World/Camera/Crosshair", "World/Camera/Crosshair motion" }), C("indicators", "Rage/Other/Indicators") } },
             { name = "effects", views = {
-                { "shoot",
-                    left = { C("tracers", "Effects/When I shoot/Tracers"), C("tracer look", "Effects/When I shoot/Tracer look"), C("test", "Effects/When I shoot/Preview") },
-                    right = { C("impacts", "Effects/When I shoot/Impacts"), C("gun sounds", "Effects/When I shoot/Gun sounds") } },
-                { "hit",
-                    left = { C("hit marker", "Effects/When I hit/Hit marker"), C("damage numbers", "Effects/When I hit/Damage numbers"), C("hit sound", "Effects/When I hit/Hit sound") },
-                    right = { C("hit chams", "Effects/When I hit/Hit chams"), C("hit effects", "Effects/When I hit/Hit effects"), C("test", "Effects/When I hit/Preview") } },
-                { "kill",
-                    left = { C("kill sound", "Effects/When I kill/Kill sound"), C("kill notice", "Effects/When I kill/Kill notice"), C("kill streak", "Effects/When I kill/Kill streak") },
-                    right = { C("kill effects", "Effects/When I kill/Kill effects"), C("corpse", "Effects/When I kill/Corpse"), C("test", "Effects/When I kill/Preview") } },
+                { name = "shoot", icon = "shoot",
+                    left = { C("tracers", "Effects/When I shoot/Tracers"), C("tracer look", "Effects/When I shoot/Tracer look"), C("impacts", "Effects/When I shoot/Impacts"), C("test", "Effects/When I shoot/Preview") },
+                    right = { H("shoot", "fxshoot"), C("gun sounds", "Effects/When I shoot/Gun sounds") } },
+                { name = "hit", icon = "hit",
+                    left = { C("hit marker", "Effects/When I hit/Hit marker"), C("damage numbers", "Effects/When I hit/Damage numbers"), C("hit sound", "Effects/When I hit/Hit sound"), C("test", "Effects/When I hit/Preview") },
+                    right = { H("hit", "fxhit"), C("hit chams", "Effects/When I hit/Hit chams"), C("hit effects", "Effects/When I hit/Hit effects") } },
+                { name = "kill", icon = "kill",
+                    left = { C("kill sound", "Effects/When I kill/Kill sound"), C("kill notice", "Effects/When I kill/Kill notice"), C("kill streak", "Effects/When I kill/Kill streak"), C("test", "Effects/When I kill/Preview") },
+                    right = { H("kill", "fxkill"), C("kill effects", "Effects/When I kill/Kill effects"), C("corpse", "Effects/When I kill/Corpse") } },
             } },
         } },
         { "world", "atmosphere", {
-            { name = "environment",
-                left = { C("lighting", "World/Environment/Lighting"), C("map lights", "World/Environment/Map lights") },
-                right = {
-                    C("fog", "World/Environment/Fog"), C("xray", "World/Environment/Xray"),
-                    C("post effects", { "World/Post/Bloom", "World/Post/Colour correction", "World/Post/Atmosphere", "World/Post/Sun rays", "World/Post/Blur" }),
-                } },
+            { name = "environment", views = {
+                { name = "lighting & map", icon = "theme",
+                    left = { C("lighting", "World/Environment/Lighting") },
+                    right = { C("map lights", "World/Environment/Map lights"), C("fog", "World/Environment/Fog"), C("xray", "World/Environment/Xray") } },
+                { name = "post effects", icon = "visuals",
+                    left = { C("bloom", "World/Post/Bloom"), C("blur", "World/Post/Blur") },
+                    right = { C("colour correction", "World/Post/Colour correction"), C("atmosphere", "World/Post/Atmosphere"), C("sun rays", "World/Post/Sun rays") } },
+            } },
             { name = "sky",
                 left = {
                     C("skybox", "World/Sky/Skybox", { S("Effects/Ambience/Skyboxes", "skybox images"), S("Effects/Ambience/Creator Store skies", "creator store") }),
                     C("sun, time & clouds", { "World/Sky/Sun / moon", "World/Sky/Time", "World/Sky/Clouds / wind" }),
+                    C("atmosphere presets", "Effects/Ambience/Atmosphere presets"),
                 },
-                right = { C("dynamic sky", "World/Sky/Dynamic sky"), C("atmosphere presets", "Effects/Ambience/Atmosphere presets") } },
+                right = { H("atmosphere", "fxatm"), C("dynamic sky", "World/Sky/Dynamic sky") } },
             { name = "weather",
                 left = { C("weather", "World/Weather/Weather") },
                 right = { C("coverage", "World/Weather/Coverage"), C("wind & lightning", "World/Weather/Wind & lightning") } },
         } },
         { "misc", "misc", {
-            { name = "movement",
-                left = { C("fly & climb", { "Misc/Movement/Fly", "Misc/Movement/Spider" }), C("speed", { "Misc/Movement/Speed", "Misc/Movement/Walk speed" }), C("click tp", "Misc/Movement/Click TP") },
-                right = { C("jumps", { "Misc/Movement/High / long jump", "Misc/Movement/Jump mult" }), C("phase", "Misc/Movement/Phase"), C("extras", "Misc/Movement/Movement extras") } },
-            { name = "character",
-                left = { C("character", "Misc/Character/Character"), C("desync", "Rage/Other/Desync") },
-                right = { C("invisibility", "Misc/Character/Invisibility"), C("protection", { "Misc/Character/Protection", "Misc/Combat/Anti taze" }) } },
-            { name = "vehicles",
-                left = { C("car spawner", "Misc/Vehicles/Car spawner"), C("car control", "Misc/Vehicles/Car control"), C("vehicle speed", "Misc/Vehicles/Vehicle fly / speed") },
-                right = { C("car orbit", "Misc/Vehicles/Car orbit") } },
-            { name = "teleport",
-                left = { C("places & doors", "Teleport/Main/Places"), C("team switch", "Teleport/Main/Team switch"), C("pickup options", "Teleport/Main/Settings"), C("server", "Settings/Main/Server") },
-                right = { C("get guns", "Teleport/Main/Get guns"), C("get items", "Teleport/Main/Get items") } },
-            { name = "avatar", key = "Misc/Avatar" },
-        } },
-        { "players", "players", {
-            { name = "players",
-                left = { C("player list", "Players/Main/Player list"), C("selected player", "Players/Main/Selected player") },
-                right = { C("cheat detector", "Players/Main/Cheat detector"), C("killer detector", "Rage/Other/Killer detector") } },
+            { name = "movement", views = {
+                { name = "fly & speed", icon = "misc",
+                    left = { C("fly & climb", { "Misc/Movement/Fly", "Misc/Movement/Spider" }), C("click tp", "Misc/Movement/Click TP") },
+                    right = { C("speed", { "Misc/Movement/Speed", "Misc/Movement/Walk speed" }) } },
+                { name = "jumps & phase", icon = "ignore",
+                    left = { C("jumps", { "Misc/Movement/High / long jump", "Misc/Movement/Jump mult" }) },
+                    right = { C("phase", "Misc/Movement/Phase"), C("extras", "Misc/Movement/Movement extras") } },
+                { name = "vehicles", icon = "gear",
+                    left = { C("car spawner", "Misc/Vehicles/Car spawner"), C("car control", "Misc/Vehicles/Car control"), C("vehicle speed", "Misc/Vehicles/Vehicle fly / speed") },
+                    right = { C("car orbit", "Misc/Vehicles/Car orbit") } },
+            } },
+            { name = "character", views = {
+                { name = "character", icon = "players",
+                    left = { C("character", "Misc/Character/Character") },
+                    right = { C("invisibility", "Misc/Character/Invisibility") } },
+                { name = "protection", icon = "combat",
+                    left = { C("protection", { "Misc/Character/Protection", "Misc/Combat/Anti taze" }) },
+                    right = { C("desync", "Rage/Other/Desync") } },
+            } },
+            { name = "teleport", views = {
+                { name = "places", icon = "target",
+                    left = { C("places & doors", "Teleport/Main/Places") },
+                    right = { C("team switch", "Teleport/Main/Team switch"), C("server", "Settings/Main/Server") } },
+                { name = "guns & items", icon = "pistols",
+                    left = { C("get guns", "Teleport/Main/Get guns"), C("pickup options", "Teleport/Main/Settings") },
+                    right = { C("get items", "Teleport/Main/Get items") } },
+            } },
+            { name = "avatar", key = "Misc/Avatar", wide = true },
         } },
     }
 
-    local HOME = { Legit = "combat", Rage = "combat", ESP = "visuals", Effects = "visuals", World = "world", Misc = "misc", Teleport = "misc", Players = "players", Settings = "misc" }
+    local HOME = { Legit = "combat", Rage = "combat", ESP = "visuals", Effects = "visuals", World = "world", Misc = "misc", Teleport = "misc", Players = "combat", Settings = "misc" }
     local NO_PAGE = { "Settings/Theme", "Settings/Config" }
     local HIDDEN = {
         ["Settings/Main/Aster settings"] = true, ["Settings/Main/Layout"] = true, ["Settings/Main/Unload"] = true,
@@ -399,8 +425,11 @@ do
         ["Effects/Ambience/Preview"] = true,
     }
 
-    Pages.pages, Pages.first, Pages.tabOf, Pages.hidden = {}, {}, {}, HIDDEN
+    local KEPT = { ["Players/Main/Player list"] = true, ["Players/Main/Selected player"] = true }
+
+    Pages.pages, Pages.first, Pages.tabOf, Pages.hidden, Pages.kept = {}, {}, {}, HIDDEN, KEPT
     Pages.slots, Pages.sections, Pages.seen, Pages.fallback, Pages.tree = {}, {}, {}, {}, {}
+    Pages.fxCards, Pages.stashed = {}, {}
     for _, key in ipairs(NO_PAGE) do Pages.pages[key] = false end
 
     local function slug(text)
@@ -426,17 +455,17 @@ do
     end
 
     local function stock(scope, page, tabName, pageName, view, spec)
-        local entry = { tab = tabName, page = pageName, view = view, left = {}, right = {} }
+        local entry = { tab = tabName, page = pageName, view = view, node = page, left = {}, right = {} }
         Pages.tree[#Pages.tree + 1] = entry
         local where = "pl3." .. slug(tabName) .. "." .. slug(pageName) .. (view and ("." .. slug(view)) or "")
         for _, side in ipairs({ "left", "right" }) do
             for _, def in ipairs(spec[side] or {}) do
-                if not def.preview or Aster.Scene then
+                if not def.host or Aster.Scene then
                     local id = def.id or slug(def.name)
                     local ok, card = pcall(scope.Card, scope, { name = def.name, id = id, side = side })
                     if ok then
-                        entry[side][#entry[side] + 1] = { name = def.name, card = card, main = def.main, subs = def.subs }
-                        if def.preview then Pages.espCard = card end
+                        entry[side][#entry[side] + 1] = { name = def.name, card = card, main = def.main, subs = def.subs, host = def.host }
+                        if def.host == "esp" then Pages.espCard = card elseif def.host then Pages.fxCards[def.host] = card end
                         for _, key in ipairs(def.main) do
                             Pages.slots[key] = { box = card }
                             vote(key, page)
@@ -456,18 +485,19 @@ do
         local tab = win:Tab({ name = spec[1], icon = spec[2] })
         Pages.tabs[spec[1]] = tab
         for _, plan in ipairs(spec[3]) do
-            local page = tab:Page({ name = plan.name })
+            local page = tab:Page({ name = plan.name, wide = plan.wide })
             if plan.key then
                 Pages.pages[plan.key] = page
                 Pages.tree[#Pages.tree + 1] = { tab = spec[1], page = plan.name, left = {}, right = {}, native = true }
             elseif plan.views then
                 local items = {}
-                for _, view in ipairs(plan.views) do items[#items + 1] = { k = view[1], icon = view[1] } end
-                local strip = page:Strip({ items = items })
+                for _, view in ipairs(plan.views) do items[#items + 1] = { k = view.name, icon = view.icon } end
+                local strip = page:Strip({ flag = "pl3_sub_" .. slug(spec[1]) .. "_" .. slug(plan.name), items = items })
                 Pages.strips[plan.name] = strip
+                Pages.stash = Pages.stash or page
                 page:Variants(strip, function(name, scoped)
                     for _, view in ipairs(plan.views) do
-                        if view[1] == name then stock(scoped, page, spec[1], plan.name, name, view) end
+                        if view.name == name then stock(scoped, page, spec[1], plan.name, name, view) end
                     end
                 end)
             else
@@ -487,6 +517,36 @@ do
     end
     for plTab, home in pairs(HOME) do Pages.tabOf[plTab] = Pages.tabs[home] end
 
+    function Pages.stashCard(name)
+        local page = Pages.stash
+        if not page then return nil end
+        local building = page._building
+        page._building = page.Set
+        local ok, card = pcall(page.Card, page, { name = name, id = "stash_" .. slug(name), side = "left" })
+        page._building = building
+        if not ok then
+            Util.note("menu stash " .. name, "stash card", name, "failed:", card)
+            return nil
+        end
+        Pages.stashed[#Pages.stashed + 1] = card
+        return card
+    end
+
+    local function unindex()
+        local kept = {}
+        for _, card in ipairs(Pages.stashed) do
+            for index = #win._nav, 1, -1 do
+                if win._nav[index].Card == card then table.remove(win._nav, index) end
+            end
+            for _, el in ipairs(card.Elements) do
+                for _, entry in ipairs(el._indexed or {}) do kept[entry] = true end
+            end
+        end
+        for index = #Aster._index, 1, -1 do
+            if kept[Aster._index[index]] then table.remove(Aster._index, index) end
+        end
+    end
+
     function Pages.finish()
         for _, entry in ipairs(Pages.tree) do
             for _, side in ipairs({ "left", "right" }) do
@@ -495,9 +555,10 @@ do
                 end
             end
         end
+        Util.guard("menu unindex", unindex)
     end
 end
-bootMark("menu", PL3BootT, 2, 8)
+bootMark("menu", PL3BootT, 2, 10)
 
 PL3BootT = PL3BootClock()
 do
@@ -512,7 +573,7 @@ do
         "dmg_head", "dmg_torso", "dmg_limb", "streak_color", "streak_color2", "rb_void_color",
     }) do OPAQUE[flag] = true end
     local plain = {}
-    local stats = { pages = 0, subs = 0, sections = 0, hidden = 0, dropped = 0, rows = 0, failed = 0 }
+    local stats = { pages = 0, subs = 0, sections = 0, hidden = 0, kept = 0, dropped = 0, rows = 0, failed = 0 }
 
     local function noop() end
 
@@ -950,6 +1011,11 @@ do
             stats.hidden = stats.hidden + 1
             return newGroup(nil)
         end
+        if Pages.kept[key] then
+            stats.kept = stats.kept + 1
+            local stash = Pages.stashCard(string.lower(name))
+            if stash then Pages.slots[key] = { box = stash } else stats.failed = stats.failed + 1 end
+        end
         local slot = Pages.slots[key]
         if slot then
             local group = newGroup(slot.box, nil, nil, slot)
@@ -967,7 +1033,12 @@ do
         local side = load[1] <= load[2] and "left" or "right"
         local index = side == "left" and 1 or 2
         load[index] = load[index] + 1
+        local variant = page.Variant
+        local first = variant and variant.sets[tostring(variant.values[1])]
+        local building = page._building
+        if first then page._building = first end
         local ok, card = pcall(page.Card, page, { name = string.lower(name), side = side })
+        if first then page._building = building end
         if not ok then
             stats.failed = stats.failed + 1
             Util.note("shim card " .. key, "card", key, "failed:", card)
@@ -1085,7 +1156,151 @@ do
     Shim.ThemeManager, Shim.SaveManager = ThemeManager, SaveManager
     Shim.fastFlag, Shim.stats, Shim.opaque, Shim.plain = fastFlag, stats, OPAQUE, plain
 end
-bootMark("shim", PL3BootT, 3, 8)
+bootMark("shim", PL3BootT, 3, 10)
+
+PL3BootT = PL3BootClock()
+do
+    local TO_PL = { friend = "Friendly", target = "Priority", ignore = "Friendly" }
+    local TO_LIB = { Friendly = "friend", Priority = "target" }
+    local Bridge = { bridging = false, following = false }
+
+    local function plOf()
+        local PL = env.AsterPL
+        return type(PL) == "table" and PL or nil
+    end
+
+    local function byName(name)
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player.Name == name then return player end
+        end
+        return nil
+    end
+
+    local function playerOf(entry)
+        if type(entry) ~= "table" or entry.me then return nil end
+        local player = entry.player
+        if player == nil then player = byName(tostring(entry.name)) end
+        if player == nil or player == LocalPlayer or player.Parent == nil then return nil end
+        return player
+    end
+
+    function Bridge.clear()
+        local option, spectate = Shim.Options.pl_player, Shim.Toggles.pl_spectate
+        if option and option.Value ~= nil then option:SetValue(nil) end
+        if spectate and spectate.Value == true then spectate:SetValue(false) end
+    end
+
+    function Bridge.select(entry)
+        local PL = plOf()
+        local Map, option = PL and PL.Map, Shim.Options.pl_player
+        if not (Map and option and type(Map.refreshList) == "function") then return false end
+        local player = playerOf(entry)
+        if not player then
+            Bridge.clear()
+            return false
+        end
+        Map.refreshList(true)
+        for text, listed in pairs(Map.listed) do
+            if listed == player then
+                option:SetValue(text)
+                return Map.selectedPlayer() == player
+            end
+        end
+        return false
+    end
+
+    function Shim.playerHooks()
+        return {
+            spectate = function(entry, on)
+                local toggle = Shim.Toggles.pl_spectate
+                if on and not Bridge.select(entry) then return end
+                if toggle then toggle:SetValue(on == true) end
+            end,
+            teleport = function(entry)
+                local PL = plOf()
+                if PL and PL.Map and Bridge.select(entry) then PL.Map.gotoPlayer() end
+            end,
+            copyAvatar = function(entry)
+                local avatar = Shim.Avatar
+                if not (type(avatar) == "table" and type(avatar.copyFrom) == "function") then
+                    return Util.notify("copy avatar needs the avatar page, it is not loaded", "warn")
+                end
+                local ok, why = avatar.copyFrom(playerOf(entry) or { UserId = entry.id, Name = entry.name })
+                if not ok then Util.notify(tostring(why or "could not copy the avatar"), "warn") end
+            end,
+        }
+    end
+
+    function Shim.linkPlayers(builtins)
+        local PL = plOf()
+        local relations = Aster._ and Aster._.Kinds and Aster._.Kinds.players
+        local list = builtins and builtins.Players
+        if not (PL and relations and list and type(list.Opts) == "table" and type(PL.Game) == "table" and type(PL.Game.relations) == "table" and type(relations.SetRelation) == "function") then return false end
+        local store = PL.Game.relations
+
+        local inner = list.Opts.onSelect
+        list.Opts.onSelect = function(entry, element)
+            if type(inner) == "function" then inner(entry, element) end
+            if Bridge.following then return end
+            if entry then Bridge.select(entry) else Bridge.clear() end
+        end
+
+        local option = Shim.Options.pl_player
+        if option then
+            option:OnChanged(function()
+                if Bridge.following then return end
+                local player = PL.Map.selectedPlayer()
+                local want = player and player.Name or nil
+                local current = list:Selected()
+                if (current and current.name) == want or (want == nil and current and current.me) then return end
+                Bridge.following = true
+                pcall(function()
+                    list:Refresh()
+                    list:Select(want)
+                end)
+                Bridge.following = false
+            end)
+        end
+
+        local function nameOf(id)
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player.UserId == id then return player.Name end
+            end
+            return nil
+        end
+        PL.Game.relations = setmetatable({}, {
+            __index = store,
+            __newindex = function(_, id, value)
+                store[id] = value
+                if Bridge.bridging then return end
+                local name = nameOf(id)
+                if not name then return end
+                local have = relations.Relations[name]
+                if value == nil then
+                    if have ~= nil then relations.SetRelation(name, nil) end
+                elseif TO_PL[have] ~= value then
+                    Bridge.bridging = true
+                    relations.SetRelation(name, TO_LIB[value])
+                    Bridge.bridging = false
+                end
+            end,
+        })
+
+        local function pull(player)
+            local mark = TO_PL[relations.Relations[player.Name]]
+            if mark and store[player.UserId] == nil then store[player.UserId] = mark end
+        end
+        for _, player in ipairs(Players:GetPlayers()) do pull(player) end
+        Util.track(Players.PlayerAdded:Connect(pull))
+        Util.track(relations.RelationChanged:Connect(function(name, rel)
+            local player = byName(name)
+            if player then store[player.UserId] = TO_PL[rel] end
+        end))
+        Shim.PlayersBridge = Bridge
+        return true
+    end
+end
+bootMark("players", PL3BootT, 4, 10)
 
 PL3BootT = PL3BootClock()
 do
@@ -1267,17 +1482,19 @@ do
 
     Shim.Import = Import
 end
-bootMark("import", PL3BootT, 4, 8)
+bootMark("import", PL3BootT, 5, 10)
 
 PL3BootT = PL3BootClock()
 do
-    local PALETTE = {
-        "#ffffff", "#e5e4df", "#a3a2a5", "#635f62", "#1b2a35", "#111111", "#f5cd30", "#fdea8d", "#da867a", "#c4281c", "#7b2e2f", "#694028",
-        "#cda478", "#eab892", "#cc8e69", "#f0d5a0", "#7c5c46", "#5b402d", "#da8541", "#e29b40", "#ff98dc", "#e976c1", "#aa55ff", "#6225d1",
-        "#0d69ac", "#2154b9", "#74869d", "#04afec", "#80bbdb", "#3d1585", "#287f47", "#4b974b", "#a1c48c", "#348e40", "#008f9c", "#12eed4",
+    local BODY = {
+        { "head", "Head", "HeadColor", "Head", "#f5cd30" },
+        { "torso", "Torso", "TorsoColor", "Torso", "#0d69ac" },
+        { "larm", "Left arm", "LeftArmColor", "Left Arm", "#f5cd30" },
+        { "rarm", "Right arm", "RightArmColor", "Right Arm", "#f5cd30" },
+        { "lleg", "Left leg", "LeftLegColor", "Left Leg", "#a4bd47" },
+        { "rleg", "Right leg", "RightLegColor", "Right Leg", "#a4bd47" },
     }
-    local BODY_PARTS = { { "all parts" }, { "head", "HeadColor" }, { "torso", "TorsoColor" }, { "left arm", "LeftArmColor" }, { "right arm", "RightArmColor" }, { "left leg", "LeftLegColor" }, { "right leg", "RightLegColor" } }
-    local PART_COLOR = { Head = "HeadColor", Torso = "TorsoColor", ["Left Arm"] = "LeftArmColor", ["Right Arm"] = "RightArmColor", ["Left Leg"] = "LeftLegColor", ["Right Leg"] = "RightLegColor" }
+    local VIEWS = { "catalog", "body", "by id", "outfits", "favorites", "players" }
     local CLOTHING = {
         shirt = true, pants = true, tshirt = true, tshirtaccessory = true, shirtaccessory = true, pantsaccessory = true, jacketaccessory = true,
         sweateraccessory = true, shortsaccessory = true, leftshoeaccessory = true, rightshoeaccessory = true, dressskirtaccessory = true,
@@ -1285,9 +1502,6 @@ do
     local WORN = { hat = true, hairaccessory = true, faceaccessory = true, neckaccessory = true, shoulderaccessory = true, frontaccessory = true, backaccessory = true, waistaccessory = true }
     local PAGE, BATCH, MAX_FLIGHT = 24, 8, 3
 
-    local function hex(text)
-        return Color3.fromRGB(tonumber(string.sub(text, 2, 3), 16), tonumber(string.sub(text, 4, 5), 16), tonumber(string.sub(text, 6, 7), 16))
-    end
     local function idsIn(text)
         local out = {}
         for number in string.gmatch(tostring(text or ""), "%d+") do
@@ -1302,21 +1516,38 @@ do
     local function say(text, kind)
         Util.notify(text, kind)
     end
+    local function pct(value)
+        return value .. "%"
+    end
+    local function priceText(e)
+        local price = type(e.price) == "number" and (e.price == 0 and "free" or ("R$ " .. e.price)) or (e.isBundle and "bundle" or "off sale")
+        return price .. (e.limited and " \194\183 limited" or "")
+    end
     local LOOK_NOTES = { private = "private or hidden", empty = "no outfits", unreachable = "could not reach Roblox", limited = "rate limited, try again later" }
     local function noteOf(state)
         if type(state) ~= "table" then return state end
         return LOOK_NOTES[state.kind] or (type(state.message) == "string" and state.message) or tostring(state.kind or "no outfits")
     end
 
+    local live
+    Shim.Avatar = {}
+    function Shim.Avatar.copyFrom(player)
+        if not live then return false, "avatar page not ready" end
+        local ok, done, reason = pcall(live.copyFrom, player)
+        if not ok then return false, "avatar copy failed: " .. tostring(done) end
+        return done == true, type(reason) == "string" and reason or "no reason given"
+    end
+
     function Shim.buildAvatar(PL)
         local Avatar = type(PL) == "table" and PL.Avatar or nil
-        local view = Pages.pages["Misc/Avatar"]
-        if type(Avatar) ~= "table" or not view or not Avatar.Builder or not Avatar.Catalog or type(Avatar.store) ~= "table" then return nil end
+        local page = Pages.pages["Misc/Avatar"]
+        if type(Avatar) ~= "table" or not page or not Avatar.Builder or not Avatar.Catalog or type(Avatar.store) ~= "table" then return nil end
         local Builder, Catalog, store = Avatar.Builder, Avatar.Catalog, Avatar.store
         local Scene = Aster.Scene
         local A = setmetatable({}, { __index = Avatar })
-        local ui = { previews = {}, token = 0, keys = {} }
+        local ui = { previews = {}, token = 0, keys = {}, views = {} }
         store.classified = type(store.classified) == "table" and store.classified or {}
+        store.favItems = type(store.favItems) == "table" and store.favItems or {}
         local stamp = 0
 
         A.thumb = thumb
@@ -1346,6 +1577,22 @@ do
         function A.recordRecent(uid, name, forget)
             if forget then return Avatar.removeRecent(uid) end
             return Avatar.recordRecent(uid, name)
+        end
+        function A.itemFavIndex(id)
+            for index, e in ipairs(store.favItems) do
+                if e.id == id then return index end
+            end
+            return nil
+        end
+        function A.toggleItemFavorite(entry)
+            local index = A.itemFavIndex(entry.id)
+            if index then
+                table.remove(store.favItems, index)
+            else
+                table.insert(store.favItems, { id = entry.id, name = entry.name, price = entry.price, assetName = entry.assetName, limited = entry.limited == true, isBundle = entry.isBundle == true, roblox = entry.roblox == true })
+            end
+            Avatar.save()
+            return index == nil
         end
 
         local function fetchJson(url, alive)
@@ -1470,25 +1717,64 @@ do
                 end
             end
         end
+        local function capture(model)
+            local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+            if not root then return nil end
+            local rig = { base = root.CFrame, parts = {}, meshes = {} }
+            for _, inst in ipairs(model:GetDescendants()) do
+                if inst:IsA("BasePart") then
+                    rig.parts[#rig.parts + 1] = { part = inst, size = inst.Size, rel = rig.base:ToObjectSpace(inst.CFrame) }
+                elseif inst:IsA("SpecialMesh") and tostring(inst.MeshId) ~= "" then
+                    rig.meshes[#rig.meshes + 1] = { mesh = inst, scale = inst.Scale }
+                end
+            end
+            return rig
+        end
+        local function rescale(rig, h, w)
+            for _, e in ipairs(rig.parts) do
+                local rel, size = e.rel, e.size
+                e.part.Size = Vector3.new(size.X * w, size.Y * h, size.Z * w)
+                e.part.CFrame = rig.base * (CFrame.new(rel.X * w, rel.Y * h, rel.Z * w) * (rel - rel.Position))
+            end
+            for _, e in ipairs(rig.meshes) do
+                e.mesh.Scale = Vector3.new(e.scale.X * w, e.scale.Y * h, e.scale.Z * w)
+            end
+        end
+        local function fitModel(p)
+            if not p.model then return end
+            local ok, cf, size = pcall(function() return p.model:GetBoundingBox() end)
+            if ok and cf and size then p.view:Fit({ center = cf.Position, reach = math.max(size.X, size.Y, size.Z) / 2, pad = 1.2 }) end
+        end
+        local function scaleNow()
+            return (F("avatar_h") or 100) / 100, (F("avatar_w") or 100) / 100
+        end
+        local function applyScale(p)
+            if not p.dummy then return end
+            local h, w = scaleNow()
+            p.dummy:SetScale(h, w)
+            if p.rig then
+                pcall(rescale, p.rig, p.dummy.Height, p.dummy.Width)
+                fitModel(p)
+            end
+        end
         local function render(p)
             p.stamp = stamp
             local mark, desc = stamp, Builder.desc
             if not (p.dummy and desc) then return end
-            for name, prop in pairs(PART_COLOR) do
-                local part = p.dummy.Parts[name]
-                local ok, color = pcall(function() return desc[prop] end)
+            for _, entry in ipairs(BODY) do
+                local part = p.dummy.Parts[entry[4]]
+                local ok, color = pcall(function() return desc[entry[3]] end)
                 if part and ok and typeof(color) == "Color3" then part.Color = color end
             end
             task.delay(0.25, function()
                 if p.stamp ~= mark or Util.unloaded then return end
-                local rig = Builder.rig == "R15" and Enum.HumanoidRigType.R15 or Enum.HumanoidRigType.R6
-                local ok, model = pcall(function() return Players:CreateHumanoidModelFromDescription(desc:Clone(), rig) end)
+                local ok, model = pcall(function() return Players:CreateHumanoidModelFromDescription(desc:Clone(), Enum.HumanoidRigType.R6) end)
                 if p.stamp ~= mark or Util.unloaded then
                     if ok and model then pcall(function() model:Destroy() end) end
                     return
                 end
                 if p.model then pcall(function() p.model:Destroy() end) end
-                p.model = nil
+                p.model, p.rig = nil, nil
                 if not (ok and model) then
                     p.dummy.Model.Parent = p.view.World
                     return p.dummy:Fit(1.2)
@@ -1504,22 +1790,26 @@ do
                 p.dummy.Model.Parent = nil
                 model.Parent = p.view.World
                 p.model = model
-                local okBox, cf, size = pcall(function() return model:GetBoundingBox() end)
-                if okBox and cf and size then p.view:Fit({ center = cf.Position, reach = math.max(size.X, size.Y, size.Z) / 2, pad = 1.2 }) end
+                local okRig, rig = pcall(capture, model)
+                p.rig = okRig and rig or nil
+                if p.rig then pcall(rescale, p.rig, p.dummy.Height, p.dummy.Width) end
+                fitModel(p)
             end)
         end
 
-        local strip
+        local function applyNow(info)
+            if info.data then return Avatar.applyBuilt(Avatar.deserialize(info.data)) end
+            if info.kind == "outfit" then return Avatar.applyOutfit(info.id) end
+            return Avatar.applyUser(tostring(info.uid))
+        end
         local function applyInfo(info)
             if not info then return say("avatar: pick an avatar first", "warn") end
-            if info.data then return task.spawn(Avatar.applyBuilt, Avatar.deserialize(info.data)) end
-            if info.kind == "outfit" then return task.spawn(Avatar.applyOutfit, info.id) end
-            task.spawn(Avatar.applyUser, tostring(info.uid))
+            task.spawn(applyNow, info)
         end
         local function editInfo(info)
             if not info then return say("avatar: pick an avatar first", "warn") end
             task.spawn(function()
-                if A.edit(info) and strip then pcall(function() strip:Set("builder") end) end
+                if A.edit(info) then say("avatar: " .. tostring(info.name or "that avatar") .. " is in the builder") end
             end)
         end
         local function applyBuilder()
@@ -1527,7 +1817,16 @@ do
             local ok, copy = pcall(function() return Builder.desc:Clone() end)
             task.spawn(Avatar.applyBuilt, ok and copy or Builder.desc)
         end
-        ui.applyInfo, ui.editInfo = applyInfo, editInfo
+        local function resetAll()
+            task.spawn(function()
+                if Avatar.lastUid or Avatar.lastOutfit or Avatar.lastBuilt then
+                    Avatar.reset()
+                    if Avatar.lastUid or Avatar.lastOutfit or Avatar.lastBuilt then return say("avatar: could not put your avatar back, try again", "warn") end
+                end
+                Avatar.loadMine()
+            end)
+        end
+        ui.applyInfo, ui.editInfo, ui.apply, ui.reset = applyInfo, editInfo, applyBuilder, resetAll
 
         function ui.boot()
             if ui.booted then return end
@@ -1545,432 +1844,479 @@ do
             Util.guard("avatar remove", Avatar.removeItem, it.worn)
             Avatar.changed()
         end
-
-        local function previewCard(page, id, full)
-            local card = page:Card({ name = "preview", id = id, side = "right" })
-            local p = { view = card:Preview({ kind = "avatar" }) }
-            p.stat = card:Stat({ name = "Wearing", default = "loading..." })
-            if full then
-                card:Strip({ flag = "avatar_rig", items = { "R6", "R15" }, default = "R6", small = true, save = false })
-                card:Toggle({ name = "Re-apply on respawn", flag = "avatar_respawn", default = store.reapply ~= false, callback = function(value)
-                    store.reapply = value == true
-                    Avatar.save()
-                end })
-            end
-            p.worn = card:Tiles({ items = {}, mode = "list", empty = "nothing worn", click = takeOff })
-            p.view.SetButtons({ { "Apply", applyBuilder }, { "Reset", Avatar.reset }, { "Mine", function() task.spawn(Avatar.loadMine) end } })
-            if Scene then
-                p.dummy = Scene.Dummy(p.view, { motion = "idle" })
-                p.dummy:Fit(1.2)
-                p.view:Orbit(true, 18)
-                p.view:OnShow(function(on)
-                    if not on then return end
-                    ui.boot()
-                    if p.stamp ~= stamp then render(p) end
-                end)
-            end
-            ui.previews[#ui.previews + 1] = p
-            return p
+        local function itemRow(e)
+            return { key = e.id, name = e.name, sub = priceText(e), image = thumb(e.isBundle and "BundleThumbnail" or "Asset", e.id), entry = e }
+        end
+        local function personRow(info)
+            local image = info.kind == "outfit" and thumb("Outfit", info.id) or thumb("Avatar", info.uid)
+            return { key = (info.kind == "outfit" and "o" .. tostring(info.id)) or ("u" .. tostring(info.uid)), name = tostring(info.name), sub = info.kind == "outfit" and "outfit" or "current avatar", image = image, info = info }
         end
 
-        local function buildBuilder(page)
-            local card = page:Card({ name = "avatar", id = "avb", side = "left" })
-            local viewStrip = card:Strip({ flag = "avatar_view", items = { "catalog", "body", "by id" }, small = true, save = false })
-            local views = {}
-            local function show(name, el)
-                views[name] = views[name] or {}
-                table.insert(views[name], el)
-                return el
-            end
-            local function catalogRows()
-                local out = {}
-                for _, e in ipairs(Catalog.entries) do
-                    local price = type(e.price) == "number" and (e.price == 0 and "free" or ("R$ " .. e.price)) or (e.isBundle and "bundle" or "off sale")
-                    out[#out + 1] = { key = e.id, name = e.name, sub = price .. (e.limited and " \194\183 limited" or ""), image = thumb(e.isBundle and "BundleThumbnail" or "Asset", e.id), entry = e }
-                end
-                return out
-            end
-            function ui.runSearch(append)
-                if append and (Catalog.busy or Catalog.finished) then return false end
-                ui.status:Set("searching...")
-                return A.search(append, function(_, err)
-                    if err then
-                        ui.status:Set("search failed")
-                        return say("avatar: catalog search failed: " .. string.sub(err, 1, 120), "warn")
-                    end
-                    ui.catalog:SetItems(catalogRows())
-                    ui.status:Set(#Catalog.entries .. " items" .. (Catalog.finished and "" or ", more available"))
-                end)
-            end
-            local function filters()
-                A.setFilters({ keyword = F("avatar_q") or "", category = F("avatar_cat"), sort = F("avatar_sort"), kind = F("avatar_kind"), onSale = F("avatar_sale"), price = F("avatar_price") or "" })
-                if ui.booted then ui.runSearch(false) end
-            end
-            ui.filters = filters
-            show("catalog", card:Input({ flag = "avatar_q", placeholder = "search the catalog, press enter", save = false, enter = filters }))
-            show("catalog", card:Dropdown({ name = "Category", flag = "avatar_cat", options = Avatar.CATEGORY_NAMES, default = Avatar.CATEGORY_NAMES[1], save = false }))
-            local sorts = {}
-            for index, entry in ipairs(Avatar.SORTS) do sorts[index] = entry[1] end
-            show("catalog", card:Dropdown({ name = "Sort", flag = "avatar_sort", options = sorts, default = sorts[1], save = false }))
-            show("catalog", card:Dropdown({ name = "Kind", flag = "avatar_kind", options = Avatar.KIND_NAMES, default = Avatar.KIND_NAMES[1], save = false }))
-            show("catalog", card:Input({ flag = "avatar_price", placeholder = "price range, e.g. 10-200, press enter", save = false, enter = filters }))
-            show("catalog", card:Toggle({ name = "On sale only", flag = "avatar_sale", save = false }))
-            ui.status = show("catalog", card:Stat({ name = "Results", default = "-" }))
-            ui.catalog = show("catalog", card:Tiles({ items = {}, empty = "no items", click = function(it) A.activate(it.entry) end, isOn = function(it) return Avatar.isWorn(it.key) end }))
-            ui.more = show("catalog", card:Buttons({ items = {
-                { name = "Load more", callback = function() ui.runSearch(true) end },
-                { name = "List view", callback = function()
-                    local list = ui.catalog:Mode() ~= "list"
-                    ui.catalog:SetMode(list and "list" or "grid")
-                    ui.more:SetText(2, list and "Grid view" or "List view")
-                end },
-            } }))
-            Util.changed({ "avatar_cat", "avatar_sort", "avatar_kind", "avatar_sale" }, filters)
+        local card = page:Card({ name = "avatar", id = "avc", side = "left" })
+        local strip = card:Strip({ flag = "avatar_view", items = VIEWS, small = true, save = false })
+        local function view(name, el)
+            ui.views[name] = ui.views[name] or {}
+            table.insert(ui.views[name], el)
+            return el
+        end
 
-            local partNames = {}
-            for index, entry in ipairs(BODY_PARTS) do partNames[index] = entry[1] end
-            local function partProp()
-                for _, entry in ipairs(BODY_PARTS) do
-                    if entry[1] == F("avatar_part") then return entry[2] end
+        local function catalogRows()
+            local out = {}
+            for _, e in ipairs(Catalog.entries) do out[#out + 1] = itemRow(e) end
+            return out
+        end
+        function ui.runSearch(append)
+            if append and (Catalog.busy or Catalog.finished) then return false end
+            ui.status:Set("searching...")
+            return A.search(append, function(_, err)
+                if err then
+                    ui.status:Set("search failed")
+                    return say("avatar: catalog search failed: " .. string.sub(err, 1, 120), "warn")
                 end
-                return nil
-            end
-            local swatches = {}
-            for index, h in ipairs(PALETTE) do swatches[index] = { key = h, name = h, color = hex(h) } end
-            show("body", card:Dropdown({ name = "Part", flag = "avatar_part", options = partNames, default = "all parts", save = false }))
-            show("body", card:Tiles({ items = swatches, click = function(it) A.setColor(partProp(), it.color) end }))
-            show("body", card:Color({ name = "Custom colour", flag = "avatar_color", default = "#f5cd30", opaque = true, save = false, callback = function(c) A.setColor(partProp(), c) end }))
-            show("body", card:Button({ name = "Reset colours", callback = Avatar.resetColors }))
+                ui.catalog:SetItems(catalogRows())
+                ui.status:Set(#Catalog.entries .. " items" .. (Catalog.finished and "" or ", more available"))
+            end)
+        end
+        local function filters()
+            A.setFilters({ keyword = F("avatar_q") or "", category = F("avatar_cat"), sort = F("avatar_sort"), kind = F("avatar_kind"), onSale = F("avatar_sale"), price = F("avatar_price") or "" })
+            if ui.booted then ui.runSearch(false) end
+        end
+        ui.filters = filters
+        view("catalog", card:Input({ flag = "avatar_q", placeholder = "search the catalog, press enter", save = false, enter = filters }))
+        view("catalog", card:Dropdown({ name = "Category", flag = "avatar_cat", options = Avatar.CATEGORY_NAMES, default = Avatar.CATEGORY_NAMES[1], save = false }))
+        local sorts = {}
+        for index, entry in ipairs(Avatar.SORTS) do sorts[index] = entry[1] end
+        view("catalog", card:Dropdown({ name = "Sort", flag = "avatar_sort", options = sorts, default = sorts[1], save = false }))
+        view("catalog", card:Dropdown({ name = "Kind", flag = "avatar_kind", options = Avatar.KIND_NAMES, default = Avatar.KIND_NAMES[1], save = false }))
+        view("catalog", card:Input({ flag = "avatar_price", placeholder = "price range, e.g. 10-200, press enter", save = false, enter = filters }))
+        view("catalog", card:Toggle({ name = "On sale only", flag = "avatar_sale", save = false }))
+        ui.status = view("catalog", card:Stat({ name = "Results", default = "-" }))
+        ui.catalog = view("catalog", card:Tiles({ items = {}, empty = "no items",
+            click = function(it) A.activate(it.entry) end,
+            fav = function(it)
+                A.toggleItemFavorite(it.entry)
+                ui.catalog:Refresh()
+                ui.refreshFavorites()
+            end,
+            isOn = function(it) return Avatar.isWorn(it.key) end,
+            isFav = function(it) return A.itemFavIndex(it.key) ~= nil end }))
+        ui.more = view("catalog", card:Buttons({ items = {
+            { name = "Load more", callback = function() ui.runSearch(true) end },
+            { name = "List view", callback = function()
+                local list = ui.catalog:Mode() ~= "list"
+                ui.catalog:SetMode(list and "list" or "grid")
+                ui.more:SetText(2, list and "Grid view" or "List view")
+            end },
+        } }))
+        Util.changed({ "avatar_cat", "avatar_sort", "avatar_kind", "avatar_sale" }, filters)
 
-            local function wearIds(on)
-                local ids, count = idsIn(F("avatar_ids")), 0
-                if #ids == 0 then return say("avatar: type one or more asset ids", "warn") end
-                if not Builder.desc then return say("avatar: the builder is still loading", "warn") end
-                for _, id in ipairs(ids) do
-                    if on then
-                        local typeName = A.typeOf({ id = id })
-                        local ok, worn = false, nil
-                        if typeName then ok, worn = Util.guard("avatar wear", Avatar.wearAsset, id, typeName, true) end
-                        if ok and worn then count = count + 1 end
-                    else
-                        for _, w in ipairs(Avatar.wornItems()) do
-                            if w.id == id then
-                                Avatar.removeItem(w)
-                                count = count + 1
-                            end
+        ui.pickers = {}
+        for _, entry in ipairs(BODY) do
+            local prop = entry[3]
+            ui.pickers[entry[1]] = view("body", card:Color({ name = entry[2], flag = "avatar_c_" .. entry[1], default = entry[5], opaque = true, save = false, callback = function(color) A.setColor(prop, color) end }))
+        end
+        view("body", card:Slider({ name = "Height", flag = "avatar_h", min = 90, max = 105, default = 100, save = false, fmt = pct }))
+        view("body", card:Slider({ name = "Width", flag = "avatar_w", min = 70, max = 100, default = 100, save = false, fmt = pct }))
+        view("body", card:Buttons({ items = {
+            { name = "Reset colours", callback = function() Avatar.resetColors() end },
+            { name = "Reset size", callback = function()
+                Aster:Set("avatar_h", math.floor((ui.baseH or 1) * 100 + 0.5))
+                Aster:Set("avatar_w", math.floor((ui.baseW or 1) * 100 + 0.5))
+            end },
+        } }))
+        local function percent(value, low, high)
+            return math.max(low, math.min(high, math.floor((tonumber(value) or 1) * 100 + 0.5)))
+        end
+        local function syncBody()
+            local desc = Builder.desc
+            if not desc then return end
+            for _, entry in ipairs(BODY) do
+                local ok, color = pcall(function() return desc[entry[3]] end)
+                if ok and typeof(color) == "Color3" then Aster:Set("avatar_c_" .. entry[1], color, true) end
+            end
+            local ok, height, width = pcall(function() return desc.HeightScale, desc.WidthScale end)
+            if not ok then return end
+            if ui.baseOf ~= desc then ui.baseOf, ui.baseH, ui.baseW = desc, tonumber(height) or 1, tonumber(width) or 1 end
+            Aster:Set("avatar_h", percent(height, 90, 105), true)
+            Aster:Set("avatar_w", percent(width, 70, 100), true)
+            for _, p in ipairs(ui.previews) do applyScale(p) end
+        end
+        Util.changed({ "avatar_h", "avatar_w" }, function()
+            local h, w = scaleNow()
+            for _, p in ipairs(ui.previews) do applyScale(p) end
+            local desc = Builder.desc
+            if desc then pcall(function() desc.HeightScale, desc.WidthScale, desc.DepthScale = h, w, w end) end
+        end)
+
+        local function wearIds(on)
+            local ids, count = idsIn(F("avatar_ids")), 0
+            if #ids == 0 then return say("avatar: type one or more asset ids", "warn") end
+            if not Builder.desc then return say("avatar: the builder is still loading", "warn") end
+            for _, id in ipairs(ids) do
+                if on then
+                    local typeName = A.typeOf({ id = id })
+                    local ok, worn = false, nil
+                    if typeName then ok, worn = Util.guard("avatar wear", Avatar.wearAsset, id, typeName, true) end
+                    if ok and worn then count = count + 1 end
+                else
+                    for _, w in ipairs(Avatar.wornItems()) do
+                        if w.id == id then
+                            Avatar.removeItem(w)
+                            count = count + 1
                         end
                     end
                 end
-                say(string.format("avatar: %s %d of %d", on and "wearing" or "took off", count, #ids), count > 0 and "ok" or "warn")
-                if count > 0 then Avatar.changed() end
             end
-            ui.wearIds = wearIds
-            show("by id", card:Input({ flag = "avatar_ids", placeholder = "asset ids, comma separated", save = false, enter = function() task.spawn(wearIds, true) end }))
-            show("by id", card:Buttons({ items = {
-                { name = "Wear", primary = true, callback = function() task.spawn(wearIds, true) end },
-                { name = "Take off", callback = function() wearIds(false) end },
-                { name = "Clear all", callback = function()
-                    for _, w in ipairs(Avatar.wornItems()) do Avatar.removeItem(w) end
-                    Avatar.changed()
-                end },
-            } }))
-            ui.views = views
-            function ui.showView(name)
-                for key, list in pairs(views) do
-                    for _, el in ipairs(list) do el:SetVisible(key == name) end
-                end
-            end
-            viewStrip:OnChanged(ui.showView)
-            ui.showView(viewStrip.Value or "catalog")
-            previewCard(page, "avbp", true)
-            Util.changed("avatar_rig", function(_, value)
-                Builder.rig, Builder.rigSet = value == "R15" and "R15" or "R6", true
+            say(string.format("avatar: %s %d of %d", on and "wearing" or "took off", count, #ids), count > 0 and "ok" or "warn")
+            if count > 0 then Avatar.changed() end
+        end
+        ui.wearIds = wearIds
+        view("by id", card:Input({ flag = "avatar_ids", placeholder = "asset ids, comma separated", save = false, enter = function() task.spawn(wearIds, true) end }))
+        view("by id", card:Buttons({ items = {
+            { name = "Wear", primary = true, callback = function() task.spawn(wearIds, true) end },
+            { name = "Take off", callback = function() wearIds(false) end },
+            { name = "Clear all", callback = function()
+                for _, w in ipairs(Avatar.wornItems()) do Avatar.removeItem(w) end
                 Avatar.changed()
-            end)
+            end },
+        } }))
+        ui.worn = view("by id", card:Tiles({ items = {}, mode = "list", empty = "nothing worn", click = takeOff }))
+
+        local function outfitRows()
+            local out = {}
+            for index, o in ipairs(store.outfits) do
+                local data = o.data or {}
+                local n = #(data.acc or {})
+                for _ in pairs(data.props or {}) do n = n + 1 end
+                out[#out + 1] = { key = tostring(index), text = tostring(o.name), meta = n .. " items" }
+            end
+            return out
         end
-
-        local function buildOutfits(page)
-            local oc = page:Card({ name = "outfits", id = "avo", side = "left" })
-            local function outfitRows()
-                local out = {}
-                for index, o in ipairs(store.outfits) do
-                    local data = o.data or {}
-                    local n = #(data.acc or {})
-                    for _ in pairs(data.props or {}) do n = n + 1 end
-                    out[#out + 1] = { key = tostring(index), text = tostring(o.name), meta = tostring(o.rig or "R6") .. " \194\183 " .. n .. " items" }
-                end
-                return out
-            end
-            local function picked()
-                return store.outfits[tonumber(F("avatar_outfit") or "") or 0]
-            end
-            local function refresh() ui.outfits:SetItems(outfitRows()) end
-            ui.refreshOutfits = refresh
-            local function delete()
-                local o = picked()
-                if not o then return say("avatar: pick an outfit first", "warn") end
-                table.remove(store.outfits, tonumber(F("avatar_outfit")))
-                Avatar.save()
-                refresh()
-                say("avatar: deleted " .. tostring(o.name))
-            end
-            ui.outfits = oc:List({ flag = "avatar_outfit", items = outfitRows(), rows = 8, empty = "no saved outfits", save = false,
-                callback = function()
-                    local o = picked()
-                    if o then A.edit({ data = o.data, name = o.name }) end
-                end,
-                activate = function()
-                    local o = picked()
-                    if o then applyInfo({ data = o.data }) end
-                end,
-                menu = function(key)
-                    return {
-                        { text = "apply", callback = function() applyInfo({ data = picked().data }) end },
-                        { text = "rename", callback = function()
-                            ui.outfits:Edit(key, function(text)
-                                local o = store.outfits[tonumber(key)]
-                                if o and text ~= "" then o.name = text end
-                                Avatar.save()
-                                refresh()
-                            end)
-                        end },
-                        { text = "delete", callback = delete },
-                    }
-                end })
-            oc:Input({ flag = "avatar_oname", placeholder = "outfit name", save = false })
-            oc:Buttons({ items = {
-                { name = "Save current", primary = true, callback = function()
-                    if A.saveOutfit(F("avatar_oname") or "") then
-                        Aster:Set("avatar_oname", "", true)
-                        refresh()
-                    end
-                end },
-                { name = "Apply", callback = function()
-                    local o = picked()
-                    if not o then return say("avatar: pick an outfit first", "warn") end
-                    applyInfo({ data = o.data })
-                end },
-                { name = "Delete", callback = delete },
-            } })
-            previewCard(page, "avop", false)
+        local function picked()
+            return store.outfits[tonumber(F("avatar_outfit") or "") or 0]
         end
-
-        local function buildPlayers(page)
-            local function selector(key)
-                return function(it)
-                    if ui[key] == it.key then return applyInfo(it.info) end
-                    ui[key], ui[key .. "Info"] = it.key, it.info
-                end
-            end
-            local function personRow(info)
-                local image = info.kind == "outfit" and thumb("Outfit", info.id) or thumb("Avatar", info.uid)
-                return { key = (info.kind == "outfit" and "o" .. tostring(info.id)) or ("u" .. tostring(info.uid)), name = tostring(info.name), sub = info.kind == "outfit" and "outfit" or "current avatar", image = image, info = info }
-            end
-            local function favRows()
-                local out = {}
-                for _, e in ipairs(store.favorites) do out[#out + 1] = personRow({ kind = e.kind, id = e.id, uid = e.uid, name = e.name or "?" }) end
-                return out
-            end
-            local function recentRows()
-                local out = {}
-                for _, e in ipairs(store.recent) do out[#out + 1] = { key = tostring(e.uid), text = tostring(e.name), meta = tostring(e.uid) } end
-                return out
-            end
-            local function star(it)
-                local on = A.toggleFavorite(it.info)
-                say(on and ("avatar: starred " .. tostring(it.info.name)) or ("avatar: unstarred " .. tostring(it.info.name)))
-                ui.favorites:SetItems(favRows())
-                ui.people:Refresh()
-            end
-            local isFav = function(it) return A.favoriteIndex(it.info) ~= nil end
-
-            local lc = page:Card({ name = "lookup", id = "avl", side = "left" })
-            lc:Input({ flag = "avatar_user", placeholder = "user id, username or profile url", enter = function(v) ui.lookup(v) end })
-            lc:Buttons({ items = {
-                { name = "Look up", primary = true, callback = function() ui.lookup(F("avatar_user") or "") end },
-                { name = "Me", callback = function() ui.loadTarget(LocalPlayer.UserId, LocalPlayer.Name) end },
-            } })
-            lc:Toggle({ name = "Only full avatars", flag = "avatar_full", default = true, save = false })
-            ui.lookStat = lc:Stat({ name = "Outfits", default = "-" })
-            ui.people = lc:Tiles({ items = {}, empty = "look someone up", click = selector("sel"), fav = star, isFav = isFav, isOn = function(it) return ui.sel == it.key end })
-            lc:Buttons({ items = {
-                { name = "Apply", primary = true, callback = function() applyInfo(ui.selInfo) end },
-                { name = "Edit in builder", callback = function() editInfo(ui.selInfo) end },
-                { name = "More", callback = function() ui.more_() end },
-            } })
-            local recent = lc:Section({ name = "recent", key = "avatar.recent", open = true })
-            ui.recent = recent:List({ items = recentRows(), rows = 5, empty = "nobody yet", save = false,
-                activate = function(key, row) ui.loadTarget(tonumber(key), row.text) end,
-                menu = function(key, row)
-                    return {
-                        { text = "look up", callback = function() ui.loadTarget(tonumber(key), row.text) end },
-                        { text = "forget", callback = function()
-                            A.recordRecent(tonumber(key), nil, true)
-                            ui.recent:SetItems(recentRows())
-                        end },
-                    }
-                end })
-
-            local fc = page:Card({ name = "favorites", id = "avf", side = "right" })
-            ui.favorites = fc:Tiles({ items = favRows(), empty = "star a player or outfit to keep it here", click = selector("fav"), fav = star, isFav = isFav, isOn = function(it) return ui.fav == it.key end })
-            fc:Buttons({ items = {
-                { name = "Apply", primary = true, callback = function() applyInfo(ui.favInfo) end },
-                { name = "Edit in builder", callback = function() editInfo(ui.favInfo) end },
-                { name = "Remove", callback = function()
-                    if not ui.favInfo then return say("avatar: pick a favourite first", "warn") end
-                    A.toggleFavorite(ui.favInfo)
-                    ui.fav, ui.favInfo = nil, nil
-                    ui.favorites:SetItems(favRows())
-                    ui.people:Refresh()
-                end },
-            } })
-
-            local function passing(look)
-                local count = 0
-                for index = 1, look.horizon do
-                    if A.verdict(look.all[index].id) == true then count = count + 1 end
-                end
-                return count
-            end
-            local function showLook(look)
-                if not look.alive() then return end
-                local strict = F("avatar_full") ~= false
-                local rows = { look.me }
-                for index = 1, strict and look.horizon or #look.all do
-                    local o = look.all[index]
-                    if not strict or A.verdict(o.id) == true then rows[#rows + 1] = personRow({ kind = "outfit", id = o.id, name = o.name }) end
-                end
-                ui.people:SetItems(rows)
-                ui.keys = {}
-                for index, row in ipairs(rows) do ui.keys[index] = row.key end
-                local text
-                if not strict then
-                    text = look.listing and (#look.all .. " loaded...") or look.note or (#look.all .. " outfits")
-                elseif look.listing and #look.all == 0 then
-                    text = "loading..."
-                elseif look.busy or (look.listing and passing(look) < look.want) then
-                    text = "checking..."
-                else
-                    text = look.note or (passing(look) .. " avatars" .. (look.failed > 0 and (" \194\183 " .. look.failed .. " unchecked") or ""))
-                end
-                ui.lookStat:Set(text)
-            end
-            local function advance(look)
-                if look.alive() and not look.busy and F("avatar_full") ~= false then
-                    local pass, batch = passing(look), {}
-                    while pass < look.want and look.horizon < #look.all and #batch < BATCH do
-                        look.horizon = look.horizon + 1
-                        local id = look.all[look.horizon].id
-                        local verdict = A.verdict(id)
-                        if verdict == nil then batch[#batch + 1] = id elseif verdict then pass = pass + 1 end
-                    end
-                    if #batch > 0 then
-                        look.busy = true
-                        A.classify(batch, look.alive, function(_, ok)
-                            if ok == nil then look.failed = look.failed + 1 elseif ok then showLook(look) end
-                        end, function()
-                            look.busy = false
-                            advance(look)
+        local function refreshOutfits() ui.outfits:SetItems(outfitRows()) end
+        ui.refreshOutfits = refreshOutfits
+        local function loadOutfit()
+            local o = picked()
+            if not o then return say("avatar: pick an outfit first", "warn") end
+            if A.edit({ data = o.data, name = o.name }) then say("avatar: loaded " .. tostring(o.name), "ok") end
+        end
+        local function applyOutfit()
+            local o = picked()
+            if not o then return say("avatar: pick an outfit first", "warn") end
+            applyInfo({ data = o.data })
+        end
+        local function deleteOutfit()
+            local o = picked()
+            if not o then return say("avatar: pick an outfit first", "warn") end
+            table.remove(store.outfits, tonumber(F("avatar_outfit")))
+            Avatar.save()
+            Aster:Set("avatar_outfit", "", true)
+            refreshOutfits()
+            say("avatar: deleted " .. tostring(o.name))
+        end
+        ui.outfits = view("outfits", card:List({ flag = "avatar_outfit", items = outfitRows(), rows = 6, empty = "no saved outfits", save = false,
+            activate = loadOutfit,
+            menu = function(key)
+                return {
+                    { text = "load", callback = loadOutfit },
+                    { text = "apply", callback = applyOutfit },
+                    { text = "rename", callback = function()
+                        ui.outfits:Edit(key, function(text)
+                            local o = store.outfits[tonumber(key)]
+                            if o and text ~= "" then o.name = text end
+                            Avatar.save()
+                            refreshOutfits()
                         end)
-                    end
+                    end },
+                    { text = "delete", callback = deleteOutfit },
+                }
+            end }))
+        view("outfits", card:Input({ flag = "avatar_oname", placeholder = "outfit name", save = false }))
+        view("outfits", card:Buttons({ items = {
+            { name = "Save", primary = true, callback = function()
+                if A.saveOutfit(F("avatar_oname") or "") then
+                    Aster:Set("avatar_oname", "", true)
+                    Aster:Set("avatar_outfit", "1", true)
+                    refreshOutfits()
                 end
-                showLook(look)
-            end
+            end },
+            { name = "Load", callback = loadOutfit },
+            { name = "Apply", callback = applyOutfit },
+            { name = "Delete", callback = deleteOutfit },
+        } }))
 
-            function ui.loadTarget(uid, name)
-                if not uid then return end
-                ui.token = ui.token + 1
-                local token = ui.token
-                ui.sel, ui.selInfo = nil, nil
-                if uid ~= LocalPlayer.UserId then
-                    A.recordRecent(uid, name)
-                    ui.recent:SetItems(recentRows())
+        local function favRows()
+            local out = {}
+            for _, e in ipairs(store.favItems) do out[#out + 1] = itemRow(e) end
+            for _, e in ipairs(store.favorites) do out[#out + 1] = personRow({ kind = e.kind, id = e.id, uid = e.uid, name = e.name or "?" }) end
+            return out
+        end
+        function ui.refreshFavorites()
+            ui.favorites:SetItems(favRows())
+            if ui.people then ui.people:Refresh() end
+        end
+        local function starPerson(it)
+            local on = A.toggleFavorite(it.info)
+            say(on and ("avatar: starred " .. tostring(it.info.name)) or ("avatar: unstarred " .. tostring(it.info.name)))
+            ui.refreshFavorites()
+        end
+        ui.favorites = view("favorites", card:Tiles({ items = favRows(), empty = "star an item, a player or an outfit to keep it here",
+            click = function(it)
+                if it.entry then return A.activate(it.entry) end
+                if ui.fav == it.key then return applyInfo(it.info) end
+                ui.fav, ui.favInfo = it.key, it.info
+            end,
+            fav = function(it)
+                if it.entry then
+                    A.toggleItemFavorite(it.entry)
+                    ui.catalog:Refresh()
+                else
+                    A.toggleFavorite(it.info)
                 end
-                local look = { me = personRow({ kind = "user", uid = uid, name = name }), all = {}, horizon = 0, want = PAGE, failed = 0, listing = true, busy = false }
-                look.alive = function() return ui.token == token and not Util.unloaded end
-                ui.look = look
-                showLook(look)
-                task.spawn(function()
-                    local list, state = A.fetchOutfits(uid, function(fresh)
-                        for _, o in ipairs(fresh) do look.all[#look.all + 1] = o end
+                ui.refreshFavorites()
+            end,
+            isOn = function(it)
+                if it.entry then return Avatar.isWorn(it.entry.id) end
+                return ui.fav == it.key
+            end,
+            isFav = function() return true end }))
+        view("favorites", card:Buttons({ items = {
+            { name = "Apply", primary = true, callback = function() applyInfo(ui.favInfo) end },
+            { name = "Edit in builder", callback = function() editInfo(ui.favInfo) end },
+            { name = "Remove", callback = function()
+                if not ui.favInfo then return say("avatar: pick a favourite player or outfit first", "warn") end
+                A.toggleFavorite(ui.favInfo)
+                ui.fav, ui.favInfo = nil, nil
+                ui.refreshFavorites()
+            end },
+        } }))
+
+        local function recentRows()
+            local out = {}
+            for _, e in ipairs(store.recent) do out[#out + 1] = { key = tostring(e.uid), text = tostring(e.name), meta = tostring(e.uid) } end
+            return out
+        end
+        view("players", card:Input({ flag = "avatar_user", placeholder = "user id, username or profile url", enter = function(v) ui.lookup(v) end }))
+        view("players", card:Buttons({ items = {
+            { name = "Look up", primary = true, callback = function() ui.lookup(F("avatar_user") or "") end },
+            { name = "Me", callback = function() ui.loadTarget(LocalPlayer.UserId, LocalPlayer.Name) end },
+        } }))
+        view("players", card:Toggle({ name = "Only full avatars", flag = "avatar_full", default = true, save = false }))
+        ui.lookStat = view("players", card:Stat({ name = "Outfits", default = "-" }))
+        ui.people = view("players", card:Tiles({ items = {}, empty = "look someone up",
+            click = function(it)
+                if ui.sel == it.key then return applyInfo(it.info) end
+                ui.sel, ui.selInfo = it.key, it.info
+            end,
+            fav = starPerson,
+            isFav = function(it) return A.favoriteIndex(it.info) ~= nil end,
+            isOn = function(it) return ui.sel == it.key end }))
+        view("players", card:Buttons({ items = {
+            { name = "Apply", primary = true, callback = function() applyInfo(ui.selInfo) end },
+            { name = "Edit in builder", callback = function() editInfo(ui.selInfo) end },
+            { name = "More", callback = function() ui.more_() end },
+        } }))
+        view("players", card:Label({ text = "recent", muted = true }))
+        ui.recent = view("players", card:List({ items = recentRows(), rows = 4, empty = "nobody yet", save = false,
+            activate = function(key, row) ui.loadTarget(tonumber(key), row.text) end,
+            menu = function(key, row)
+                return {
+                    { text = "look up", callback = function() ui.loadTarget(tonumber(key), row.text) end },
+                    { text = "forget", callback = function()
+                        A.recordRecent(tonumber(key), nil, true)
+                        ui.recent:SetItems(recentRows())
+                    end },
+                }
+            end }))
+
+        local function passing(look)
+            local count = 0
+            for index = 1, look.horizon do
+                if A.verdict(look.all[index].id) == true then count = count + 1 end
+            end
+            return count
+        end
+        local function showLook(look)
+            if not look.alive() then return end
+            local strict = F("avatar_full") ~= false
+            local rows = { look.me }
+            for index = 1, strict and look.horizon or #look.all do
+                local o = look.all[index]
+                if not strict or A.verdict(o.id) == true then rows[#rows + 1] = personRow({ kind = "outfit", id = o.id, name = o.name }) end
+            end
+            ui.people:SetItems(rows)
+            ui.keys = {}
+            for index, row in ipairs(rows) do ui.keys[index] = row.key end
+            local text
+            if not strict then
+                text = look.listing and (#look.all .. " loaded...") or look.note or (#look.all .. " outfits")
+            elseif look.listing and #look.all == 0 then
+                text = "loading..."
+            elseif look.busy or (look.listing and passing(look) < look.want) then
+                text = "checking..."
+            else
+                text = look.note or (passing(look) .. " avatars" .. (look.failed > 0 and (" \194\183 " .. look.failed .. " unchecked") or ""))
+            end
+            ui.lookStat:Set(text)
+        end
+        local function advance(look)
+            if look.alive() and not look.busy and F("avatar_full") ~= false then
+                local pass, batch = passing(look), {}
+                while pass < look.want and look.horizon < #look.all and #batch < BATCH do
+                    look.horizon = look.horizon + 1
+                    local id = look.all[look.horizon].id
+                    local verdict = A.verdict(id)
+                    if verdict == nil then batch[#batch + 1] = id elseif verdict then pass = pass + 1 end
+                end
+                if #batch > 0 then
+                    look.busy = true
+                    A.classify(batch, look.alive, function(_, ok)
+                        if ok == nil then look.failed = look.failed + 1 elseif ok then showLook(look) end
+                    end, function()
+                        look.busy = false
                         advance(look)
-                    end, look.alive)
-                    look.listing = false
-                    if not (list and #list > 0) then look.note = noteOf(state) end
+                    end)
+                end
+            end
+            showLook(look)
+        end
+
+        local function remember(uid, name)
+            if uid == LocalPlayer.UserId then return end
+            A.recordRecent(uid, name)
+            ui.recent:SetItems(recentRows())
+        end
+        function ui.loadTarget(uid, name)
+            if not uid then return end
+            ui.token = ui.token + 1
+            local token = ui.token
+            ui.sel, ui.selInfo = nil, nil
+            remember(uid, name)
+            local look = { me = personRow({ kind = "user", uid = uid, name = name }), all = {}, horizon = 0, want = PAGE, failed = 0, listing = true, busy = false }
+            look.alive = function() return ui.token == token and not Util.unloaded end
+            ui.look = look
+            showLook(look)
+            task.spawn(function()
+                local list, state = A.fetchOutfits(uid, function(fresh)
+                    for _, o in ipairs(fresh) do look.all[#look.all + 1] = o end
                     advance(look)
-                end)
-            end
-
-            function ui.more_()
-                local look = ui.look
-                if not look then return say("avatar: look someone up first", "warn") end
-                if F("avatar_full") == false then return say("avatar: every outfit is already listed") end
-                if look.horizon >= #look.all and not look.listing then return say("avatar: no more outfits") end
-                look.want = passing(look) + PAGE
+                end, look.alive)
+                look.listing = false
+                if not (list and #list > 0) then look.note = noteOf(state) end
                 advance(look)
-            end
-            Util.changed("avatar_full", function()
-                if ui.look then advance(ui.look) end
-            end)
-
-            function ui.lookup(value)
-                value = tostring(value or "")
-                local outfitId = tonumber(string.match(value, "[Oo]utfits?[:%s/=]*(%d+)"))
-                if outfitId then
-                    ui.token, ui.look = ui.token + 1, nil
-                    local row = personRow({ kind = "outfit", id = outfitId, name = "outfit " .. outfitId })
-                    ui.people:SetItems({ row })
-                    ui.keys = { row.key }
-                    ui.sel, ui.selInfo = row.key, row.info
-                    return ui.people:Refresh()
-                end
-                task.spawn(function()
-                    local uid = A.resolveUserId(value)
-                    if not uid then return say("avatar: could not find " .. value, "warn") end
-                    local okName, real = pcall(function() return Players:GetNameFromUserIdAsync(uid) end)
-                    ui.loadTarget(uid, (okName and type(real) == "string" and real ~= "") and real or value)
-                end)
-            end
-            ui.people.Shown:Connect(function(on)
-                if on and not ui.peopleBooted then
-                    ui.peopleBooted = true
-                    ui.loadTarget(LocalPlayer.UserId, LocalPlayer.Name)
-                end
             end)
         end
 
-        strip = view:Strip({ flag = "avatar_page", items = { "builder", "outfits", "players" }, default = "builder", small = true, save = false })
-        local BUILD = { builder = buildBuilder, outfits = buildOutfits, players = buildPlayers }
-        view:Variants(strip, function(value, scoped) BUILD[value](scoped) end)
-        ui.strip, ui.page = strip, view
+        function ui.copyFrom(player)
+            local okId, uid = pcall(function() return player.UserId end)
+            if not (okId and type(uid) == "number" and uid > 0) then return false, "pick a player first" end
+            local okName, real = pcall(function() return player.Name end)
+            local name = okName and type(real) == "string" and real or tostring(uid)
+            local info = { kind = "user", uid = uid, name = name }
+            if Avatar.busy then return false, "still working on the last avatar" end
+            if ui.people:IsShown() then ui.loadTarget(uid, name) else remember(uid, name) end
+            if not applyNow(info) then return false, "could not copy " .. name .. "'s avatar, see the notification" end
+            local okClone, copy = pcall(function() return Avatar.currentDesc:Clone() end)
+            if okClone and copy then Avatar.setDescription(copy) else A.edit(info) end
+            return true, "copied " .. name .. "'s avatar"
+        end
+
+        function ui.more_()
+            local look = ui.look
+            if not look then return say("avatar: look someone up first", "warn") end
+            if F("avatar_full") == false then return say("avatar: every outfit is already listed") end
+            if look.horizon >= #look.all and not look.listing then return say("avatar: no more outfits") end
+            look.want = passing(look) + PAGE
+            advance(look)
+        end
+        Util.changed("avatar_full", function()
+            if ui.look then advance(ui.look) end
+        end)
+
+        function ui.lookup(value)
+            value = tostring(value or "")
+            local outfitId = tonumber(string.match(value, "[Oo]utfits?[:%s/=]*(%d+)"))
+            if outfitId then
+                ui.token, ui.look = ui.token + 1, nil
+                local row = personRow({ kind = "outfit", id = outfitId, name = "outfit " .. outfitId })
+                ui.people:SetItems({ row })
+                ui.keys = { row.key }
+                ui.sel, ui.selInfo = row.key, row.info
+                return ui.people:Refresh()
+            end
+            task.spawn(function()
+                local uid = A.resolveUserId(value)
+                if not uid then return say("avatar: could not find " .. value, "warn") end
+                local okName, real = pcall(function() return Players:GetNameFromUserIdAsync(uid) end)
+                ui.loadTarget(uid, (okName and type(real) == "string" and real ~= "") and real or value)
+            end)
+        end
+        ui.people.Shown:Connect(function(on)
+            if on and not ui.peopleBooted then
+                ui.peopleBooted = true
+                ui.loadTarget(LocalPlayer.UserId, LocalPlayer.Name)
+            end
+        end)
+
+        function ui.showView(name)
+            for key, list in pairs(ui.views) do
+                for _, el in ipairs(list) do el:SetVisible(key == name) end
+            end
+        end
+        strip:OnChanged(ui.showView)
+        ui.showView(strip.Value or VIEWS[1])
+        ui.strip, ui.page = strip, page
+
+        local side = page:Card({ name = "preview", id = "avp", side = "right" })
+        local p = { view = side:Preview({ kind = "avatar" }) }
+        ui.sum = side:Stat({ name = "Outfit", default = "loading..." })
+        side:Toggle({ name = "Re-apply on respawn", flag = "avatar_respawn", default = store.reapply ~= false, callback = function(value)
+            store.reapply = value == true
+            Avatar.save()
+        end })
+        p.view.SetButtons({ { "Reset", resetAll }, { "Apply", applyBuilder } })
+        if Scene then
+            local h, w = scaleNow()
+            p.dummy = Scene.Dummy(p.view, { motion = "idle", height = h, width = w })
+            p.dummy:Fit(1.2)
+            p.view:Orbit(true, 18)
+            p.view:OnShow(function(on)
+                if not on then return end
+                ui.boot()
+                if p.stamp ~= stamp then render(p) end
+            end)
+        end
+        ui.previews[1], ui.preview = p, p
 
         local listener = function()
             stamp = stamp + 1
             local rows = wornRows()
-            for _, p in ipairs(ui.previews) do
-                p.worn:SetItems(rows)
-                p.stat:Set(#rows > 0 and (#rows .. " items \194\183 " .. Builder.rig) or "nothing")
-                if p.view.IsShown and p.view:IsShown() then render(p) end
-            end
-            if ui.catalog then ui.catalog:Refresh() end
+            ui.worn:SetItems(rows)
+            ui.sum:Set(Builder.desc and (#rows > 0 and (#rows .. (#rows == 1 and " item" or " items")) or "nothing worn") or "loading...")
+            syncBody()
+            if p.view.IsShown and p.view:IsShown() then render(p) end
+            ui.catalog:Refresh()
+            ui.favorites:Refresh()
         end
         Avatar.listeners[#Avatar.listeners + 1] = listener
         Avatar.ui = ui
+        live = ui
 
         Util.onUnload(function()
             Catalog.gen = Catalog.gen + 1
-            for _, p in ipairs(ui.previews) do
-                p.stamp = -1
-                if p.model then pcall(function() p.model:Destroy() end) end
-                p.model = nil
-            end
+            p.stamp = -1
+            if p.model then pcall(function() p.model:Destroy() end) end
+            p.model, p.rig = nil, nil
             if Avatar.ui == ui then Avatar.ui = nil end
+            if live == ui then live = nil end
             if Shim.AvatarAdapter == A then Shim.AvatarAdapter = nil end
         end)
         return ui
     end
 end
-bootMark("avatar_page", PL3BootT, 5, 8)
+bootMark("avatar_page", PL3BootT, 6, 10)
 
 PL3BootT = PL3BootClock()
 do
@@ -2054,7 +2400,359 @@ do
         return made
     end
 end
-bootMark("esp_preview", PL3BootT, 6, 8)
+bootMark("esp_preview", PL3BootT, 7, 10)
+
+PL3BootT = PL3BootClock()
+do
+    local TRACER = {
+        Lightning = "lightning", Bolt = "lightning", Zigzag = "lightning", Glitch = "lightning", Heartrate = "lightning", ["Ion bolt"] = "lightning",
+        ["Smoke trail"] = "smoke", Wisp = "smoke", ["Smoke ribbon"] = "smoke", Ribbon = "smoke",
+    }
+    local SMOKE_TIME = { ["Smoke trail"] = true, Wisp = true }
+    local BODY = {
+        { "Zero-G float", "Balloon" }, { "Ascend", "Balloon" }, { "Ragdoll launch", "Puppet" }, { "Black hole", "Implode" }, { "Disintegrate", "Vaporize" },
+        { "Ghost", "Vaporize" }, { "Freeze", "Freeze" }, { "Confetti", "Glass" }, { "Melt", "Melt" }, { "Spaghettify", "Spaghettify" }, { "Balloon", "Balloon" },
+        { "Orbit", "Orbit" }, { "Glass shatter", "Glass" }, { "Magnetize", "Magnetize" }, { "Puppet", "Puppet" }, { "Time freeze", "Freeze" },
+        { "Implode", "Implode" }, { "Vaporize", "Vaporize" },
+    }
+    local OVERLAY = {
+        { "Dissolve", "Vaporize" }, { "Lightning", "Vaporize" }, { "Shockwave", "Glass" }, { "Sparks", "Vaporize" }, { "Pillar", "Spaghettify" },
+        { "Screen flash", "Vaporize" }, { "Soul rip", "Balloon" }, { "Pixelate", "Glass" }, { "Glitch", "Puppet" }, { "Tombstone", "Melt" },
+        { "Blackout ring", "Implode" }, { "Firework", "Glass" }, { "Crystallize", "Freeze" }, { "Holo-scan", "Vaporize" }, { "Anime slash", "Glass" },
+    }
+    local MOOD = {
+        Night = { time = 0, color = Color3.fromRGB(60, 70, 110), decay = Color3.fromRGB(10, 12, 30) },
+        Sunset = { time = 18.2, color = Color3.fromRGB(255, 160, 100), decay = Color3.fromRGB(120, 60, 90) },
+        Overcast = { time = 12, color = Color3.fromRGB(170, 175, 185), density = 0.55 },
+        Dusk = { time = 19.5, color = Color3.fromRGB(140, 110, 200), decay = Color3.fromRGB(40, 30, 80) },
+    }
+    local NIGHT_TOP, NIGHT_BOTTOM = Color3.fromRGB(5, 6, 12), Color3.fromRGB(26, 34, 56)
+    local DAY_TOP, DAY_BOTTOM = Color3.fromRGB(74, 140, 220), Color3.fromRGB(188, 220, 244)
+    local AMBIENT, OUTDOOR, WHITE = Color3.fromRGB(70, 70, 70), Color3.fromRGB(128, 128, 128), Color3.new(1, 1, 1)
+    local PAINT = {
+        Part = { "Color", { "Transparency" } },
+        Frame = { "BackgroundColor3", { "BackgroundTransparency" } },
+        TextLabel = { "TextColor3", { "TextTransparency", "TextStrokeTransparency" } },
+    }
+    local BASE_WIDTH, MIN_SHOT = 0.08, 0.4
+    local GAME_SHOT = 0.1
+    local HEAD_HIT, BODY_HIT = 87, 34
+
+    local built = setmetatable({}, { __mode = "k" })
+
+    local function flag(name, default)
+        return Shim.fastFlag(name, default)
+    end
+    local function on(name)
+        return flag(name, false) == true
+    end
+    local function opacity(name)
+        local el = Aster.Elements[name]
+        if el and el.Kind == "color" and type(el.Alpha) == "function" then return el:Alpha() end
+        return 1
+    end
+    local function clamp(value, low, high)
+        return math.max(low, math.min(high, value))
+    end
+    local function lift(color, k)
+        return Color3.new(math.min(1, color.R * k), math.min(1, color.G * k), math.min(1, color.B * k))
+    end
+    local function firstOf(map, list)
+        for _, pair in ipairs(list) do
+            if map[pair[1]] then return pair[2] end
+        end
+        return nil
+    end
+    local function later(seconds, fn)
+        if not (task and task.delay) then
+            fn()
+            return
+        end
+        task.delay(seconds, function()
+            if not Util.unloaded then Util.guard("fx preview", fn) end
+        end)
+    end
+
+    local function shootSpec()
+        local texture = flag("trace_texture", "Lightning")
+        local style = TRACER[texture]
+        if not style then style = on("trace_glow") and "beam" or "line" end
+        local color = on("trace_gradient") and "trace_grad_start" or "trace_color"
+        local shown = on("trace_on")
+        local life = GAME_SHOT
+        if SMOKE_TIME[texture] then
+            life = flag("trace_smoke_life", 1)
+        elseif flag("trace_game_timing", true) == false then
+            life = flag("trace_time", 4)
+        end
+        local opts = {
+            style = style, color = flag(color), width = BASE_WIDTH * clamp(flag("trace_width", 1), 0.2, 3),
+            life = math.max(MIN_SHOT, life), sparks = on("impact_on"),
+        }
+        local look = {
+            tracer = shown, alpha = shown and opacity(color) or 0,
+            sparkColor = flag("impact_color"), sparkAlpha = opacity("impact_color"), sparkSize = flag("impact_size", 1),
+        }
+        return opts, look
+    end
+
+    local function hitSpec(part)
+        part = part == "Head" and "Head" or "Torso"
+        local head = part == "Head"
+        local marker, number, flash = on("hit_marker"), on("dmg_on"), on("hit_cham_on")
+        local markerFlag = head and "hit_marker_head" or "hit_marker_color"
+        local numberFlag = head and "dmg_head" or "dmg_torso"
+        local life = 0
+        if marker then life = math.max(life, flag("hit_marker_time", 0.4)) end
+        if number then life = math.max(life, flag("dmg_time", 1.1)) end
+        if flash then life = math.max(life, flag("hit_cham_time", 0.8)) end
+        local opts = {
+            part = part, damage = head and HEAD_HIT or BODY_HIT, life = math.max(0.3, life),
+            markerColor = flag(markerFlag), color = flag(numberFlag), flash = flash,
+        }
+        local look = {
+            marker = marker, markerAlpha = opacity(markerFlag), number = number,
+            flashColor = flag("hit_cham_color"), flashAlpha = opacity("hit_cham_color"),
+        }
+        return opts, look
+    end
+
+    local function killSpec()
+        if not on("kill_fx") then return nil end
+        local body = firstOf(flag("kill_fx_corpse", {}), BODY)
+        local style = body or firstOf(flag("kill_fx_list", {}), OVERLAY)
+        if not style then return nil end
+        local seconds = body and flag("kill_fx_corpse_dur", 3) or flag("kill_fx_dur", 2.5)
+        return style, { time = clamp(seconds, 0.6, 8), hold = 0.6, color = flag("kill_fx_color") }
+    end
+
+    local function atmSpec()
+        local full = on("world_fullbright")
+        local mood = on("world_sky") and MOOD[flag("world_sky_preset", "Night")] or nil
+        local clock = on("world_time") and flag("world_time_v", 14) or 14
+        if mood then clock = mood.time end
+        if full then clock = 14 end
+        local bright = (not full and on("world_bright")) and flag("world_bright_v", 2) or 2
+        local exposure = on("world_exposure") and flag("world_exposure_v", 0) or 0
+        local ambient, outdoor = AMBIENT, OUTDOOR
+        if full then
+            ambient, outdoor = WHITE, WHITE
+        elseif on("world_ambient") then
+            ambient, outdoor = flag("world_ambient_in", ambient), flag("world_ambient_out", outdoor)
+        end
+        local angle = clock / 24 * 2 * math.pi
+        local day = clamp(0.5 - math.cos(angle), 0, 1)
+        local k = math.max(0.1, bright / 2) * 2 ^ exposure * (0.3 + 0.7 * day)
+        local tint, decay, density, haze
+        if on("world_atmos") then
+            tint, decay = flag("world_atmos_color", Color3.fromRGB(199, 199, 199)), flag("world_atmos_decay", Color3.fromRGB(106, 112, 125))
+            density, haze = flag("world_atmos_density", 0.3), flag("world_atmos_haze", 0) / 10
+        end
+        if mood then
+            tint, decay = mood.color or tint, mood.decay or decay
+            density = mood.density or density
+        end
+        local skyTop, skyBottom = decay or NIGHT_TOP:Lerp(DAY_TOP, day), tint or NIGHT_BOTTOM:Lerp(DAY_BOTTOM, day)
+        local fog = skyBottom
+        density = density or 0
+        if on("world_fog") and not full and not on("world_nofog") then
+            local span = math.max(1, flag("world_fog_end", 1500) - flag("world_fog_start", 0))
+            local thick = clamp(1 - math.log(span) / math.log(5000), 0, 1)
+            if thick > density then density, fog = thick, flag("world_fog_color", Color3.fromRGB(180, 190, 210)) end
+        end
+        return {
+            ambient = ambient, light = lift(outdoor, k), lightDir = Vector3.new(math.sin(angle), -math.max(0.2, -math.cos(angle)), 0.4),
+            skyTop = skyTop, skyBottom = skyBottom, fogColor = fog, density = density, haze = haze or 0,
+        }
+    end
+
+    local function dress(fx, rules, life)
+        local dim = {}
+        local function touch(item)
+            local rule, paint = rules[item.Name], PAINT[item.ClassName]
+            if not (rule and paint) then return end
+            if rule.color then item[paint[1]] = rule.color end
+            if rule.size then item.Size = item.Size * rule.size end
+            if rule.alpha and rule.alpha < 1 then
+                for _, prop in ipairs(paint[2]) do dim[#dim + 1] = { item, prop, rule.alpha } end
+            end
+        end
+        for _, item in ipairs(fx.items) do
+            touch(item)
+            for _, child in ipairs(item:GetChildren()) do touch(child) end
+        end
+        if #dim == 0 then return end
+        local function step()
+            for _, entry in ipairs(dim) do
+                local item, prop, alpha = entry[1], entry[2], entry[3]
+                item[prop] = 1 - alpha * (1 - item[prop])
+            end
+        end
+        step()
+        fx:Run(life, step)
+    end
+
+    function Shim.buildFxPreviews()
+        local Scene, cards = Aster.Scene, Pages.fxCards
+        if not (Scene and cards) then return nil end
+        local made = {}
+
+        local function stage(name, kind, motion)
+            local card = cards[name]
+            if not card or built[card] then return nil end
+            built[card] = true
+            local view = card:Preview({ kind = kind })
+            Scene.attach(view)
+            local dummy = Scene.Dummy(view, { motion = motion })
+            view:Fit()
+            return { view = view, dummy = dummy }
+        end
+
+        local function drive(entry, period, play)
+            local idle, wait = 1, 0
+            entry.view:OnShow(function(shown)
+                if shown then wait = math.max(wait, period() - 0.6) end
+            end)
+            entry.view:Loop(function(dt)
+                idle, wait = idle + dt, wait + dt
+                if wait >= period() then
+                    wait = 0
+                    play("auto")
+                end
+            end)
+            return function()
+                if entry.view:IsShown() and idle >= 0.25 then
+                    idle, wait = 0, 0
+                    play("change")
+                end
+            end
+        end
+
+        local shoot = stage("shoot", "shoot", "none")
+        if shoot then
+            shoot.spec = shootSpec
+            function shoot.play(how)
+                local opts, look = shoot.spec()
+                if not (look.tracer or opts.sparks) then
+                    if how == "manual" then Util.notify("tracers and impacts are off", "info", 2) end
+                    return nil
+                end
+                local fx = Scene.Shoot(shoot.view, shoot.dummy, opts)
+                Util.guard("fx preview shot", dress, fx, {
+                    Tracer = { alpha = look.alpha }, Puff = { alpha = look.alpha },
+                    Spark = { color = look.sparkColor, size = look.sparkSize, alpha = look.sparkAlpha },
+                }, opts.life)
+                return fx
+            end
+            local replay = drive(shoot, function()
+                return math.max(1.6, (shoot.spec()).life + 0.8)
+            end, shoot.play)
+            Util.changed({ "trace_*", "impact_*" }, replay)
+            shoot.view.SetButtons({
+                { "Shoot", function() shoot.play("manual") end },
+                { "Burst", function()
+                    for index = 0, 2 do later(index * 0.12, function() shoot.play(index == 0 and "manual" or "change") end) end
+                end },
+            })
+            made.shoot = shoot
+        end
+
+        local hit = stage("hit", "hit", "idle")
+        if hit then
+            local head = true
+            hit.spec = hitSpec
+            function hit.play(how, part)
+                local opts, look = hit.spec(part)
+                if not (look.marker or look.number or opts.flash) then
+                    if how == "manual" then Util.notify("hit marker, damage numbers and hit chams are off", "info", 2) end
+                    return nil
+                end
+                local fx = Scene.Hit(hit.view, hit.dummy, opts)
+                Util.guard("fx preview hit", dress, fx, {
+                    Marker = { alpha = look.marker and look.markerAlpha or 0 }, Damage = { alpha = look.number and 1 or 0 },
+                    HitFlash = { color = look.flashColor, alpha = look.flashAlpha },
+                }, opts.life)
+                return fx
+            end
+            local function cycle(how)
+                head = not head
+                hit.play(how, head and "Head" or "Torso")
+            end
+            local replay = drive(hit, function()
+                return math.max(1.8, (hit.spec()).life + 0.9)
+            end, cycle)
+            Util.changed({ "hit_marker*", "dmg_*", "hit_cham*" }, replay)
+            hit.view.SetButtons({
+                { "Body", function() hit.play("manual", "Torso") end },
+                { "Head", function() hit.play("manual", "Head") end },
+            })
+            made.hit = hit
+        end
+
+        local kill = stage("kill", "kill", "idle")
+        if kill then
+            kill.spec = killSpec
+            function kill.play(how)
+                local style, opts = kill.spec()
+                if not style then
+                    if how == "manual" then Util.notify("kill effects are off", "info", 2) end
+                    return nil
+                end
+                if how == "auto" and kill.dummy._kill then return nil end
+                if how == "manual" and on("killcam_notify") then Util.notify("killed Dummy", "kill", 2) end
+                return Scene.Kill(kill.view, kill.dummy, style, opts)
+            end
+            local replay = drive(kill, function()
+                local _, opts = kill.spec()
+                return opts and (opts.time + opts.hold + 1.4) or 4
+            end, kill.play)
+            Util.changed({ "kill_fx*", "killcam_notify" }, replay)
+            kill.view.SetButtons({
+                { "Kill", function() kill.play("manual") end },
+                { "Reset", function()
+                    if kill.dummy._kill then kill.dummy._kill:Stop() else kill.dummy:Reset() end
+                end },
+            })
+            made.kill = kill
+        end
+
+        local sky = stage("atmosphere", "atmosphere", "idle")
+        if sky then
+            sky.spec = atmSpec
+            sky.atm = Scene.Atmosphere(sky.view, sky.spec())
+            sky.view:Orbit(true)
+            Util.changed({
+                "world_atmos*", "world_time*", "world_bright*", "world_exposure*", "world_ambient*", "world_fog*", "world_nofog", "world_fullbright", "world_sky*",
+            }, function() sky.atm:Set(sky.spec()) end)
+            local function step(direction)
+                local option = Shim.Options.world_atmos_preset
+                local list = option and option.Values
+                if not (list and #list > 0) then return end
+                local at = 0
+                for index, name in ipairs(list) do
+                    if name == option.Value then at = index end
+                end
+                option:SetValue(list[(at - 1 + direction) % #list + 1])
+                local World = env.AsterPL and env.AsterPL.World
+                if World and type(World.atmosPreset) == "function" then Util.guard("atmosphere preset", World.atmosPreset) end
+            end
+            sky.step = step
+            sky.view.SetButtons({
+                { "Previous", function() step(-1) end },
+                { "Next", function() step(1) end },
+            })
+            made.atmosphere = sky
+        end
+
+        if next(made) == nil then return nil end
+        Shim.FxPreview = made
+        Util.onUnload(function()
+            if Shim.FxPreview == made then Shim.FxPreview = nil end
+        end)
+        return made
+    end
+end
+bootMark("fx_preview", PL3BootT, 8, 10)
 
 PL3BootT = PL3BootClock()
 PL_init = function(env)
@@ -20360,6 +21058,7 @@ do
             if data.reapply ~= nil then store.reapply = data.reapply end
             if type(data.proxy) == "string" then store.proxy = data.proxy end
             if type(data.classified) == "table" then store.classified = data.classified end
+            if type(data.favItems) == "table" then store.favItems = data.favItems end
         end
     end
 
@@ -23081,7 +23780,7 @@ getgenv().AsterPL = {
 Util.onUnload(function() getgenv().AsterPL = nil end)
 if env.yield then env.yield("99_loop", 18, 18) end
 end
-bootMark("pl", PL3BootT, 7, 8)
+bootMark("pl", PL3BootT, 9, 10)
 
 PL3BootT = PL3BootClock()
 do
@@ -23104,50 +23803,15 @@ do
 
     if ok then Util.guard("avatar page", Shim.buildAvatar, env.AsterPL) end
     if ok then Util.guard("esp preview", Shim.buildEspPreview) end
+    if ok and Shim.buildFxPreviews then Util.guard("fx previews", Shim.buildFxPreviews) end
     Util.guard("menu finish", Pages.finish)
 
     Util.stage("importing pl configs", 0.86)
     Util.guard("pl config import", Shim.Import.first)
 
     Util.stage("building settings", 0.88)
-    Util.guard("players bridge", function()
-        local PL = env.AsterPL
-        local relations = Aster._ and Aster._.Kinds and Aster._.Kinds.players
-        local Map = type(PL) == "table" and PL.Map or nil
-        if not (relations and type(relations.SetRelation) == "function" and type(relations.Relations) == "table" and Map and type(PL.Game) == "table" and type(PL.Game.relations) == "table") then return end
-        local TO_PL = { friend = "Friendly", target = "Priority", ignore = "Friendly" }
-        local TO_LIB = { Friendly = "friend", Priority = "target" }
-        local function pull(player)
-            local mark = TO_PL[relations.Relations[player.Name]]
-            if mark and PL.Game.relations[player.UserId] == nil then PL.Game.relations[player.UserId] = mark end
-        end
-        for _, player in ipairs(Players:GetPlayers()) do pull(player) end
-        Util.track(Players.PlayerAdded:Connect(pull))
-        local option = Shim.Options.pl_relation
-        if option then
-            option:OnChanged(function(value)
-                local player = not Map.syncing and Map.selectedPlayer() or nil
-                if player then relations.SetRelation(player.Name, TO_LIB[value] or "none") end
-            end)
-        end
-        local box = Pages.sections["Players/Main/Selected player"]
-        if box and type(PL.Avatar) == "table" and type(PL.Avatar.applyUser) == "function" then
-            box:Button({ Name = "Copy avatar", Callback = function()
-                local player = Map.selectedPlayer()
-                if player then task.spawn(PL.Avatar.applyUser, tostring(player.UserId)) else Util.notify("select a player first", "warn") end
-            end })
-            box:Button({ Name = "Copy profile link", Callback = function()
-                local player = Map.selectedPlayer()
-                if not player then return Util.notify("select a player first", "warn") end
-                local url = "https://www.roblox.com/users/" .. string.format("%.0f", player.UserId) .. "/profile"
-                if type(setclipboard) == "function" then pcall(setclipboard, url) end
-                Util.notify(url)
-            end })
-        end
-    end)
-
     Pages.settings = win:Builtins({
-        players = false,
+        players = Shim.playerHooks(),
         onPanic = function()
             for flag, value in pairs(Aster.Flags) do
                 local element = Aster.Elements[flag]
@@ -23155,6 +23819,7 @@ do
             end
         end,
     })
+    Util.guard("players link", Shim.linkPlayers, Pages.settings)
     Pages.tabs.settings = Pages.settings.Tab
     if ThemeManager then ThemeManager:ApplyToTab(Pages.settings.Tab) end
     if SaveManager then SaveManager:BuildConfigSection(Pages.settings.Tab) end
@@ -23177,4 +23842,4 @@ do
     for _, path in ipairs(Boot.missing) do Util.notify("could not load " .. path .. ", continuing without it", "warn") end
     Util.notify("loaded, press insert to toggle the menu", "ok")
 end
-bootMark("tail", PL3BootT, 8, 8)
+bootMark("tail", PL3BootT, 10, 10)

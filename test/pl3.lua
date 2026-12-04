@@ -287,7 +287,7 @@ function Boot.checkLibrary()
     end
     return false
 end
-bootMark("boot", PL3BootT, 1, 10)
+bootMark("boot", PL3BootT, 1, 12)
 
 PL3BootT = PL3BootClock()
 do
@@ -307,11 +307,15 @@ do
         return { name = "preview", id = id, main = {}, subs = {}, host = kind }
     end
 
+    local function T(name, id)
+        return { name = name, id = id, main = {}, subs = {}, tool = id }
+    end
+
     local LAYOUT = {
         { "combat", "combat", {
             { name = "legitbot", views = {
                 { name = "aimbot", icon = "target",
-                    left = { C("aim assist", "Legit/Aim/Aim assist") },
+                    left = { C("aim assist", "Legit/Aim/Aim assist"), T("aim training", "aimtrain") },
                     right = { C("smoothing", "Legit/Aim/Smoothing / Humanize"), C("checks", "Legit/Aim/Checks"), C("fov circle", "Legit/Aim/FOV circle") } },
                 { name = "silent aim", icon = "ignore",
                     left = { C("silent aim", "Legit/Silent/Silent aim"), C("checks", "Legit/Silent/Checks"), C("fov circle", "Legit/Silent/FOV circle") },
@@ -330,8 +334,8 @@ do
             } },
             { name = "others", views = {
                 { name = "guns & wallbang", icon = "rifles",
-                    left = { C("gun mods", "Rage/Gun/Gun mods"), C("weapon utility", "Rage/Gun/Weapon utility"), C("wallbang", "Rage/Gun/Wallbang") },
-                    right = { C("wallbang assist", "Rage/Gun/Wallbang assist") } },
+                    left = { C("gun mods", "Rage/Gun/Gun mods"), C("weapon utility", "Rage/Gun/Weapon utility") },
+                    right = { C("wallbang", "Rage/Gun/Wallbang"), C("wallbang assist", "Rage/Gun/Wallbang assist") } },
                 { name = "auto actions", icon = "gear",
                     left = { C("melee aura", "Misc/Combat/Melee aura"), C("auto taze", "Misc/Combat/Auto taze") },
                     right = { C("auto arrest", "Misc/Combat/Auto arrest") } },
@@ -429,7 +433,7 @@ do
 
     Pages.pages, Pages.first, Pages.tabOf, Pages.hidden, Pages.kept = {}, {}, {}, HIDDEN, KEPT
     Pages.slots, Pages.sections, Pages.seen, Pages.fallback, Pages.tree = {}, {}, {}, {}, {}
-    Pages.fxCards, Pages.stashed = {}, {}
+    Pages.fxCards, Pages.stashed, Pages.toolCards = {}, {}, {}
     for _, key in ipairs(NO_PAGE) do Pages.pages[key] = false end
 
     local function slug(text)
@@ -466,6 +470,7 @@ do
                     if ok then
                         entry[side][#entry[side] + 1] = { name = def.name, card = card, main = def.main, subs = def.subs, host = def.host }
                         if def.host == "esp" then Pages.espCard = card elseif def.host then Pages.fxCards[def.host] = card end
+                        if def.tool then Pages.toolCards[def.tool] = card end
                         for _, key in ipairs(def.main) do
                             Pages.slots[key] = { box = card }
                             vote(key, page)
@@ -558,7 +563,7 @@ do
         Util.guard("menu unindex", unindex)
     end
 end
-bootMark("menu", PL3BootT, 2, 10)
+bootMark("menu", PL3BootT, 2, 12)
 
 PL3BootT = PL3BootClock()
 do
@@ -1156,7 +1161,7 @@ do
     Shim.ThemeManager, Shim.SaveManager = ThemeManager, SaveManager
     Shim.fastFlag, Shim.stats, Shim.opaque, Shim.plain = fastFlag, stats, OPAQUE, plain
 end
-bootMark("shim", PL3BootT, 3, 10)
+bootMark("shim", PL3BootT, 3, 12)
 
 PL3BootT = PL3BootClock()
 do
@@ -1300,7 +1305,260 @@ do
         return true
     end
 end
-bootMark("players", PL3BootT, 4, 10)
+bootMark("players", PL3BootT, 4, 12)
+
+PL3BootT = PL3BootClock()
+do
+    local ARM = 4
+    local WIDTH, HEIGHT, PAD = 300, 126, 14
+    local Prompt = { armed = {}, wrapped = {}, guarded = false, now = type(tick) == "function" and tick or os.clock }
+
+    local function internals()
+        local I = Aster._
+        if type(I) ~= "table" or not (Aster.Gui and Aster.Gui.Popup) then return nil end
+        local Layer = I.Layer
+        if type(Layer) ~= "table" or type(Layer.open) ~= "function" or type(Layer.button) ~= "function" then return nil end
+        for _, key in ipairs({ "Util", "Theme", "Text", "Input", "Anim" }) do
+            if type(I[key]) ~= "table" then return nil end
+        end
+        if type(I.Util.new) ~= "function" or type(I.Theme.bind) ~= "function" or type(I.Text.caps) ~= "function" or type(I.Input.onKey) ~= "function" or type(I.Anim.to) ~= "function" then return nil end
+        return I
+    end
+
+    local function dialog(I, opts)
+        local U, Layer, Theme, Text, Input, Anim = I.Util, I.Layer, I.Theme, I.Text, I.Input, I.Anim
+        local popupGui = Aster.Gui.Popup
+        local scrim = U.new("TextButton", {
+            Name = "PromptScrim", ZIndex = 5, Active = true, BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.5,
+            Size = UDim2.fromScale(1, 1), Parent = popupGui,
+        })
+        local answered, handle, shown = false, nil, {}
+        local function settle(accept)
+            if answered then return end
+            answered = true
+            Prompt.current = nil
+            if handle and not handle.Closed then handle.Close() end
+            local fn = accept and opts.onConfirm or opts.onCancel
+            if fn then Util.guard("prompt " .. tostring(opts.title), fn) end
+        end
+        local function label(parent, name, style, token, y, height, text)
+            return U.new("TextLabel", {
+                Name = name, Text = text, TextStyle = style, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+                Position = UDim2.fromOffset(PAD, y), Size = UDim2.new(1, -2 * PAD, 0, height), Theme = { TextColor3 = token }, Parent = parent,
+            })
+        end
+        handle = Layer.open(scrim, function(frame, popup)
+            frame.Active = true
+            label(frame, "Title", "small", "tx4", 12, 10, Text.caps("small", tostring(opts.title)))
+            label(frame, "Subject", "bold", "tx", 30, 16, tostring(opts.subject or ""))
+            local detail = label(frame, "Detail", "body", "tx3", 50, 28, tostring(opts.detail or ""))
+            detail.TextWrapped = true
+            detail.TextYAlignment = Enum.TextYAlignment.Top
+            local half = (WIDTH - 2 * PAD - 12) / 2
+            local function button(name, text, x, token, fn)
+                local made = Layer.button(frame, text, fn, { name = name, width = half, height = 24, position = UDim2.fromOffset(x, 92) })
+                local stroke = made.Frame:FindFirstChildOfClass("UIStroke")
+                if stroke and token then Theme.bind(stroke, "Color", token) end
+                return made
+            end
+            shown.Confirm = button("Confirm", tostring(opts.confirm or "Confirm"), PAD, opts.danger and "bad" or "accent", function() settle(true) end)
+            shown.Cancel = button("Cancel", "Cancel", PAD + half + 12, nil, function() settle(false) end)
+            popup.Maid:Add(Input.onKey(function(name, down, _, processed)
+                if down and not processed and (name == "return" or name == "keypadenter") then settle(true) end
+            end))
+            popup.Maid:Add(scrim.MouseButton1Click:Connect(function() settle(false) end))
+            popup.Maid:Add(scrim)
+        end, { width = WIDTH, height = HEIGHT, box = scrim, toggle = false, onClose = function() if not answered then settle(false) end end })
+        if not handle or handle.Closed then
+            pcall(function() scrim:Destroy() end)
+            return nil
+        end
+        local port = popupGui.AbsoluteSize
+        local x, y = U.snap((port.X - WIDTH) / 2), U.snap((port.Y - HEIGHT) / 2)
+        Anim.stop(handle.Frame, "Position")
+        handle.Frame.Position = UDim2.fromOffset(x, y - 3)
+        Anim.to(handle.Frame, { Position = UDim2.fromOffset(x, y) }, "fade")
+        shown.Frame, shown.Scrim, shown.opts, shown.settle = handle.Frame, scrim, opts, settle
+        Prompt.current = shown
+        return shown
+    end
+
+    local function nudge(opts)
+        local key = tostring(opts.title) .. "|" .. tostring(opts.subject)
+        local at = Prompt.armed[key]
+        if at and Prompt.now() - at <= ARM then
+            Prompt.armed = {}
+            Util.guard("prompt " .. tostring(opts.title), opts.onConfirm)
+            return nil
+        end
+        Prompt.armed = { [key] = Prompt.now() }
+        Util.notify(tostring(opts.title) .. " " .. tostring(opts.subject) .. ": click again within " .. ARM .. " s to confirm", "warn", ARM)
+        return nil
+    end
+
+    Prompt.internals = internals
+
+    function Prompt.cancel()
+        local current = Prompt.current
+        if current then current.settle(false) end
+    end
+
+    function Prompt.ask(opts)
+        Prompt.cancel()
+        local I = not Util.unloaded and internals() or nil
+        if I then
+            local ok, made = pcall(dialog, I, opts)
+            if ok and made then return made end
+            if not ok then Util.note("prompt dialog", "confirm prompt failed, using a notification:", made) end
+        end
+        return nudge(opts)
+    end
+
+    local function chosen(h)
+        local Store = Aster._.Store
+        local name = h.List and h.List:Selected() or Store.Selected
+        if type(name) ~= "string" or name == "" or not Store.exists(name) then return nil end
+        return Store.cfgName(name)
+    end
+
+    local function wrap(item, key, make)
+        if type(item) ~= "table" or type(item[key]) ~= "function" then return false end
+        local inner = item[key]
+        local outer = make(inner)
+        item[key] = outer
+        Prompt.wrapped[#Prompt.wrapped + 1] = { item = item, key = key, inner = inner, outer = outer }
+        return true
+    end
+
+    local function overwrite(name, inner, ...)
+        local args = table.pack(...)
+        Prompt.ask({
+            title = "overwrite config", subject = name, detail = "replaces the saved settings with your current ones", confirm = "Overwrite", danger = true,
+            onConfirm = function() inner(table.unpack(args, 1, args.n)) end,
+        })
+    end
+
+    local function remove(name, run)
+        Prompt.ask({ title = "delete config", subject = name, detail = "the saved file is removed, this cannot be undone", confirm = "Delete", danger = true, onConfirm = run })
+    end
+
+    local function guardMenu(h, Layer)
+        local original = Layer.menu
+        if type(original) ~= "function" or not (h.List and h.List.Row) then return false end
+        local function menu(anchor, items, opts)
+            local list = type(items) == "function" and items() or items
+            local inside = false
+            if type(list) == "table" and typeof(anchor) == "Instance" then
+                local ok, yes = pcall(function() return anchor:IsDescendantOf(h.List.Row) end)
+                inside = ok and yes == true
+            end
+            if inside then
+                local copy = {}
+                for index, item in ipairs(list) do
+                    if type(item) == "table" and item.text == "delete" and type(item.callback) == "function" then
+                        local inner, entry = item.callback, {}
+                        for k, v in pairs(item) do entry[k] = v end
+                        entry.callback = function()
+                            local name = chosen(h)
+                            if not name then return inner() end
+                            remove(name, inner)
+                        end
+                        item = entry
+                    end
+                    copy[index] = item
+                end
+                list = copy
+            end
+            return original(anchor, list, opts)
+        end
+        Layer.menu = menu
+        Prompt.menu = { layer = Layer, original = original, hook = menu }
+        return true
+    end
+
+    local function guardHeader(Store)
+        if not (win and type(win._saveConfig) == "function") then return false end
+        local had, inner = rawget(win, "_saveConfig"), win._saveConfig
+        local function save(self, ...)
+            local name = Store.Selected
+            if not Store.exists(name) then return inner(self, ...) end
+            overwrite(Store.cfgName(name), inner, self, ...)
+        end
+        win._saveConfig = save
+        Prompt.header = { owner = win, had = had, hook = save }
+        return true
+    end
+
+    function Prompt.guardConfigs(h)
+        local I = Aster._
+        local Store = type(I) == "table" and I.Store or nil
+        if type(h) ~= "table" or type(Store) ~= "table" or type(Store.exists) ~= "function" or type(Store.cfgName) ~= "function" then return false end
+        Prompt.unguard()
+        local made = {}
+        local function create(inner)
+            return function(...)
+                local name = Store.cfgName(h.Name and h.Name.Value or "")
+                if name == "" or Store.exists(name) then return inner(...) end
+                local args = table.pack(...)
+                Prompt.ask({
+                    title = "create config", subject = name, detail = "saves your current settings under this name", confirm = "Create",
+                    onConfirm = function() inner(table.unpack(args, 1, args.n)) end,
+                })
+            end
+        end
+        made.create = h.Create ~= nil and wrap(h.Create.Opts, "callback", create)
+        made.enter = h.Name ~= nil and wrap(h.Name.Opts, "enter", create)
+        for _, item in ipairs(h.Buttons and h.Buttons.Opts and h.Buttons.Opts.items or {}) do
+            if item.name == "Save" then
+                made.save = wrap(item, "callback", function(inner)
+                    return function(...)
+                        local name = chosen(h)
+                        if not name then return inner(...) end
+                        overwrite(name, inner, ...)
+                    end
+                end)
+            elseif item.name == "Delete" then
+                made.delete = wrap(item, "callback", function(inner)
+                    return function(...)
+                        local name = chosen(h)
+                        if not name then return inner(...) end
+                        local args = table.pack(...)
+                        remove(name, function()
+                            inner(table.unpack(args, 1, args.n))
+                            if Store.exists(name) then inner(table.unpack(args, 1, args.n)) end
+                        end)
+                    end
+                end)
+            end
+        end
+        made.menu = I.Layer ~= nil and guardMenu(h, I.Layer)
+        made.header = guardHeader(Store)
+        for _, key in ipairs({ "create", "enter", "save", "delete", "menu", "header" }) do
+            if not made[key] then Util.note("prompt guard " .. key, "config prompt: could not wrap", key) end
+        end
+        Prompt.guarded, Prompt.made = true, made
+        return made.create == true and made.save == true and made.delete == true
+    end
+
+    function Prompt.unguard()
+        Prompt.cancel()
+        for index = #Prompt.wrapped, 1, -1 do
+            local entry = Prompt.wrapped[index]
+            if entry.item[entry.key] == entry.outer then entry.item[entry.key] = entry.inner end
+        end
+        Prompt.wrapped = {}
+        local menu = Prompt.menu
+        if menu and menu.layer.menu == menu.hook then menu.layer.menu = menu.original end
+        local header = Prompt.header
+        if header and header.owner._saveConfig == header.hook then header.owner._saveConfig = header.had end
+        Prompt.menu, Prompt.header, Prompt.guarded = nil, nil, false
+    end
+
+    Util.onUnload(Prompt.unguard)
+
+    Shim.Prompt = Prompt
+end
+bootMark("prompt", PL3BootT, 5, 12)
 
 PL3BootT = PL3BootClock()
 do
@@ -1468,21 +1726,27 @@ do
         local card = page:Card({ name = "import pl configs", side = "right" })
         Import.card = card
         local pick = card:Dropdown({ name = "Old config", options = names, default = names[1], save = false })
-        card:Button({ name = "Import", callback = function()
-            local name = pick.Value
+        local function run(name)
             local applied, skipped, saved, why = Import.load(name)
             if applied == nil then
                 Util.notify("could not read " .. tostring(name), "warn")
             else
                 Util.notify(tostring(name) .. ": " .. applied .. " settings applied, " .. skipped .. " skipped" .. (saved and ", saved as a config" or ", not saved: " .. tostring(why)), "ok")
             end
+        end
+        card:Button({ name = "Import", callback = function()
+            local name = pick.Value
+            Shim.Prompt.ask({
+                title = "import pl config", subject = tostring(name), detail = "applies it to your current settings now", confirm = "Import", danger = true,
+                onConfirm = function() run(name) end,
+            })
         end })
         return card
     end
 
     Shim.Import = Import
 end
-bootMark("import", PL3BootT, 5, 10)
+bootMark("import", PL3BootT, 6, 12)
 
 PL3BootT = PL3BootClock()
 do
@@ -2316,7 +2580,7 @@ do
         return ui
     end
 end
-bootMark("avatar_page", PL3BootT, 6, 10)
+bootMark("avatar_page", PL3BootT, 7, 12)
 
 PL3BootT = PL3BootClock()
 do
@@ -2400,7 +2664,7 @@ do
         return made
     end
 end
-bootMark("esp_preview", PL3BootT, 7, 10)
+bootMark("esp_preview", PL3BootT, 8, 12)
 
 PL3BootT = PL3BootClock()
 do
@@ -2752,7 +3016,7 @@ do
         return made
     end
 end
-bootMark("fx_preview", PL3BootT, 8, 10)
+bootMark("fx_preview", PL3BootT, 9, 12)
 
 PL3BootT = PL3BootClock()
 PL_init = function(env)
@@ -14180,6 +14444,596 @@ do
     end
     Combat.has = has
 
+    local SafeZone = { pad = 6, static = {}, dynamic = {}, merged = {}, builtAt = -1e9, building = false }
+    Combat.SafeZone, Combat.safeZone = SafeZone, SafeZone
+    Util.SafeZone, Util.safeZone = SafeZone, SafeZone
+    SafeZone.models = { Prison_OuterWall = true, Prison_Cellblock = true, Prison_spawn = true, Prison_Fences = true, Prison_guardtower = true, GuardBooth = true, CellDoors = true }
+
+    do
+        local INF = math.huge
+
+        local function box(name, x0, x1, z0, z1)
+            return { name = name, x0 = x0, x1 = x1, z0 = z0, z1 = z1, y0 = -INF, y1 = INF }
+        end
+
+        local function vector(value)
+            return typeof(value) == "Vector3" and value.X == value.X and value.Y == value.Y and value.Z == value.Z
+        end
+
+        function SafeZone.slab(start, delta, low, high, t0, t1)
+            if delta > -1e-9 and delta < 1e-9 then
+                if start < low or start > high then return nil end
+                return t0, t1
+            end
+            local a, b = (low - start) / delta, (high - start) / delta
+            if a > b then a, b = b, a end
+            if a > t0 then t0 = a end
+            if b < t1 then t1 = b end
+            if t0 > t1 then return nil end
+            return t0, t1
+        end
+
+        SafeZone.static = { box("prison compound", 486, 1062, 2047, 2612), box("prison gate", 463, 527, 2194, 2267) }
+        SafeZone.merged = SafeZone.static
+
+        local function halfExtent(part)
+            local cf, size = part.CFrame, part.Size
+            local right, up, back = cf.RightVector, cf.UpVector, cf.LookVector
+            local hx, hy, hz = size.X / 2, size.Y / 2, size.Z / 2
+            return math.abs(right.X) * hx + math.abs(up.X) * hy + math.abs(back.X) * hz, math.abs(right.Z) * hx + math.abs(up.Z) * hy + math.abs(back.Z) * hz
+        end
+
+        function SafeZone.refresh(now)
+            if SafeZone.building then return end
+            SafeZone.building, SafeZone.builtAt = true, now
+            task.spawn(function()
+                local found, seen = {}, 0
+                pcall(function()
+                    for _, root in ipairs(Workspace:GetChildren()) do
+                        if SafeZone.models[root.Name] then
+                            local x0, x1, z0, z1
+                            local function take(part)
+                                local size = part.Size
+                                if typeof(size) ~= "Vector3" or size.Magnitude > 3000 then return end
+                                local at = part.Position
+                                if math.abs(at.X) > 1e5 or math.abs(at.Z) > 1e5 then return end
+                                local ex, ez = halfExtent(part)
+                                x0, x1 = math.min(x0 or at.X - ex, at.X - ex), math.max(x1 or at.X + ex, at.X + ex)
+                                z0, z1 = math.min(z0 or at.Z - ez, at.Z - ez), math.max(z1 or at.Z + ez, at.Z + ez)
+                            end
+                            if root:IsA("BasePart") then take(root) end
+                            for _, part in ipairs(root:GetDescendants()) do
+                                if part:IsA("BasePart") then take(part) end
+                                seen = seen + 1
+                                if seen % 1500 == 0 then task.wait() end
+                            end
+                            if x0 and x1 - x0 < 1500 and z1 - z0 < 1500 then found[#found + 1] = box(root.Name, x0, x1, z0, z1) end
+                        end
+                    end
+                end)
+                local merged = {}
+                for _, item in ipairs(SafeZone.static) do merged[#merged + 1] = item end
+                for _, item in ipairs(found) do merged[#merged + 1] = item end
+                SafeZone.dynamic, SafeZone.merged, SafeZone.building = found, merged, false
+            end)
+        end
+
+        function SafeZone.list()
+            local now = clock()
+            if not SafeZone.building and now - SafeZone.builtAt > 120 then SafeZone.refresh(now) end
+            return SafeZone.merged
+        end
+
+        function SafeZone.state()
+            local character = Game.localCharacter()
+            if not character or Game.team(LocalPlayer) ~= "Criminals" then return false, false end
+            return true, character:FindFirstChildOfClass("ForceField") ~= nil
+        end
+
+        function SafeZone.active()
+            if not flag("rb_void_zone", true) then return false end
+            local criminal, forcefield = SafeZone.state()
+            return criminal and forcefield
+        end
+
+        function SafeZone.contains(position)
+            if not vector(position) then return false end
+            local pad = SafeZone.pad
+            for _, item in ipairs(SafeZone.list()) do
+                if position.X >= item.x0 - pad and position.X <= item.x1 + pad and position.Z >= item.z0 - pad and position.Z <= item.z1 + pad then
+                    return true, item.name
+                end
+            end
+            return false
+        end
+
+        function SafeZone.allowed(position)
+            if not vector(position) then return false, "invalid position" end
+            if not SafeZone.active() then return true, "zone off" end
+            local inside, name = SafeZone.contains(position)
+            if inside then return false, "inside the prison (" .. name .. ")" end
+            return true, "outside the prison"
+        end
+
+        function SafeZone.pathAllowed(from, to)
+            if not (vector(from) and vector(to)) then return false, "invalid position" end
+            if not SafeZone.active() then return true, "zone off" end
+            local pad, delta, spans = SafeZone.pad, to - from, {}
+            for _, item in ipairs(SafeZone.list()) do
+                local t0, t1 = SafeZone.slab(from.X, delta.X, item.x0 - pad, item.x1 + pad, 0, 1)
+                if t0 then t0, t1 = SafeZone.slab(from.Z, delta.Z, item.z0 - pad, item.z1 + pad, t0, t1) end
+                if t0 then spans[#spans + 1] = { t0, t1, item.name } end
+            end
+            if #spans == 0 then return true, "path clear" end
+            table.sort(spans, function(a, b) return a[1] < b[1] end)
+            local reach = 0
+            for _, span in ipairs(spans) do
+                if span[1] > reach + 1e-6 then return false, "path crosses the prison (" .. span[3] .. ")" end
+                reach = math.max(reach, span[2])
+            end
+            if reach >= 1 - 1e-6 then return false, "path ends inside the prison" end
+            return true, "path leaves the prison"
+        end
+    end
+
+    local KillBricks = { list = {}, parts = {}, byPart = {}, late = {}, ready = false, scanning = false, scannedAt = -1e9, prunedAt = 0, connected = false, dirty = false }
+    local VoidKit = {
+        pool = { key = "", at = -1e9, from = ZERO, list = {} }, snapshot = {}, snapshotCount = 0, evals = 0, rays = 0, why = {},
+        notified = false, notifiedAt = -1e9, status = nil, tries = 18, size = 10, tier = 0.12, hysteresis = 0.2, move = 8, gap = 0.1, budget = 600,
+    }
+    Combat.killBricks, Combat.voidKit = KillBricks, VoidKit
+
+    do
+        local K, VK = KillBricks, VoidKit
+        local BUILTIN = { "kill", "lava", "death", "deadly", "acid", "hurt", "damage", "toxic", "spike", "laser", "poison", "magma", "hazard", "lethal", "electr", "shock" }
+        local BODY = { Vector3.new(0, 1.5, 0), Vector3.new(0, -2, 0) }
+        local slab = SafeZone.slab
+
+        local function finite(value)
+            return typeof(value) == "Vector3" and value.X == value.X and value.Y == value.Y and value.Z == value.Z
+                and math.abs(value.X) < 1e9 and math.abs(value.Y) < 1e9 and math.abs(value.Z) < 1e9
+        end
+
+        local function named(text, words)
+            text = string.lower(text)
+            for _, word in ipairs(words) do
+                if string.find(text, word, 1, true) then return true end
+            end
+            return false
+        end
+
+        function K.words()
+            local text = string.lower(tostring(flag("rb_void_safe_names", "kill,lava,death,deadly,acid,hurt,damage,toxic,spike,laser")))
+            if text ~= K.text then
+                local words, seen = {}, {}
+                for word in string.gmatch(text, "[^,%s]+") do
+                    if not seen[word] then
+                        seen[word] = true
+                        words[#words + 1] = word
+                    end
+                end
+                for _, word in ipairs(BUILTIN) do
+                    if not seen[word] then
+                        seen[word] = true
+                        words[#words + 1] = word
+                    end
+                end
+                K.text, K.wordList = text, words
+                if K.ready then K.dirty = true end
+            end
+            return K.wordList
+        end
+
+        function K.kind(part)
+            local words = K.words()
+            local size = part.Size
+            if typeof(size) ~= "Vector3" or size.Magnitude > 30000 then return nil end
+            local node, depth, hit = part, 0, nil
+            while node and node ~= Workspace and depth < 4 do
+                if depth > 0 and node:FindFirstChildOfClass("Humanoid") then return nil end
+                if not hit and named(node.Name, words) then hit = "name" end
+                node, depth = node.Parent, depth + 1
+            end
+            if hit then return hit end
+            local tagged, tags = pcall(function() return part:GetTags() end)
+            if tagged and type(tags) == "table" then
+                for _, tag in ipairs(tags) do
+                    if named(tostring(tag), words) then return "tag" end
+                end
+            end
+            local read, attributes = pcall(function() return part:GetAttributes() end)
+            if read and type(attributes) == "table" then
+                for key, value in pairs(attributes) do
+                    if value ~= false and value ~= 0 and value ~= "" and named(tostring(key), words) then return "attribute" end
+                end
+            end
+            if part.Material == Enum.Material.CrackedLava then return "lava" end
+            if part.Transparency >= 0.9 and part:FindFirstChildOfClass("TouchTransmitter") then return "touch" end
+            return nil
+        end
+
+        function K.sync()
+            local parts = K.parts
+            for index = #parts, 1, -1 do parts[index] = nil end
+            for index, entry in ipairs(K.list) do parts[index] = entry.part end
+        end
+
+        function K.add(part)
+            if K.byPart[part] or #K.list >= 600 then return false end
+            local kind = K.kind(part)
+            if not kind then return false end
+            local entry = { part = part, kind = kind, size = part.Size }
+            K.byPart[part] = entry
+            K.list[#K.list + 1] = entry
+            K.parts[#K.parts + 1] = part
+            return true
+        end
+
+        function K.drop(part)
+            local entry = K.byPart[part]
+            if not entry then return end
+            K.byPart[part] = nil
+            for index, other in ipairs(K.list) do
+                if other == entry then
+                    table.remove(K.list, index)
+                    break
+                end
+            end
+            K.sync()
+        end
+
+        function K.prune()
+            local dropped = false
+            for index = #K.list, 1, -1 do
+                local entry = K.list[index]
+                if not entry.part:IsDescendantOf(Workspace) then
+                    K.byPart[entry.part] = nil
+                    table.remove(K.list, index)
+                    dropped = true
+                end
+            end
+            if dropped then K.sync() end
+        end
+
+        function K.scan(now)
+            if K.scanning then return end
+            K.scanning, K.scannedAt = true, now
+            task.spawn(function()
+                local found, byPart = {}, {}
+                pcall(function()
+                    for index, item in ipairs(Workspace:GetDescendants()) do
+                        if item:IsA("BasePart") and #found < 600 then
+                            local kind = K.kind(item)
+                            if kind then
+                                local entry = { part = item, kind = kind, size = item.Size }
+                                found[#found + 1] = entry
+                                byPart[item] = entry
+                            end
+                        end
+                        if index % 3000 == 0 then task.wait() end
+                    end
+                end)
+                K.list, K.byPart = found, byPart
+                K.sync()
+                local late = K.late
+                K.late = {}
+                for _, part in ipairs(late) do K.add(part) end
+                K.ready, K.scanning = true, false
+            end)
+        end
+
+        function K.connect()
+            if K.connected then return end
+            K.connected = true
+            Util.track(Workspace.DescendantAdded:Connect(function(item)
+                if not item:IsA("BasePart") then return end
+                if K.scanning then K.late[#K.late + 1] = item end
+                K.add(item)
+            end))
+            Util.track(Workspace.DescendantRemoving:Connect(function(item)
+                if K.byPart[item] then K.drop(item) end
+            end))
+        end
+
+        function K.ensure(now)
+            K.connect()
+            K.words()
+            if not K.ready then
+                if not K.scanning then K.scan(now) end
+                return
+            end
+            if K.dirty and not K.scanning then
+                K.dirty = false
+                K.scan(now)
+                return
+            end
+            if now - K.prunedAt > 3 then
+                K.prunedAt = now
+                K.prune()
+            end
+            if not K.scanning and now - K.scannedAt > 30 then K.scan(now) end
+        end
+
+        function K.distance(entry, point)
+            local part, size = entry.part, entry.size
+            local rel = part.CFrame:PointToObjectSpace(point)
+            local dx = math.max(math.abs(rel.X) - size.X / 2, 0)
+            local dy = math.max(math.abs(rel.Y) - size.Y / 2, 0)
+            local dz = math.max(math.abs(rel.Z) - size.Z / 2, 0)
+            return math.sqrt(dx * dx + dy * dy + dz * dz)
+        end
+
+        function K.near(point, margin)
+            for _, entry in ipairs(K.list) do
+                local part = entry.part
+                if part.Parent and (part.Position - point).Magnitude <= entry.size.Magnitude / 2 + margin then
+                    local distance = K.distance(entry, point)
+                    if distance <= margin then return entry, distance end
+                end
+            end
+            return nil
+        end
+
+        local function overlap(size, a, v, grow)
+            local t0, t1 = slab(a.X, v.X, -size.X / 2 - grow, size.X / 2 + grow, 0, 1)
+            if t0 then t0, t1 = slab(a.Y, v.Y, -size.Y / 2 - grow, size.Y / 2 + grow, t0, t1) end
+            if t0 then t0, t1 = slab(a.Z, v.Z, -size.Z / 2 - grow, size.Z / 2 + grow, t0, t1) end
+            return t0
+        end
+
+        function K.crosses(from, to, margin)
+            local grow = math.min(margin, 2)
+            local delta = to - from
+            local length = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
+            for _, entry in ipairs(K.list) do
+                local part, size = entry.part, entry.size
+                if part.Parent and entry.kind ~= "touch" then
+                    local center = part.Position
+                    local t = 0
+                    if length > 0 then
+                        t = math.clamp(((center.X - from.X) * delta.X + (center.Y - from.Y) * delta.Y + (center.Z - from.Z) * delta.Z) / length, 0, 1)
+                    end
+                    if (from + delta * t - center).Magnitude <= size.Magnitude / 2 + grow then
+                        local cf = part.CFrame
+                        local a = cf:PointToObjectSpace(from)
+                        local v = cf:PointToObjectSpace(to) - a
+                        local entered = overlap(size, a, v, grow)
+                        if entered then
+                            local tight = overlap(size, a, v, math.min(grow, 0.5))
+                            if entered > 1e-6 or (tight and tight > 1e-6) then return entry end
+                        end
+                    end
+                end
+            end
+            return nil
+        end
+
+        local function killHeight()
+            local height = Workspace.FallenPartsDestroyHeight
+            if type(height) ~= "number" or height ~= height or height < -1e5 or height > 1e4 then height = -500 end
+            return height
+        end
+
+        local function ignoreList()
+            local list = {}
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player.Character then list[#list + 1] = player.Character end
+            end
+            local cam = Game.camera()
+            if cam then list[#list + 1] = cam end
+            return list
+        end
+
+        local function overlapParams(list)
+            local ok, params = pcall(function()
+                local made = OverlapParams.new()
+                made.FilterType = Enum.RaycastFilterType.Exclude
+                made.FilterDescendantsInstances = list
+                made.MaxParts = 16
+                return made
+            end)
+            return ok and params or nil
+        end
+
+        local function reach(tool)
+            local range = tool:GetAttribute("Range")
+            if type(range) ~= "number" then
+                local properties = Game.toolProperties(tool.Name)
+                range = properties and properties.Range
+            end
+            if type(range) ~= "number" or range <= 0 then range = 1100 end
+            return range
+        end
+
+        local function damaging(tool)
+            local damage = tool:GetAttribute("Damage")
+            if type(damage) ~= "number" then
+                local properties = Game.toolProperties(tool.Name)
+                damage = properties and properties.Damage
+            end
+            return damage == nil or damage > 0
+        end
+
+        function VK.settings()
+            return {
+                kill = flag("rb_void_safe", true),
+                zone = SafeZone.active(),
+                los = flag("rb_void_los", true),
+                margin = math.max(flag("rb_void_safe_margin", 4), 0),
+                interval = math.max(flag("rb_void_interval", 0.5), 0.05),
+            }
+        end
+
+        function VK.threats()
+            local list = {}
+            for _, record in ipairs(Entities.update()) do
+                local origin = record.head or record.root
+                if record.enemy and origin and Entities.live(record) and not Combat.down(record) then
+                    local tool = record.weaponTool
+                    local armed = tool ~= nil and Combat.isGun(tool)
+                    local weight, range = 0.25, 1100
+                    if armed then
+                        weight, range = damaging(tool) and 1 or 0.4, reach(tool)
+                    end
+                    list[#list + 1] = { player = record.player, origin = origin.Position, armed = armed, weight = weight, range = range }
+                end
+            end
+            return list
+        end
+
+        function VK.moved(threats)
+            for _, threat in ipairs(threats) do
+                local before = VK.snapshot[threat.player]
+                if not before or before.armed ~= threat.armed or (before.origin - threat.origin).Magnitude > VK.move then return true end
+            end
+            return #threats ~= VK.snapshotCount
+        end
+
+        function VK.danger(point, threats, params, ctx)
+            local score, lines = 0, 0
+            for _, threat in ipairs(threats) do
+                local distance = (point - threat.origin).Magnitude
+                if distance <= threat.range + 5 then
+                    local clear = 0
+                    for _, offset in ipairs(BODY) do
+                        ctx.rays = ctx.rays + 1
+                        if not Game.cast(threat.origin, point + offset - threat.origin, params) then clear = clear + 1 end
+                    end
+                    local near = 1 - math.min(distance / threat.range, 1)
+                    score = score + threat.weight * (clear / #BODY * (0.6 + 0.4 * near) + 0.02 * near)
+                    lines = lines + clear
+                end
+            end
+            return score, lines
+        end
+
+        function VK.occupied(point, ctx)
+            if not ctx or not ctx.overlap then return false end
+            local ok, parts = pcall(function() return Workspace:GetPartBoundsInBox(CFrame.new(point), Vector3.new(4, 5, 4), ctx.overlap) end)
+            if not ok or type(parts) ~= "table" then return false end
+            for _, part in ipairs(parts) do
+                if part.CanCollide ~= false or K.kind(part) then return true end
+            end
+            return false
+        end
+
+        function VK.valid(point, from, s, ctx)
+            if not finite(point) then return false, "invalid" end
+            if s.kill then
+                if point.Y < killHeight() + 20 then return false, "kill height" end
+                if VK.blocked and VK.blocked(point) then return false, "death zone" end
+                if K.near(point, s.margin) then return false, "kill brick" end
+                if K.crosses(from, point, s.margin) then return false, "kill brick path" end
+                if VK.occupied(point, ctx) then return false, "inside geometry" end
+            end
+            if s.zone then
+                if SafeZone.contains(point) then return false, "prison" end
+                if not SafeZone.pathAllowed(from, point) then return false, "prison path" end
+            end
+            return true
+        end
+
+        function VK.pathOk(from, point, s)
+            if s.kill and (K.near(point, s.margin) or K.crosses(from, point, s.margin)) then return false end
+            if s.zone and not SafeZone.pathAllowed(from, point) then return false end
+            return true
+        end
+
+        function VK.rebuild(generate, from, now, s, threats, key)
+            local previous = VK.pool
+            VK.evals = VK.evals + 1
+            local ignore = ignoreList()
+            local ctx = { overlap = s.kill and overlapParams(ignore) or nil, rays = 0 }
+            local params = (s.los and #threats > 0) and Game.newParams(ignore) or nil
+            local candidates = {}
+            if previous.key == key then
+                for _, item in ipairs(previous.list) do candidates[#candidates + 1] = { pos = item.pos, old = true } end
+            end
+            for _ = 1, VK.tries do
+                local ok, pos = pcall(generate)
+                if ok and pos then candidates[#candidates + 1] = { pos = pos } end
+            end
+            local scored = {}
+            for _, item in ipairs(candidates) do
+                local ok, why = VK.valid(item.pos, from, s, ctx)
+                if ok then
+                    item.score = 2
+                    if not params then
+                        item.score = 0
+                    elseif ctx.rays < VK.budget then
+                        item.score = VK.danger(item.pos, threats, params, ctx)
+                    end
+                    item.rank = item.score - (item.old and VK.hysteresis or 0)
+                    scored[#scored + 1] = item
+                else
+                    VK.why[why] = (VK.why[why] or 0) + 1
+                end
+            end
+            VK.rays = VK.rays + ctx.rays
+            table.sort(scored, function(a, b) return a.rank < b.rank end)
+            local pool = { key = key, at = now, from = from, list = {} }
+            if scored[1] then
+                local limit = scored[1].rank + VK.tier
+                for _, item in ipairs(scored) do
+                    if item.rank > limit or #pool.list >= VK.size then break end
+                    pool.list[#pool.list + 1] = { pos = item.pos, score = item.score }
+                end
+                pool.best = scored[1].score
+            end
+            VK.snapshot, VK.snapshotCount = {}, #threats
+            for _, threat in ipairs(threats) do VK.snapshot[threat.player] = { origin = threat.origin, armed = threat.armed } end
+            VK.pool = pool
+            return pool
+        end
+
+        function VK.none(now)
+            VK.status = "no safe spot"
+            if VK.notified or now - VK.notifiedAt < 10 then return end
+            VK.notified, VK.notifiedAt = true, now
+            Util.notify({ Title = "Void", Text = "void hide: no safe spot", Duration = 4 })
+        end
+
+        function VK.pick(generate, from, now)
+            local s = VK.settings()
+            if not (s.kill or s.zone or s.los) then
+                VK.status = nil
+                return generate()
+            end
+            if s.kill then
+                K.ensure(now)
+                if not K.ready then
+                    VK.status = "scanning the map"
+                    return nil
+                end
+            end
+            local threats = s.los and VK.threats() or {}
+            local key = (s.kill and "k" or "-") .. (s.zone and "z" or "-") .. (s.los and "l" or "-") .. s.margin .. "|" .. s.interval
+            local pool = VK.pool
+            local due = key ~= pool.key or now - pool.at >= s.interval or (from - pool.from).Magnitude > 60
+                or (s.los and now - pool.at >= VK.gap and VK.moved(threats))
+            local built = false
+            if due then
+                pool = VK.rebuild(generate, from, now, s, threats, key)
+                built = true
+            end
+            for _ = 1, 2 do
+                for _ = 1, 4 do
+                    if #pool.list == 0 then break end
+                    local item = pool.list[math.random(1, #pool.list)]
+                    if VK.pathOk(from, item.pos, s) then
+                        VK.notified, VK.status = false, nil
+                        return item.pos
+                    end
+                end
+                if built or #pool.list == 0 then break end
+                pool = VK.rebuild(generate, from, now, s, threats, key)
+                built = true
+            end
+            VK.none(now)
+            return nil
+        end
+    end
+
     function Combat.aimRef()
         local cam = Game.camera()
         local ok, locked = pcall(function() return UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter end)
@@ -14522,7 +15376,7 @@ do
     local TRACK_AGE = 0.45
 
     function Predict.wanted()
-        return flag("silent_pred", false) or flag("rb_pred", false) or flag("aim_pred", false) or (Combat.rage and Combat.rage.tune.force)
+        return flag("silent_pred", false) or flag("rb_pred", false) or flag("aim_pred", false) or (Combat.rage and Combat.rage.tune.force) or flag("rb_pred_mode", "Off") ~= "Off"
     end
 
     function Predict.step(_, now, records)
@@ -14891,7 +15745,7 @@ do
         WB.moved = (history[#history][1] - history[1][1]).Magnitude
     end
 
-    local SP = { requests = {}, order = { "rage", "voidhide", "assist", "orbit", "desync" }, pos = nil, active = nil, running = false, conns = {}, lastWarn = 0 }
+    local SP = { requests = {}, order = { "rage", "voidhide", "assist", "orbit", "desync", "fakepos" }, pos = nil, active = nil, running = false, conns = {}, lastWarn = 0 }
     Combat.sp = SP
     local spApplied, spRealCF, spRealVel, spSpeed, spStyle = nil, nil, nil, 100, nil
     local SP_RESTORE, SP_GHOST = Util.randomName(), Util.randomName()
@@ -15050,6 +15904,11 @@ do
             spRealCF, spRealVel = real, root.AssemblyLinearVelocity
             spApplied = CFrame.new(SP.pos) * (real - realPos)
             root.CFrame = spApplied
+            local rb = Combat.rb
+            if rb and rb.quiet() then
+                root.AssemblyLinearVelocity = ZERO
+                rb.zeroed = true
+            end
         else
             spApplied, spRealCF = nil, nil
             if next(SP.requests) == nil then SP.stop() end
@@ -15068,6 +15927,11 @@ do
                 root.CFrame = spRealCF + (drift.Magnitude < 40 and drift or ZERO)
             end
             if spRealVel and (spApplied.Position - spRealCF.Position).Magnitude > 20 then root.AssemblyLinearVelocity = spRealVel end
+            local rb = Combat.rb
+            if rb and rb.zeroed then
+                rb.zeroed = false
+                if spRealVel then root.AssemblyLinearVelocity = spRealVel end
+            end
         end
         spApplied = nil
     end
@@ -15147,6 +16011,91 @@ do
         return goal, flag("misc_desync_speed", 30), style
     end
     SP.desyncRequest = desyncRequest
+
+    do
+        local FP = { angle = 0, at = nil, last = nil, snaps = 0, shares = { 1, 0.75, 0.5, 0.25 }, above = 20 }
+        Combat.fakepos = FP
+
+        function FP.finite(value)
+            return typeof(value) == "Vector3" and value.X == value.X and value.Y == value.Y and value.Z == value.Z
+                and math.abs(value.X) < 1e6 and math.abs(value.Y) < 1e6 and math.abs(value.Z) < 1e6
+        end
+
+        function FP.floorY()
+            local destroyAt = Workspace.FallenPartsDestroyHeight
+            if type(destroyAt) ~= "number" or destroyAt ~= destroyAt or destroyAt < -1e5 or destroyAt > 1e4 then destroyAt = -500 end
+            return destroyAt + FP.above
+        end
+
+        function FP.offset(real, x, y, z)
+            return real + Vector3.new(x, y, z)
+        end
+
+        function FP.orbit(real, angle, radius, height)
+            return real + Vector3.new(math.cos(angle) * radius, height, math.sin(angle) * radius)
+        end
+
+        function FP.turn(angle, degrees, dt)
+            return (angle + math.rad(degrees) * math.clamp(dt, 0, 0.1)) % (2 * math.pi)
+        end
+
+        function FP.goal(real, dt)
+            local mode, goal, reach = flag("misc_fakepos_mode", "Offset"), nil, 0
+            if mode == "Orbit" then
+                local radius, spin = flag("misc_fakepos_radius", 20), flag("misc_fakepos_spin", 120)
+                FP.angle = FP.turn(FP.angle, spin, dt)
+                goal, reach = FP.orbit(real, FP.angle, radius, flag("misc_fakepos_height", 0)), radius * math.rad(spin)
+            else
+                goal = FP.offset(real, flag("misc_fakepos_x", 25), flag("misc_fakepos_y", 0), flag("misc_fakepos_z", 0))
+            end
+            if FP.finite(goal) then goal = Vector3.new(goal.X, math.max(goal.Y, FP.floorY()), goal.Z) end
+            return goal, reach, mode
+        end
+
+        function FP.fit(from, real, goal)
+            local zone = Combat.safeZone
+            if not zone or not zone.active() then return goal, 1 end
+            for _, share in ipairs(FP.shares) do
+                local point = share == 1 and goal or real + (goal - real) * share
+                if zone.allowed(point) and zone.pathAllowed(from, point) then return point, share end
+            end
+            return nil, 0
+        end
+
+        function FP.pause(real, why)
+            local zone = Combat.safeZone
+            local at = SP.pos
+            if at and zone and zone.active() and (zone.contains(at) or not zone.pathAllowed(at, real)) then
+                SP.pos = nil
+                FP.snaps = FP.snaps + 1
+            end
+            FP.last = { paused = true, why = why }
+            return nil
+        end
+
+        function FP.request(_, real)
+            local now = clock()
+            local dt = FP.at and now - FP.at or 0
+            FP.at = now
+            local goal, reach, mode = FP.goal(real, dt)
+            if not (FP.finite(goal) and FP.finite(real)) then return FP.pause(real, "invalid position") end
+            local zone = Combat.safeZone
+            if zone and zone.active() then
+                if zone.contains(real) then return FP.pause(real, "inside the prison") end
+                if SP.pos and zone.contains(SP.pos) then
+                    SP.pos = nil
+                    FP.snaps = FP.snaps + 1
+                end
+            end
+            local point, share = FP.fit(SP.pos or real, real, goal)
+            if not point then return FP.pause(real, "no point outside the prison") end
+            FP.last = { mode = mode, goal = point, share = share }
+            local style
+            if flag("misc_fakepos_visual", false) then style = Combat.style("misc_desync_fill", "misc_desync_line") end
+            return point, flag("misc_fakepos_speed", 300) + reach, style
+        end
+        SP.fakeRequest = FP.request
+    end
 
     local Aim = { locked = nil, last = nil, acquiredAt = 0, accX = 0, accY = 0, pauseUntil = 0, humanFor = nil, bend = 0, over = 0, startLen = 1, missRoll = 0, missOff = ZERO, warned = false }
     Combat.aim = Aim
@@ -15337,7 +16286,7 @@ do
         end
         Trigger.seenSince = Trigger.seenSince or now
         if now - Trigger.seenSince >= flag("trigger_reaction", 0) / 1000 and now >= Trigger.nextShot and now >= Trigger.burstUntil then
-            Trigger.nextShot = now + flag("trigger_delay", 40) / 1000
+            Trigger.nextShot = now + Combat.mods.pace(flag("trigger_delay", 40) / 1000)
             Gun.fire()
             Trigger.fired = (Trigger.fired or 0) + 1
             local burst = flag("trigger_burst", 0)
@@ -15370,25 +16319,10 @@ do
         local origin = ...
         local force = Gun.force
         if force then
-            Gun.force = nil
-            if clock() < force.expires and force.part.Parent then
-                local part = force.part
-                if typeof(origin) == "Vector3" and flag("rb_wallbang", true) then
-                    WB.refresh(true)
-                    local status, moved, moveHit = WB.plan(origin, part)
-                    if not status and part.Parent then
-                        for _, alt in ipairs(WB.altParts(part.Parent
-, part)) do
-                            status, moved, moveHit = WB.plan(origin, alt)
-                            if status then part = alt break end
-                        end
-                    end
-                    if status == "moved" then
-                        Silent.lastOrigin, Silent.lastNew = origin, moved
-                        return part, moveHit or part.Position
-                    end
-                end
-                return part, force.pos
+            if clock() >= force.expires or not force.part.Parent then
+                Gun.force = nil
+            else
+                return Combat.rb.redirect(force, origin)
             end
         end
         if typeof(origin) ~= "Vector3" then return original(...) end
@@ -15533,11 +16467,18 @@ do
         end
     end
 
-    function Combat.fireAt(part, position)
+    function Combat.fireAt(part, position, plan)
         if not part or not part.Parent then return false end
         if not Gun.hooked and not Gun.install() then return false end
-        Gun.force = { part = part, pos = position or part.Position, expires = clock() + 0.6 }
+        Gun.force = { part = part, pos = position or part.Position, expires = clock() + 0.6, plan = plan, count = 0 }
+        local direct = Gun.shoot ~= nil
         Gun.fire()
+        if direct then
+            Gun.force = nil
+        else
+            local force = Gun.force
+            task.delay(0.25, function() if Gun.force == force then Gun.force = nil end end)
+        end
         return true
     end
 
@@ -15587,7 +16528,7 @@ do
             end
         end
         if now < Silent.autoNext then return end
-        Silent.autoNext = now + 1 / math.max(flag("silent_autofire_rate", 15), 1)
+        Silent.autoNext = now + Combat.mods.pace(1 / math.max(flag("silent_autofire_rate", 15), 1))
         if not Combat.readyGun() then return end
         local info = Gun.info()
         local record, part = Combat.select("silent", Combat.aimRef(), eye.Position, { limit = Gun.range(info) or 1000, ignoreDown = info.Behavior == "Taser", skipWall = flag("silent_wallbang", false) })
@@ -15606,6 +16547,159 @@ do
         Gun.force = nil
     end)
 
+    do
+        local Freeze = { held = {}, open = {}, shots = 0, hits = 0, misses = 0, window = 1.2, burst = 0.15, was = false, dirty = false }
+        Combat.freeze = Freeze
+
+        function Freeze.wants(record, mine, origin, range, held)
+            local root = record.root
+            if not root or not root.Parent then return false end
+            local own = Game.localCharacter()
+            if own and (record.model == own or root:IsDescendantOf(own)) then return false end
+            if not flag("frz_team", true) and not record.enemy then return false end
+            local assembly = root.AssemblyRootPart
+            if mine and assembly ~= nil and assembly == mine.AssemblyRootPart then return false end
+            if origin and (root.Position - origin).Magnitude > (held and range * 1.02 + 1 or range) then return false end
+            return true
+        end
+
+        function Freeze.release(player)
+            local entry = Freeze.held[player]
+            if not entry then return end
+            Freeze.held[player] = nil
+            local root = entry.root
+            pcall(function() root.Anchored = entry.anchored end)
+            pcall(function() root.AssemblyLinearVelocity = entry.linear end)
+            pcall(function() root.AssemblyAngularVelocity = entry.angular end)
+        end
+
+        function Freeze.releaseAll()
+            for player in pairs(Freeze.held) do Freeze.release(player) end
+        end
+
+        function Freeze.hold(record)
+            local player, root = record.player, record.root
+            local entry = Freeze.held[player]
+            if entry and (entry.root ~= root or entry.character ~= record.model) then
+                Freeze.release(player)
+                entry = nil
+            end
+            if not entry then
+                entry = { root = root, character = record.model, anchored = root.Anchored, linear = root.AssemblyLinearVelocity, angular = root.AssemblyAngularVelocity, frame = root.CFrame }
+                Freeze.held[player] = entry
+            end
+            if root.AssemblyLinearVelocity.Magnitude > 0 then root.AssemblyLinearVelocity = ZERO end
+            if root.AssemblyAngularVelocity.Magnitude > 0 then root.AssemblyAngularVelocity = ZERO end
+            local at = root.CFrame
+            if (at.Position - entry.frame.Position).Magnitude > 0.01 or (at.LookVector - entry.frame.LookVector).Magnitude > 0.01 then root.CFrame = entry.frame end
+            if root.Anchored ~= true then root.Anchored = true end
+            record.vel, record.pos = ZERO, entry.frame.Position
+        end
+
+        function Freeze.summary()
+            local pending = Freeze.shots - Freeze.hits - Freeze.misses
+            local text = "Hit probe: registered " .. Freeze.hits .. " / " .. Freeze.shots
+            if pending > 0 then text = text .. " (" .. pending .. " pending)" end
+            if Game.tracerHooked ~= true then text = text .. " - hit events unavailable" end
+            return text
+        end
+
+        function Freeze.refresh()
+            if not Freeze.dirty then return end
+            Freeze.dirty = false
+            local label, text = Freeze.label, Freeze.summary()
+            if label then pcall(function() label:SetText(text) end) end
+        end
+
+        function Freeze.expire(now)
+            local open = Freeze.open
+            while open[1] and now - open[1].at > Freeze.window do
+                local shot = table.remove(open, 1)
+                if not shot.hit then Freeze.misses = Freeze.misses + 1 end
+                Freeze.dirty = true
+            end
+        end
+
+        function Freeze.shot()
+            local tool = Combat.gun()
+            if not tool or not Combat.readyGun() then return end
+            local info = Gun.info()
+            if info.Behavior == "Taser" or tool.Name == "Taser" then return end
+            local force = Gun.force
+            Freeze.shots = Freeze.shots + 1
+            Freeze.open[#Freeze.open + 1] = {
+                at = clock(), hit = false, hitAt = 0, spare = math.max((tonumber(info.ProjectileCount) or 1) - 1, 0),
+                victim = force and force.part and Game.playerFromPart(force.part) or nil,
+            }
+            Freeze.dirty = true
+        end
+
+        function Freeze.confirm(now)
+            Freeze.expire(now)
+            for _, shot in ipairs(Freeze.open) do
+                if not shot.hit then
+                    shot.hit, shot.hitAt = true, now
+                    Freeze.hits = Freeze.hits + 1
+                    Freeze.dirty = true
+                    return true
+                elseif shot.spare > 0 and now - shot.hitAt <= Freeze.burst then
+                    shot.spare = shot.spare - 1
+                    return false
+                end
+            end
+            return false
+        end
+
+        function Freeze.reset()
+            Freeze.open, Freeze.shots, Freeze.hits, Freeze.misses = {}, 0, 0, 0
+            Freeze.dirty = true
+            Freeze.refresh()
+            Util.notify({ Title = "Freeze all players", Text = "Hit probe reset", Duration = 2 })
+        end
+
+        function Freeze.step(_, now, records)
+            local on = flag("frz_on", false)
+            if on then
+                local mine = Game.rootPart()
+                local cam = Game.camera()
+                local origin = mine and mine.Position or cam and cam.CFrame.Position or nil
+                local range = flag("frz_range", 1000)
+                local seen = {}
+                for _, record in ipairs(records or Entities.list) do
+                    if Freeze.wants(record, mine, origin, range, Freeze.held[record.player] ~= nil) then
+                        seen[record.player] = true
+                        Freeze.hold(record)
+                    end
+                end
+                for player in pairs(Freeze.held) do
+                    if not seen[player] then Freeze.release(player) end
+                end
+            elseif next(Freeze.held) then
+                Freeze.releaseAll()
+            end
+            if on ~= Freeze.was then
+                Freeze.was = on
+                if not on and Freeze.shots > 0 then Util.notify({ Title = "Freeze all players", Text = Freeze.summary(), Duration = 4 }) end
+            end
+            if Freeze.open[1] then Freeze.expire(now) end
+            Freeze.refresh()
+        end
+
+        table.insert(Util.systems, { name = "combat_freeze", fn = Freeze.step, priority = 55 })
+        Util.track(Players.PlayerRemoving:Connect(function(player) Freeze.release(player) end))
+        Util.track(Game.events.onHit:Connect(function() Freeze.confirm(clock()) end))
+        Util.onUnload(Freeze.releaseAll)
+
+        local fireFrozen = Gun.fire
+        function Gun.fire(...)
+            if not Library.Unloaded and flag("frz_on", false) then
+                local ok, problem = pcall(Freeze.shot)
+                if not ok then Util.note("freeze probe" .. tostring(problem), "freeze probe:", problem) end
+            end
+            return fireFrozen(...)
+        end
+    end
+
     local R = {
         target = nil, record = nil, center = nil, vel = ZERO, live = true, phase = "peek", lastPhase = "", phaseEnd = 0, peekAt = 0,
         nextShot = 0, voidPos = nil, voidRoll = 0, skip = {}, safe = false, status = "off", lastHealth = 0, lastDamage = 0,
@@ -15620,6 +16714,317 @@ do
     local RAGE_WEAPONS = { "AK-47", "M4A1", "MP5", "FAL", "Remington 870", "M700", "M9", "Revolver" }
     local AUTOGET = { "AK-47", "Remington 870", "MP5", "M700", "M4A1", "FAL" }
     Combat.RAGE_WEAPONS, Combat.AUTOGET = RAGE_WEAPONS, AUTOGET
+
+    local RB = { srv = { pos = nil, t = 0, vel = ZERO, drift = 0 }, misses = setmetatable({}, { __mode = "k" }), last = nil, strikeAt = 0, noted = {}, zeroed = false, fired = 0 }
+    Combat.rb = RB
+    RB.MODES = { "Shoot", "Melee aura", "Taze & arrest", "Auto" }
+    RB.PRED_MODES = { "Off", "Velocity", "Velocity + ping" }
+    RB.GUARDS = { "Off", "Settle", "Slow fire rate", "Wait until slow" }
+    RB.SORTS = { "Distance", "Lowest health", "Highest threat" }
+    RB.VARIANTS = {
+        { part = nil, lead = 1, side = 0 },
+        { part = "Torso", lead = 1, side = 0 },
+        { part = nil, lead = 1.5, side = 0 },
+        { part = nil, lead = 0.5, side = 0 },
+        { part = "Torso", lead = 1.25, side = 0 },
+        { part = nil, lead = 1, side = 0.8 },
+        { part = nil, lead = 1, side = -0.8 },
+    }
+
+    function RB.clampMag(vector, cap)
+        local length = vector.Magnitude
+        if cap and length > cap and length > 0 then return vector * (cap / length) end
+        return vector
+    end
+
+    function RB.travelTime(distance, speed)
+        if type(speed) ~= "number" or speed <= 0 then return 0 end
+        return distance / speed
+    end
+
+    function RB.leadTime(mode, ping, travel, adjust)
+        local base = 0
+        if mode == "Velocity + ping" then base = ping * 0.75 elseif mode == "Velocity" then base = 0.08 end
+        return math.max(base + (adjust or 0) + (travel or 0), 0)
+    end
+
+    function RB.erratic(change, limit, check)
+        if check and change and change > limit then return 0.4 end
+        return 1
+    end
+
+    function RB.pickVelocity(assembly, tracked, walk, grounded)
+        local velocity = tracked or assembly or ZERO
+        if assembly and assembly.Magnitude > velocity.Magnitude * 1.6 and assembly.Magnitude < 400 then velocity = assembly end
+        if walk and walk.Magnitude > 1 and velocity.Magnitude < walk.Magnitude * 0.25 then velocity = walk end
+        if grounded and math.abs(velocity.Y) < 14 then velocity = Vector3.new(velocity.X, 0, velocity.Z) end
+        return velocity
+    end
+
+    function RB.predictShift(velocity, lead, cap)
+        if velocity.Magnitude < 1.5 or lead <= 0 then return ZERO end
+        return RB.clampMag(velocity * lead, cap)
+    end
+
+    function RB.wallClamp(position, shift, hit)
+        if not hit or shift.Magnitude < 0.01 then return shift end
+        local stop = hit.Position - shift.Unit * 0.6
+        local clamped = stop - position
+        if clamped:Dot(shift) <= 0 then return ZERO end
+        return clamped
+    end
+
+    function RB.shiftOrigin(origin, velocity, lag, limit)
+        if not velocity or velocity.Magnitude < 3 or lag <= 0 then return origin end
+        return origin - RB.clampMag(velocity * lag, limit)
+    end
+
+    function RB.variantFor(misses, every)
+        if every <= 0 or misses <= 0 then return RB.VARIANTS[1], 1 end
+        local index = math.floor(misses / every) % #RB.VARIANTS + 1
+        return RB.VARIANTS[index], index
+    end
+
+    function RB.guardState(mode, speed, threshold)
+        if speed <= threshold then return "go", 1 end
+        if mode == "Wait until slow" then return "wait", 0 end
+        if mode == "Slow fire rate" then return "go", math.clamp(threshold / speed, 0.25, 1) end
+        return "go", 1
+    end
+
+    function RB.pickAction(mode, facts)
+        if mode == "Melee aura" then
+            if facts.forcefield then return { action = "none", why = "target has a forcefield" } end
+            return { action = "melee" }
+        end
+        local guard = facts.team == "Guards"
+        local action, why
+        if not guard then why = "needs the guards team"
+        elseif facts.forcefield then why = "target has a forcefield"
+        elseif facts.arrested then why = "target is already arrested"
+        elseif facts.arrestable and facts.tased then action = "arrest"
+        elseif facts.wanted and facts.taser then action = "taze"
+        elseif facts.arrestable then action = "arrest"
+        elseif facts.wanted then why = "no taser"
+        else why = "target is not arrestable" end
+        if mode == "Taze & arrest" then
+            if action then return { action = action } end
+            return { action = "none", why = why }
+        end
+        if action then return { action = action } end
+        if not facts.forcefield and facts.maxHealth > 0 and facts.low > 0 and facts.health / facts.maxHealth * 100 <= facts.low then return { action = "melee" } end
+        return { action = "shoot", why = why }
+    end
+
+    function RB.score(sort, distance, record)
+        if sort == "Lowest health" then return (record.health or 100) * 10 + distance * 0.05 end
+        if sort == "Highest threat" then
+            local tool = record.weaponTool
+            local armed = tool ~= nil and Combat.isGun(tool)
+            return distance * (armed and 0.5 or 1.5)
+        end
+        return distance
+    end
+
+    function RB.skip(part)
+        if Game.skipHit(part) then return true end
+        return part.CanCollide == false and part.Transparency >= 0.95
+    end
+
+    function RB.lineClear(from, to)
+        local params = WB.params
+        if not params then return true end
+        local delta = to - from
+        if delta.Magnitude < 0.05 then return true end
+        if Game.cast(from, delta, params, RB.skip) then return false end
+        return Game.cast(to, from - to, params, RB.skip) == nil
+    end
+
+    function RB.parts(preferred)
+        local list = { preferred }
+        local model = preferred.Parent
+        if model then
+            for _, alt in ipairs(WB.altParts(model, preferred)) do list[#list + 1] = alt end
+        end
+        return list
+    end
+
+    function RB.solve(force, origin)
+        if typeof(origin) ~= "Vector3" then return nil end
+        local plan = force.plan
+        local part = force.part
+        local shift = force.pos - part.Position
+        WB.refresh(true)
+        local starts = { origin }
+        if plan and plan.comp then
+            local shifted = RB.shiftOrigin(origin, plan.selfVel, plan.lag or 0, plan.limit or 7.5)
+            if (shifted - origin).Magnitude > 0.05 then table.insert(starts, 1, shifted) end
+        end
+        local list = RB.parts(part)
+        local tries = (plan and plan.fallback == false) and 1 or #list
+        for index = 1, tries do
+            local candidate = list[index]
+            local base = candidate.Position
+            for at, from in ipairs(starts) do
+                local point = base + shift
+                local good = RB.lineClear(from, point)
+                if not good and shift.Magnitude > 0.01 then point, good = base, RB.lineClear(from, base) end
+                if good then
+                    return { part = candidate, pos = point, origin = at < #starts and from or nil, kind = index == 1 and "clear" or "hitbox" }
+                end
+            end
+        end
+        if flag("rb_wallbang", true) then
+            local status, moved, hit, used
+            for _, candidate in ipairs(list) do
+                status, moved, hit = WB.plan(origin, candidate)
+                if status then used = candidate break end
+            end
+            if status == "moved" then
+                local point = hit or used.Position
+                if plan and plan.mode ~= "Off" and shift.Magnitude > 0.01 and RB.lineClear(moved, point + shift) then point = point + shift end
+                return { part = used, pos = point, origin = moved, kind = "wallbang" }
+            elseif status == "clear" then
+                return { part = used, pos = used.Position + shift, kind = "clear" }
+            end
+        end
+        return { part = part, pos = force.pos, kind = "blocked" }
+    end
+
+    function RB.jitter(part, pos)
+        local size = part.Size
+        local reach = math.min(size.X, size.Y, size.Z) * 0.3
+        if reach <= 0 then return pos end
+        return pos + Vector3.new(random(-1, 1) * reach, random(-1, 1) * reach, 0)
+    end
+
+    function RB.redirect(force, origin)
+        local sol = force.sol
+        if not sol then
+            local ok, made = pcall(RB.solve, force, origin)
+            if ok and made then sol = made else sol = { part = force.part, pos = force.pos, kind = "forced" } end
+            force.sol = sol
+        end
+        force.count = (force.count or 0) + 1
+        if sol.origin and typeof(origin) == "Vector3" and (origin - sol.origin).Magnitude > 0.01 then
+            Silent.lastOrigin, Silent.lastNew = origin, sol.origin
+        end
+        local pos = sol.pos
+        if force.count > 1 then pos = RB.jitter(sol.part, pos) end
+        RB.last = { part = sol.part, pos = pos, origin = sol.origin or origin, kind = sol.kind, count = force.count }
+        return sol.part, pos
+    end
+
+    local function rageShoot(part, aim, plan)
+        RB.fired = RB.fired + 1
+        return Combat.fireAt(part, aim, plan)
+    end
+    RB.shoot = rageShoot
+
+    RB.stubZone = { active = function() return false end, allowed = function() return true end, pathAllowed = function() return true end }
+
+    function RB.zone()
+        local zone = Combat.safeZone or Util["safeZone"]
+        if type(zone) == "table" and type(zone.allowed) == "function" and type(zone.pathAllowed) == "function" then return zone end
+        return RB.stubZone
+    end
+
+    function RB.zoneOk(point, from)
+        local zone = RB.zone()
+        local ok, allowed, why = pcall(zone.allowed, point)
+        if ok and allowed == false then return false, why end
+        if from then
+            local okPath, pathAllowed, pathWhy = pcall(zone.pathAllowed, from, point)
+            if okPath and pathAllowed == false then return false, pathWhy end
+        end
+        return true
+    end
+
+    function RB.note(key, text)
+        local now = clock()
+        if RB.noted[key] and now - RB.noted[key] < 15 then return end
+        RB.noted[key] = now
+        Util.notify({ Title = "Ragebot", Text = text, Duration = 3 })
+    end
+
+    function RB.seen(status)
+        if status == "visible" then return true end
+        return status == "wallbang" and flag("rb_los", "Off") == "Visible or wallbang"
+    end
+
+    function RB.watch(now)
+        if not flag("rb_anti_stuck", false) or not R.target then
+            RB.stuckAt = nil
+            return
+        end
+        local status = tostring(R.status)
+        if string.find(status, "^no clear spot") or string.find(status, "^no safe spot") or string.find(status, "^idle") then
+            RB.stuckAt = RB.stuckAt or now
+            if now - RB.stuckAt > 3 then
+                R.skip[R.target] = now + 4
+                RB.stuckAt = nil
+                R.status = "skipped a stuck target"
+            end
+        else
+            RB.stuckAt = nil
+        end
+    end
+
+    function RB.track(now, realPos)
+        RB.watch(now)
+        local srv = RB.srv
+        local at = SP.pos or realPos
+        if srv.pos and now > srv.t then
+            local step = at - srv.pos
+            srv.drift = step.Magnitude
+            srv.vel = step * (1 / (now - srv.t))
+        end
+        srv.pos, srv.t = at, now
+    end
+
+    function RB.quiet()
+        return flag("rb_comp_self", false) and SP.active == "rage"
+    end
+
+    function RB.ownSpeed()
+        local root = Game.rootPart()
+        if not root then return 0 end
+        return root.AssemblyLinearVelocity.Magnitude
+    end
+
+    function RB.bulletSpeed()
+        local info = Gun.info()
+        return tonumber(info.BulletSpeed or info.ProjectileSpeed or info.Speed)
+    end
+
+    function RB.predMode()
+        local mode = flag("rb_pred_mode", "Off")
+        if mode ~= "Velocity" and mode ~= "Velocity + ping" then return "Off" end
+        return mode
+    end
+
+    function RB.onHit(player)
+        RB.misses[player] = nil
+    end
+
+    function RB.onMiss(player)
+        local entry = RB.misses[player] or { run = 0 }
+        entry.run = entry.run + 1
+        RB.misses[player] = entry
+    end
+
+    function RB.variant(player)
+        if not flag("rb_resolve_miss", false) then return RB.VARIANTS[1], 1 end
+        local entry = RB.misses[player]
+        return RB.variantFor(entry and entry.run or 0, flag("rb_resolve_n", 3))
+    end
+
+    function RB.zoneGoal(goal)
+        local ok, why = RB.zoneOk(goal, SP.shooter())
+        if ok then return goal end
+        RB.note("zone", "no-go zone: " .. tostring(why or "movement refused"))
+        return nil
+    end
 
     local function inBounds(position)
         return math.abs(position.X) < 8000 and math.abs(position.Z) < 8000 and position.Y > -400 and position.Y < 4000
@@ -15648,6 +17053,7 @@ do
         if flag("rb_ff", false) and record.state.forcefield then return false end
         if flag("rb_hostile", false) and Combat.peaceful(player) then return false end
         if flag("rb_down", false) and Combat.down(record) then return false end
+        if flag("rb_can_damage", false) and not Game.canDamage(player) then return false end
         return true
     end
 
@@ -15667,7 +17073,7 @@ do
                     local want = true
                     if mode == "Target list" then want = has(list, record.player.Name) elseif mode == "Players tab" then want = selected == record.player end
                     if want and distance <= range then
-                        local score = distance
+                        local score = RB.score(flag("rb_sort", "Distance"), distance, record)
                         if mode == "Closest to cursor" and cam then
                             local screen, onScreen = Draw.project(cam, position)
                             score = onScreen and (screen - mouse).Magnitude or (1e6 + distance)
@@ -15683,61 +17089,16 @@ do
         return best.record, best.pos, best.vel, best.live
     end
 
-    function R.scanKill(now)
-        if R.killBusy or now - R.killAt < 60 then return end
-        R.killBusy, R.killAt = true, now
-        task.spawn(function()
-            local words = {}
-            for word in string.gmatch(string.lower(tostring(flag("rb_void_safe_names", "kill,lava,death,deadly,acid,hurt,damage,toxic,spike,laser"))), "[^,%s]+") do words[#words + 1] = word end
-            local found = {}
-            local function named(text)
-                text = string.lower(text)
-                for _, word in ipairs(words) do
-                    if string.find(text, word, 1, true) then return true end
-                end
-                return false
-            end
-            pcall(function()
-                if #words == 0 then return end
-                for count, part in ipairs(Workspace:GetDescendants()) do
-                    if part:IsA("BasePart") and part.Size.Magnitude < 5000 and (named(part.Name) or (part.Parent and part.Parent ~= Workspace and named(part.Parent.Name))) then
-                        local model = part:FindFirstAncestorOfClass("Model")
-                        if not (model and model:FindFirstChildOfClass("Humanoid")) then
-                            found[#found + 1] = part
-                            if #found >= 500 then break end
-                        end
-                    end
-                    if count % 4000 == 0 then task.wait() end
-                end
-            end)
-            R.killParts, R.killBusy = found, false
-        end)
-    end
-
-    local function voidClear(point)
+    VoidKit.blocked = function(point)
         for _, zone in ipairs(R.deathZones) do
-            if (zone[1] - point).Magnitude < zone[2] then return false end
+            if (zone[1] - point).Magnitude < zone[2] then return true end
         end
-        local margin = flag("rb_void_safe_margin", 12)
-        for _, part in ipairs(R.killParts) do
-            if part.Parent then
-                local rel = part.CFrame:PointToObjectSpace(point)
-                local half = part.Size / 2
-                if math.abs(rel.X) <= half.X + margin and math.abs(rel.Y) <= half.Y + margin and math.abs(rel.Z) <= half.Z + margin then return false end
-            end
-        end
-        return true
+        return false
     end
+    R.killParts = KillBricks.parts
 
-    local function pickSafe(generate)
-        if not flag("rb_void_safe", true) then return generate() end
-        R.scanKill(clock())
-        local last
-        for _ = 1, 14 do
-            last = generate()
-            if voidClear(last) then return last end
-        end
-        return last
+    function R.scanKill(now)
+        KillBricks.ensure(now)
     end
 
     function R.mapBounds()
@@ -15788,47 +17149,50 @@ do
         return Vector3.new(px, math.max(base.Y + flag("rb_edge_y", 0), destroyAt + 30), pz)
     end
 
+    function R.voidGenerator(pattern)
+        if pattern == "Map edge" then return edgePoint end
+        if pattern == "Under map" then
+            local base = R.realPos or ZERO
+            local floorY = SP.voidY(base.Y)
+            local span = math.min(math.max(base.Y - 10 - floorY, 0), 250)
+            local radius = flag("rb_under_radius", 250)
+            return function()
+                local angle = math.random() * math.pi * 2
+                local reach = radius * math.sqrt(math.random())
+                return Vector3.new(base.X + math.cos(angle) * reach, floorY + math.random() * span, base.Z + math.sin(angle) * reach)
+            end
+        end
+        local depth = flag("rb_depth", 1)
+        local function choice(list) return list[math.random(1, #list)] end
+        return function()
+            local main, a, b
+            if pattern == "Far" then
+                main = choice({ 2e6, 5e6, 1e7, 2e7, 5e7 }) * depth
+                a = (choice({ 1e5, 2.5e5, 5e5, 1e6, 2e6 }) + math.random(1e4, 2e4)) * depth
+                b = (choice({ 1e5, 2.5e5, 5e5, 1e6, 2e6 }) + math.random(1e4, 2e4)) * depth
+            elseif pattern == "Extreme" then
+                main, a, b = choice({ 1e8, 2.5e8, 5e8 }) * depth, choice({ 1e7, 2.5e7, 5e7 }) * depth, choice({ 1e7, 2.5e7, 5e7 }) * depth
+            else
+                main, a, b = math.random(150000, 250000) * depth, math.random(1000, 5000) * depth, math.random(1000, 5000) * depth
+            end
+            main, a, b = math.clamp(main, -5e8, 5e8), math.clamp(a, -5e8, 5e8), math.clamp(b, -5e8, 5e8)
+            local dirs = {}
+            for _, name in ipairs({ "+Y", "+X", "+Z" }) do
+                if has(flag("rb_dir", { "+Y" }), name) then dirs[#dirs + 1] = name end
+            end
+            local direction = #dirs > 0 and dirs[math.random(1, #dirs)] or "+Y"
+            if direction == "+X" then return Vector3.new(main, a, b) end
+            if direction == "+Z" then return Vector3.new(a, b, main) end
+            return Vector3.new(a, main, b)
+        end
+    end
+
     function R.voidPoint(now)
         local pattern = flag("rb_pattern", "Under map")
         if R.voidPattern ~= pattern then R.voidPattern, R.voidPos = pattern, nil end
         if R.voidPos and now - R.voidRoll < flag("rb_switch", 0.05) then return R.voidPos end
         R.voidRoll = now
-        local depth = flag("rb_depth", 1)
-        if pattern == "Map edge" then
-            R.voidPos = pickSafe(edgePoint)
-            return R.voidPos
-        end
-        if pattern == "Under map" then
-            local base = R.realPos or ZERO
-            local floorY = SP.voidY(base.Y)
-            local span = math.min(math.max(base.Y - 10 - floorY, 0), 250)
-            R.voidPos = pickSafe(function()
-                local angle = math.random() * math.pi * 2
-                local reach = flag("rb_under_radius", 250) * math.sqrt(math.random())
-                return Vector3.new(base.X + math.cos(angle) * reach, floorY + math.random() * span, base.Z + math.sin(angle) * reach)
-            end)
-            return R.voidPos
-        end
-        local function choice(list) return list[math.random(1, #list)] end
-        local main, a, b
-        if pattern == "Far" then
-            main = choice({ 2e6, 5e6, 1e7, 2e7, 5e7 }) * depth
-            a = (choice({ 1e5, 2.5e5, 5e5, 1e6, 2e6 }) + math.random(1e4, 2e4)) * depth
-            b = (choice({ 1e5, 2.5e5, 5e5, 1e6, 2e6 }) + math.random(1e4, 2e4)) * depth
-        elseif pattern == "Extreme" then
-            main, a, b = choice({ 1e8, 2.5e8, 5e8 }) * depth, choice({ 1e7, 2.5e7, 5e7 }) * depth, choice({ 1e7, 2.5e7, 5e7 }) * depth
-        else
-            main, a, b = math.random(150000, 250000) * depth, math.random(1000, 5000) * depth, math.random(1000, 5000) * depth
-        end
-        main, a, b = math.clamp(main, -5e8, 5e8), math.clamp(a, -5e8, 5e8), math.clamp(b, -5e8, 5e8)
-        local dirs = {}
-        for _, name in ipairs({ "+Y", "+X", "+Z" }) do
-            if has(flag("rb_dir", { "+Y" }), name) then dirs[#dirs + 1] = name end
-        end
-        local direction = #dirs > 0 and dirs[math.random(1, #dirs)] or "+Y"
-        if direction == "+X" then R.voidPos = Vector3.new(main, a, b)
-        elseif direction == "+Z" then R.voidPos = Vector3.new(a, b, main)
-        else R.voidPos = Vector3.new(a, main, b) end
+        R.voidPos = VoidKit.pick(R.voidGenerator(pattern), R.realPos or ZERO, now)
         return R.voidPos
     end
 
@@ -15885,14 +17249,14 @@ do
     function R.peek(record, base, now)
         local mode = R.randomSpot and "Random" or flag("rb_peek_mode", "Behind")
         local distance, height = flag("rb_peek_dist", 6), flag("rb_peek_height", 2)
-        local visibleOnly = flag("rb_los", "Off") == "Visible only"
+        local visibleOnly = flag("rb_los", "Off") ~= "Off"
         local function ring(angle, extra)
             return base + Vector3.new(math.cos(angle) * distance, height + (extra or 0), math.sin(angle) * distance)
         end
         local angle = 0
         if mode == "Above" then
             local goal = base + Vector3.new(0, math.max(height, 2), 0)
-            if not visibleOnly or WB.status(goal + HEAD_OFFSET, record.head, goal) == "visible" then return goal end
+            if not visibleOnly or RB.seen(WB.status(goal + HEAD_OFFSET, record.head, goal)) then return goal end
         elseif mode == "Random" then
             angle = R.randAngle
         elseif mode == "Spiral" then
@@ -15931,11 +17295,11 @@ do
         local goal = ring(angle)
         if not visibleOnly then return goal end
         WB.refresh()
-        if WB.status(goal + HEAD_OFFSET, record.head, goal) == "visible" then return goal end
+        if RB.seen(WB.status(goal + HEAD_OFFSET, record.head, goal)) then return goal end
         for _, extra in ipairs({ 0, 4, 8 }) do
             for step = 1, 8 do
                 local candidate = ring(angle + step * math.pi / 4, extra)
-                if WB.status(candidate + HEAD_OFFSET, record.head, candidate) == "visible" then return candidate end
+                if RB.seen(WB.status(candidate + HEAD_OFFSET, record.head, candidate)) then return candidate end
             end
         end
         return nil
@@ -15954,9 +17318,13 @@ do
         Predict.boost = t.boost
     end
 
-    function R.fire(part, aim)
-        if not R.run or not Combat.readyGun() then return end
-        if not Combat.fireAt(part, aim) then return end
+    function R.fire(part, aim, plan)
+        if not R.run then return end
+        if not Combat.readyGun() then
+            R.nextShot = 0
+            return
+        end
+        if not rageShoot(part, aim, plan) then return end
         local record = R.record
         if record then
             local st = R.stat
@@ -15983,6 +17351,7 @@ do
         for index, shot in ipairs(list) do
             if shot and humanoid and shot.player == record.player and humanoid.Health < shot.hp - 0.01 and now - shot.t >= 0.03 then
                 st.hits, st.hitRun, st.missRun = st.hits + 1, st.hitRun + 1, 0
+                RB.onHit(shot.player)
                 if shot.angle then
                     local mem = memoryFor(shot.player)
                     mem.good = { shot.angle, now }
@@ -16004,6 +17373,7 @@ do
             if shot then
                 if now - shot.t > 0.9 then
                     st.misses, st.missRun, st.hitRun = st.misses + 1, st.missRun + 1, 0
+                    RB.onMiss(shot.player)
                     local note = shot.note or ""
                     local why = "no hit registered"
                     if string.find(note, "no line", 1, true) then why = "no line to predicted spot"
@@ -16032,6 +17402,7 @@ do
         if not R.run then return nil end
         local now = clock()
         R.realPos = realPos
+        RB.track(now, realPos)
         local _, humanoid = Combat.localParts()
         local tool, empty = Combat.gunState()
         if empty and R.altReady then empty = false end
@@ -16042,9 +17413,14 @@ do
         local style = has(settings, "Show server position") and Combat.style("misc_desync_fill", "misc_desync_line") or nil
         R.randomSpot = has(settings, "Random peek spot")
         local function inVoid(why)
+            local at = R.voidPoint(now)
+            if not at then
+                R.status = VoidKit.status or "no safe spot"
+                return nil
+            end
             R.voidUsedAt = now
             R.status = "in void (" .. why .. ")"
-            return R.voidPoint(now), 1e9, style
+            return at, 1e9, style
         end
         if Options.rb_void_key and Util.keyActive("rb_void_key") and not Util.typing() then return inVoid("void key") end
         if now < R.getUntil or (Combat.gettingWeapon and Combat.gettingWeapon()) then
@@ -16078,6 +17454,8 @@ do
             end
             return nil
         end
+        local action = RB.decide(record, now)
+        if action ~= "shoot" then return RB.act(action, record, now, style) end
         if not tool then
             R.status = "no gun"
             return nil
@@ -16118,7 +17496,7 @@ do
             R.peekAt = now
         end
         local lead, velocity = 0, R.vel
-        local predOn = flag("rb_pred", false) or R.tune.force
+        local predOn = flag("rb_pred", false) or R.tune.force or RB.predMode() ~= "Off"
         R.predNote = nil
         if predOn then
             lead = Predict.lead("rb")
@@ -16130,6 +17508,7 @@ do
             goal = R.goal
         else
             goal = R.peek(record, base, now)
+            if goal then goal = RB.zoneGoal(goal) end
             R.goal, R.goalAt, R.goalFor = goal, now, record.player
         end
         if not goal then
@@ -16141,19 +17520,232 @@ do
         if now - R.peekAt >= flag("rb_shot_delay", 0.03) + R.tune.delay and now >= R.nextShot then
             R.nextShot = now + 1 / math.max(flag("rb_rate", 12), 1)
             if R.randomSpot then R.randAngle = math.random() * math.pi * 2 end
-            local part = choosePart(record)
-            local aim = part.Position
-            if not R.live then aim = R.center + (part.Position - record.root.Position) end
-            if predOn then
-                local ok, predicted, note = pcall(Predict.point, record, part, goal, "rb")
-                if ok and typeof(predicted) == "Vector3" then
-                    aim = aim + (predicted - part.Position)
-                    R.predNote = note
-                end
-            end
-            task.defer(R.fire, part, aim)
+            RB.queue(record, goal, now, predOn)
         end
         return goal, 1e9, style
+    end
+
+    function RB.targetVelocity(record)
+        local velocity, change = Predict.velocity(record.player, record.root)
+        local humanoid = record.humanoid
+        local walk
+        if humanoid and typeof(humanoid.MoveDirection) == "Vector3" then walk = humanoid.MoveDirection * (humanoid.WalkSpeed or 16) end
+        local floor = humanoid and humanoid.FloorMaterial
+        local grounded = floor ~= nil and floor ~= Enum.Material.Air
+        return RB.pickVelocity(record.root.AssemblyLinearVelocity, velocity, walk, grounded), change or 0
+    end
+
+    function RB.shotPlan(record, part, goal, now, predOn)
+        local mode = RB.predMode()
+        local variant = RB.variant(record.player)
+        local plan = { mode = mode, part = part, shift = ZERO, comp = false, lead = 0, velocity = ZERO, fallback = true }
+        if variant.part == "Torso" then
+            part = record.torso or part
+            plan.part = part
+        end
+        local aim = part.Position
+        if not R.live then aim = R.center + (part.Position - record.root.Position) end
+        if mode ~= "Off" then
+            local velocity, change = RB.targetVelocity(record)
+            local ping = Predict.ping()
+            local travel = RB.travelTime((part.Position - goal).Magnitude, RB.bulletSpeed())
+            local lead = RB.leadTime(mode, ping, travel, flag("rb_pred_extra", 0.02)) * (flag("rb_pred_mult", 1) + Predict.boost) * variant.lead
+            local check = flag("rb_pred_check", true)
+            local shift = RB.predictShift(velocity, lead * RB.erratic(change, flag("rb_pred_erratic", 45), check), flag("rb_pred_cap", 25))
+            if check and shift.Magnitude > 0.01 and WB.params then
+                shift = RB.wallClamp(part.Position, shift, Workspace:Raycast(part.Position, shift, WB.params))
+            end
+            if variant.side ~= 0 then
+                local heading = velocity.Magnitude > 1 and velocity.Unit or record.root.CFrame.LookVector
+                shift = shift + Vector3.new(-heading.Z, 0, heading.X) * variant.side
+            end
+            plan.shift, plan.velocity, plan.lead = shift, velocity, lead
+            aim = aim + shift
+            R.predNote = string.format("%d st/s, lead %.3f s", math.floor(velocity.Magnitude), lead)
+        elseif predOn then
+            local ok, predicted, note = pcall(Predict.point, record, part, goal, "rb")
+            if ok and typeof(predicted) == "Vector3" then
+                aim = aim + (predicted - part.Position)
+                R.predNote = note
+            end
+        end
+        if flag("rb_comp_self", false) then
+            plan.comp = true
+            plan.selfVel = RB.srv.vel
+            plan.lag = math.min(Predict.ping() * 0.5, 0.1)
+            plan.limit = flag("wb_spot", 7.5)
+        end
+        return plan, aim
+    end
+
+    function RB.guardCheck(now, goal)
+        local mode = flag("rb_guard", "Off")
+        if mode == "Off" then return "go", 1, nil end
+        if mode == "Settle" then
+            local at = SP.pos or R.realPos
+            if at and (goal - at).Magnitude > 1.5 then return "wait", 0, "server position still moving" end
+            return "go", 1, nil
+        end
+        local speed = RB.ownSpeed()
+        local state, factor = RB.guardState(mode, speed, flag("rb_guard_speed", 40))
+        if state == "wait" then return "wait", 0, string.format("own speed %d st/s", math.floor(speed)) end
+        return "go", factor, nil
+    end
+
+    function RB.queue(record, goal, now, predOn)
+        local state, factor, why = RB.guardCheck(now, goal)
+        if state == "wait" then
+            R.nextShot = now
+            R.status = "waiting (" .. why .. ")"
+            return false
+        end
+        if factor < 1 then R.nextShot = now + 1 / math.max(flag("rb_rate", 12), 1) / factor end
+        local part = choosePart(record)
+        local plan, aim = RB.shotPlan(record, part, goal, now, predOn)
+        task.defer(R.fire, plan.part, aim, plan)
+        return true
+    end
+
+    function RB.hasTaser()
+        return Combat.findWeapon("Taser") ~= nil
+    end
+
+    function RB.decide(record, now)
+        RB.why = nil
+        local mode = flag("rb_mode", "Shoot")
+        RB.action = "shoot"
+        if mode ~= "Melee aura" and mode ~= "Taze & arrest" and mode ~= "Auto" then return "shoot" end
+        local MC = Util.miscCombat
+        local team = Game.team(LocalPlayer)
+        local guard = MC ~= nil and team == "Guards"
+        local pick = RB.pickAction(mode, {
+            team = team, health = record.health or 0, maxHealth = record.maxHealth or 0, low = flag("rb_auto_hp", 25),
+            forcefield = record.state.forcefield == true, tased = record.state.tased == true, arrested = record.model:GetAttribute("Arrested") == true,
+            wanted = guard and MC.wanted(record.player, record.model) == true, arrestable = guard and MC.arrestable(record) == true, taser = guard and RB.hasTaser(),
+        })
+        RB.why = pick.why
+        RB.action = pick.action
+        return pick.action
+    end
+
+    function RB.killNear(point, margin)
+        local zones = R.killParts
+        if type(zones) ~= "table" then return false end
+        for _, part in ipairs(zones) do
+            if part.Parent then
+                local rel = part.CFrame:PointToObjectSpace(point)
+                local half = part.Size / 2
+                if math.abs(rel.X) <= half.X + margin and math.abs(rel.Y) <= half.Y + margin and math.abs(rel.Z) <= half.Z + margin then return true end
+            end
+        end
+        return false
+    end
+
+    function RB.spotOk(point, from)
+        if not RB.zoneOk(point, from) then return false end
+        local floorY = SP.floorAt(point + Vector3.new(0, 2, 0))
+        if not floorY or point.Y - floorY > 30 or point.Y - floorY < -1 then return false end
+        if RB.killNear(point, 5) then return false end
+        return freeSpace(point)
+    end
+
+    function RB.spot(record, action)
+        local root = record.root
+        local base = root.Position
+        local reach = action == "arrest" and 4 or math.clamp(flag("rb_peek_dist", 6), 2, 6)
+        local look = root.CFrame.LookVector
+        local flat = Vector3.new(-look.X, 0, -look.Z)
+        if flat.Magnitude < 0.05 then flat = Vector3.new(0, 0, 1) end
+        flat = flat.Unit
+        local from = SP.shooter() or R.realPos
+        for _, degrees in ipairs({ 0, 45, -45, 90, -90, 135, -135, 180 }) do
+            local rad = math.rad(degrees)
+            local c, s = math.cos(rad), math.sin(rad)
+            local point = base + Vector3.new(flat.X * c - flat.Z * s, 0, flat.X * s + flat.Z * c) * reach
+            if RB.spotOk(point, from) then return point end
+        end
+        return nil
+    end
+
+    function RB.strike(record, now, at)
+        local MC = Util.miscCombat
+        if not MC or type(MC.strike) ~= "function" or now < RB.strikeAt then return false end
+        if MC.strike(record, at, nil) then
+            RB.strikeAt = now + math.max(flag("mc_melee_delay", 0.5), 0.1)
+            RB.acted = (RB.acted or 0) + 1
+            return true
+        end
+        return false
+    end
+
+    function RB.taze(record, now, at)
+        local MC = Util.miscCombat
+        if not MC or type(MC.tazeOn) ~= "function" then return false end
+        local function drive()
+            task.defer(function()
+                Util.guard("rage taze", function()
+                    if MC.job then MC.runJob(clock()) end
+                end)
+            end)
+        end
+        local job = MC.job
+        if job and job.manual and (job.player ~= record.player or now >= job.deadline + 1) then
+            MC.job, job = nil, nil
+        end
+        if job then
+            if job.player == record.player then drive() end
+            return false
+        end
+        if now < MC.cooldown then return false end
+        local _, humanoid = Combat.localParts()
+        local taser = Combat.findWeapon("Taser")
+        if not humanoid or not taser then return false end
+        if (at - record.head.Position).Magnitude > flag("mc_taze_range", 52) then return false end
+        if not RB.lineClear(at + HEAD_OFFSET, record.head.Position) then return false end
+        MC.tazeOn(record, taser, humanoid, now, true)
+        RB.acted = (RB.acted or 0) + 1
+        drive()
+        return true
+    end
+
+    function RB.arrest(record, now, at)
+        local MC = Util.miscCombat
+        if not MC or type(MC.arrestOn) ~= "function" or now < MC.arrestUntil then return false end
+        if (at - record.root.Position).Magnitude > math.min(flag("mc_arrest_range", 7.5), 7.5) then return false end
+        if not MC.arrestable(record) then return false end
+        local character, humanoid = Combat.localParts()
+        if not character or not humanoid then return false end
+        MC.arrestOn(record, now, character, humanoid)
+        RB.acted = (RB.acted or 0) + 1
+        return true
+    end
+
+    function RB.act(action, record, now, style)
+        local name = record.player.Name
+        if action == "none" then
+            R.status = "idle: " .. (RB.why or "no valid action")
+            R.lastPhase = ""
+            if RB.why == "target is already arrested" or RB.why == "target is not arrestable" then R.skip[record.player] = now + 2 end
+            return nil
+        end
+        local spot = RB.spot(record, action)
+        if not spot then
+            R.status = "no safe spot near " .. name
+            RB.note("spot", "no safe approach spot near " .. name)
+            return nil
+        end
+        local at = SP.pos or R.realPos
+        if action == "melee" then
+            R.status = "melee " .. name
+            RB.strike(record, now, at)
+        elseif action == "taze" then
+            R.status = "taze " .. name
+            RB.taze(record, now, at)
+        else
+            R.status = "arrest " .. name
+            RB.arrest(record, now, at)
+        end
+        return spot, flag("rb_approach_speed", 250), style
     end
 
     local function readyTool(tool)
@@ -16232,7 +17824,7 @@ do
         end
         R.record, R.center, R.vel, R.live = record, position, velocity or ZERO, live ~= false
         Util.guard("rage shots", R.evaluate, record, now)
-        R.weapons(record, humanoid, realPos, now)
+        if RB.action == nil or RB.action == "shoot" then R.weapons(record, humanoid, realPos, now) end
         local cam = Game.camera()
         if record and has(flag("rb_settings", {}), "View target") and cam then
             if cam.CameraSubject ~= record.humanoid then cam.CameraSubject = record.humanoid end
@@ -16305,9 +17897,14 @@ do
             VoidHide.status = "visible (waiting for " .. string.lower(when) .. ")"
             return nil
         end
+        local at = R.voidPoint(clock())
+        if not at then
+            VoidHide.status = VoidKit.status or "no safe spot"
+            return nil
+        end
         VoidHide.status = "in void (" .. why .. ")"
         R.voidUsedAt = clock()
-        return R.voidPoint(clock()), 1e9, nil
+        return at, 1e9, nil
     end
 
     local rageText, voidMarker, voidLine, voidText
@@ -16351,7 +17948,7 @@ do
     function R.statusLine()
         if R.run then
             local line = "ragebot: " .. R.status
-            if R.predNote and (flag("rb_pred", false) or R.tune.force) then line = line .. " | pred " .. R.predNote end
+            if R.predNote and (flag("rb_pred", false) or R.tune.force or RB.predMode() ~= "Off") then line = line .. " | pred " .. R.predNote end
             if flag("rb_feedback", true) then
                 local st = R.stat
                 local total = st.hits + st.misses
@@ -16390,6 +17987,7 @@ do
         SP.set("rage", on, R.request)
         SP.set("voidhide", flag("vh_enabled", false), VoidHide.request)
         SP.set("desync", Util.bindOn("misc_desync", "misc_desync_key"), SP.desyncRequest)
+        SP.set("fakepos", Util.bindOn("misc_fakepos", "misc_fakepos_key"), SP.fakeRequest)
         if on and now >= R.nextHouse then
             R.nextHouse = now + 0.08
             Util.guard("ragebot", R.housekeeping, now)
@@ -16478,7 +18076,7 @@ do
             if Mods.applied[tool] ~= signature then
                 if Mods.apply(tool, restore) then
                     Mods.applied[tool] = signature
-                    if tool.Parent == character then reequip(tool) end
+                    if tool.Parent == character and not Mods.synced[tool] then reequip(tool) end
                 end
             end
         end
@@ -16502,6 +18100,90 @@ do
         end
     end
     Util.onUnload(Mods.restoreAll)
+
+    Mods.synced = setmetatable({}, { __mode = "k" })
+
+    function Mods.live(tool)
+        local shoot = Gun.shoot
+        if type(shoot) ~= "function" then
+            local knownCast = Gun.cast
+            pcall(findByConnections)
+            shoot = Gun.shoot
+            Gun.shoot, Gun.cast = nil, knownCast
+        end
+        if type(shoot) ~= "function" then return false end
+        local held, config = false, nil
+        for index = 1, 40 do
+            local value = upvalue(shoot, index)
+            if value == tool then
+                held = true
+            elseif not config and type(value) == "table" and typeof(value) == "table" and type(value.FireRate) == "number" then
+                config = value
+            end
+        end
+        if not (held and config) then return false end
+        for _, key in ipairs(MOD_KEYS) do config[key] = tool:GetAttribute(key) end
+        return true
+    end
+
+    local applyAttributes = Mods.apply
+    function Mods.apply(tool, restore)
+        local done = applyAttributes(tool, restore)
+        if done then Mods.synced[tool] = Mods.live(tool) end
+        return done
+    end
+
+    local restoreAttributes = Mods.restoreAll
+    function Mods.restoreAll()
+        restoreAttributes()
+        local character = Game.localCharacter()
+        for tool in pairs(Mods.originals) do
+            if tool.Parent == character and not Mods.synced[tool] then reequip(tool) end
+        end
+    end
+
+    function Mods.delay()
+        if not flag("gun_mods", false) or flag("gun_fire_rate", 100) >= 100 then return nil end
+        local tool = Combat.gun()
+        if not tool then return nil end
+        if Mods.applied[tool] ~= modSignature() then Mods.beforeShot() end
+        if Mods.applied[tool] == nil then return nil end
+        local delay = tool:GetAttribute("FireRate")
+        if type(delay) == "number" and delay >= 0 then return delay end
+        return nil
+    end
+
+    function Mods.pace(own)
+        local delay = Mods.delay()
+        if delay and delay < own then return delay end
+        return own
+    end
+
+    function Mods.beforeShot()
+        local tool = Combat.gun()
+        if not tool then return end
+        if flag("gun_mods", false) then
+            Mods.on = true
+            local signature = modSignature()
+            if Mods.applied[tool] ~= signature and Mods.apply(tool, false) and Mods.synced[tool] then Mods.applied[tool] = signature end
+        elseif Mods.applied[tool] ~= nil then
+            Mods.applied[tool] = nil
+            Mods.apply(tool, true)
+        end
+    end
+
+    local fireShot = Gun.fire
+    function Gun.fire(...)
+        local ok, problem = pcall(Mods.beforeShot)
+        if not ok then Util.note("gun mods" .. tostring(problem), "gun mods:", problem) end
+        local delay = Mods.delay()
+        local rage = Combat.rage
+        if delay and rage and type(rage.nextShot) == "number" then
+            local now = clock()
+            if rage.nextShot > now + delay and rage.nextShot - now <= 1 / math.max(flag("rb_rate", 12), 1) + 0.001 then rage.nextShot = now + delay end
+        end
+        return fireShot(...)
+    end
 
     local Utility = { nextTry = 0, cars = {}, carsAt = 0 }
     Combat.utility = Utility
@@ -16804,6 +18486,7 @@ do
         if flag("orbit_ring", false) then updateRing(center, y, radius) else destroyRing() end
         local style
         if flag("orbit_visual", false) then style = Combat.style("orbit_fill", "orbit_line", flag("orbit_tracer", false) and "orbit_tracer_color" or nil) end
+        if not RB.zoneOk(goal, SP.shooter()) then return nil end
         return goal, flag("orbit_speed", 150), style
     end
 
@@ -17487,7 +19170,7 @@ do
             group:Slider({ Name = "Erratic limit", Flag = prefix .. "_pred_erratic", Min = 5, Max = 150, Default = 45, Decimals = 1 })
         end
         group:Slider({ Name = "Lead adjust", Flag = prefix .. "_pred_extra", Min = -0.2, Max = 0.3, Default = 0.02, Decimals = 0.01, Suffix = " s" })
-        group:Slider({ Name = "Max lead", Flag = prefix .. "_pred_cap", Min = 2, Max = 60, Default = 25, Decimals = 1, Suffix = " studs" })
+        group:Slider({ Name = "Max lead", Flag = prefix .. "_pred_cap", Min = 2, Max = prefix == "rb" and 7 or 60, Default = prefix == "rb" and 7 or 25, Decimals = 1, Suffix = " studs" })
         group:Toggle({ Name = "Landing check", Flag = prefix .. "_pred_check", Default = true, Tooltip = "Clamps the lead at walls and drops it when it leaves your line of sight or range" })
     end
 
@@ -17625,6 +19308,13 @@ do
     local function buildRagebot(sub)
         local Main, Rules, List, Safety = sub.Ragebot, sub["Target rules"], sub["Target list"], sub["Status and safety"]
         Main:Toggle({ Name = "Enabled", Flag = "rb_enabled", Tooltip = "Hides in the void, peeks next to the target, shoots and goes back" }):Keybind({ Name = "Ragebot key", Flag = "rb_key", Sync = true })
+        Main:Dropdown({ Name = "Mode", Flag = "rb_mode", Items = RB.MODES, Default = "Shoot", Tooltip = "Shoot is the normal ragebot. Melee aura and Taze & arrest (guards only) move your server position next to the target and use the melee aura / auto taze / auto arrest code instead of shooting. Auto picks per target: taze or arrest when allowed, melee when it is nearly dead, otherwise shoot" })
+        Main:Depends({ { "rb_mode", function(value) return value ~= "Shoot" end } }, function(box)
+            box:Slider({ Name = "Approach speed", Flag = "rb_approach_speed", Min = 20, Max = 1000, Default = 250, Decimals = 1, Suffix = " st/s", Tooltip = "How fast your server position moves to the melee / taze / arrest spot" })
+        end)
+        Main:Depends({ { "rb_mode", "Auto" } }, function(box)
+            box:Slider({ Name = "Auto melee below", Flag = "rb_auto_hp", Min = 0, Max = 100, Default = 25, Decimals = 1, Suffix = " %", Tooltip = "Auto mode: melee a target at or below this health. 0 never melees" })
+        end)
         Main:Dropdown({ Name = "Weapons", Flag = "rb_weapons", Items = RAGE_WEAPONS, Default = { "AK-47", "Remington 870", "M9" }, Multi = true })
         Main:Slider({ Name = "Weapon switch delay", Flag = "rb_switch_delay", Min = 0.05, Max = 1, Default = 0.15, Decimals = 0.01, Suffix = " s" })
         Main:Dropdown({ Name = "Autoget weapons", Flag = "rb_autoget", Items = AUTOGET, Default = {}, Multi = true })
@@ -17638,6 +19328,9 @@ do
         Main:Toggle({ Name = "Wallbang", Flag = "rb_wallbang", Default = true })
         Main:Toggle({ Name = "Auto reload", Flag = "rb_reload", Default = true })
 
+        Rules:Dropdown({ Name = "Sort targets by", Flag = "rb_sort", Items = RB.SORTS, Default = "Distance", Tooltip = "Which target is picked first: the nearest, the lowest health, or the nearest armed player (armed players count as half the distance)" })
+        Rules:Toggle({ Name = "Skip targets you can not damage", Flag = "rb_can_damage", Tooltip = "Skips targets the game would not let your shots hurt: your own team, forcefields, and peaceful inmates when you are a guard" })
+        Rules:Toggle({ Name = "Skip stuck targets", Flag = "rb_anti_stuck", Tooltip = "Drops a target for a few seconds when there was no spot to shoot or act from for 3 seconds" })
         Rules:Slider({ Name = "Max distance", Flag = "rb_range", Min = 50, Max = 5000, Default = 2000, Decimals = 1, Suffix = " studs" })
         local Swap = Rules:Toggle({ Name = "Swap targets", Flag = "rb_swap", Tooltip = "Skips a target that took no damage for a while" }):Settings("Swap", 200)
         Swap:Slider({ Name = "Swap after", Flag = "rb_swap_time", Min = 1, Max = 20, Default = 4, Decimals = 0.5, Suffix = " s" })
@@ -17678,9 +19371,12 @@ do
         Spam:Toggle({ Name = "Wait in void", Flag = "rb_wait_void", Tooltip = "Stays in the void while no listed target is around" })
         Spam:Slider({ Name = "Smart wait", Flag = "rb_smart_wait", Min = 1, Max = 30, Default = 8, Decimals = 0.5, Suffix = " s" })
         Spam:Slider({ Name = "Smart void time", Flag = "rb_smart_void", Min = 1, Max = 30, Default = 5, Decimals = 0.5, Suffix = " s" })
-        Safe:Toggle({ Name = "Avoid kill bricks", Flag = "rb_void_safe", Default = true })
-        Safe:Slider({ Name = "Safe margin", Flag = "rb_void_safe_margin", Min = 0, Max = 60, Default = 12, Decimals = 1, Suffix = " studs" })
-        Safe:Input({ Name = "Kill part names", Flag = "rb_void_safe_names", Default = "kill,lava,death,deadly,acid,hurt,damage,toxic,spike,laser" })
+        Safe:Toggle({ Name = "Avoid kill bricks", Flag = "rb_void_safe", Default = true, Tooltip = "Void spots and the straight path to them keep away from kill bricks (named, tagged, lava or touch-trigger parts), stay above the kill height and outside solid parts. With no safe spot you stay visible" })
+        Safe:Slider({ Name = "Safe distance from kill bricks", Flag = "rb_void_safe_margin", Min = 0, Max = 60, Default = 4, Decimals = 1, Suffix = " studs" })
+        Safe:Input({ Name = "Kill part names", Flag = "rb_void_safe_names", Default = "kill,lava,death,deadly,acid,hurt,damage,toxic,spike,laser", Tooltip = "Parts (or their parent models) whose name has one of these words count as kill bricks, next to the built-in words and tags" })
+        Safe:Toggle({ Name = "Avoid enemy line of sight", Flag = "rb_void_los", Default = true, Tooltip = "Prefers void spots that no armed enemy can see: behind geometry or beyond the weapon range. Spots are scored with rays from every enemy's head" })
+        Safe:Slider({ Name = "Re-evaluate interval", Flag = "rb_void_interval", Min = 0.1, Max = 5, Default = 0.5, Decimals = 0.05, Suffix = " s", Tooltip = "How often the safe spots are checked again. An enemy that moves or appears checks them at once" })
+        Safe:Toggle({ Name = "Stay out of prison (criminal + forcefield)", Flag = "rb_void_zone", Default = true, Tooltip = "As a criminal with a forcefield the void spots, the ragebot and the paths to them never enter the prison compound" })
         Pattern:Dropdown({ Name = "Pattern", Flag = "rb_pattern", Items = { "Under map", "Map edge", "Near", "Far", "Extreme" }, Default = "Under map" })
         Pattern:Slider({ Name = "Under map radius", Flag = "rb_under_radius", Min = 10, Max = 1000, Default = 250, Decimals = 1, Suffix = " studs" })
         Pattern:Slider({ Name = "Edge jump", Flag = "rb_edge_jump", Min = 0, Max = 500, Default = 0, Decimals = 1, Suffix = " studs" })
@@ -17697,12 +19393,12 @@ do
         Peek:Slider({ Name = "Distance", Flag = "rb_peek_dist", Min = 1, Max = 30, Default = 6, Decimals = 0.5, Suffix = " studs" })
         Peek:Slider({ Name = "Height offset", Flag = "rb_peek_height", Min = -10, Max = 20, Default = 2, Decimals = 0.5, Suffix = " studs" })
         Peek:Slider({ Name = "Spiral / swing speed", Flag = "rb_spiral_speed", Min = 0.5, Max = 30, Default = 6, Decimals = 0.5 })
-        Peek:Dropdown({ Name = "Line of sight check", Flag = "rb_los", Items = { "Off", "Visible only" }, Default = "Off" })
+        Peek:Dropdown({ Name = "Line of sight check", Flag = "rb_los", Items = { "Off", "Visible only", "Visible or wallbang" }, Default = "Off", Tooltip = "Visible or wallbang also takes spots the target can be shot through the wall from" })
     end
 
     local function buildGun(sub)
         local Mod, Util_, Wall, Pred, Assist_ = sub["Gun mods"], sub["Weapon utility"], sub.Wallbang, sub["Prediction & resolver"], sub["Wallbang assist"]
-        Mod:Toggle({ Name = "Gun modifications", Flag = "gun_mods", Tooltip = "Edits the tool attributes the gun reads on equip; restored when off" })
+        Mod:Toggle({ Name = "Gun modifications", Flag = "gun_mods", Tooltip = "Edits the tool attributes the gun reads, restored when off. Silent aim auto fire, the triggerbot and the ragebot follow the fire delay too" })
         Mod:Slider({ Name = "Fire delay (% of stock)", Flag = "gun_fire_rate", Min = 10, Max = 100, Default = 100, Decimals = 1, Suffix = " %" })
         Mod:Toggle({ Name = "No spread", Flag = "gun_no_spread" })
         Mod:Slider({ Name = "Spread", Flag = "gun_spread_pct", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = " %" })
@@ -17712,12 +19408,23 @@ do
         Util_:Toggle({ Name = "Auto reload", Flag = "gun_auto_reload" })
         Util_:Toggle({ Name = "Auto swap on empty", Flag = "gun_auto_swap" })
         Util_:Toggle({ Name = "Shoot through vehicles", Flag = "gun_vehicle_wallbang" })
+        local Frozen = Util_:Toggle({ Name = "Freeze all players", Flag = "frz_on", Tooltip = "Holds every other player still on your screen only: their velocity is zeroed and their root anchored locally. Everything is put back when off, on unload, when they leave, die or respawn. Shots from silent aim auto fire, the triggerbot and the ragebot are counted by the hit probe below" }):Settings("Freeze all players", 230)
+        Frozen:Toggle({ Name = "Include teammates", Flag = "frz_team", Default = true, Tooltip = "Off freezes enemies only" })
+        Frozen:Slider({ Name = "Range", Flag = "frz_range", Min = 20, Max = 5000, Default = 1000, Decimals = 1, Suffix = " studs", Tooltip = "Players further away than this keep moving" })
+        Combat.freeze.label = Util_:Label({ Name = Combat.freeze.summary() })
+        Combat.freeze.button = Util_:Button({ Name = "Reset probe", Callback = Combat.freeze.reset })
         Wall:Dropdown({ Name = "Method", Flag = "wb_method", Items = WB.METHODS, Default = "Aster Reach" })
         Wall:Toggle({ Name = "Use hitbox", Flag = "wb_hitbox", Default = true })
         Wall:Slider({ Name = "Scan radius", Flag = "wb_radius", Min = 1, Max = 10, Default = 6, Decimals = 0.1, Suffix = " studs" })
         Wall:Toggle({ Name = "Damage check", Flag = "wb_damage", Default = true, Tooltip = "Only uses spots the server accepts (origin and hit near the real positions, in range)" })
         Wall:Slider({ Name = "Max spot distance", Flag = "wb_spot", Min = 2, Max = 15, Default = 7.5, Decimals = 0.1, Suffix = " studs" })
         prediction(Pred, "rb", false)
+        Pred:Dropdown({ Name = "Prediction mode", Flag = "rb_pred_mode", Items = RB.PRED_MODES, Default = "Off", Tooltip = "Off keeps the Prediction switch above. Velocity leads by a fixed 0.08 s, Velocity + ping by 0.75 x your ping. Both add Lead adjust and the bullet travel time, stop at Max lead and apply to every pellet" })
+        local Move = Pred:Toggle({ Name = "Compensate own speed", Flag = "rb_comp_self", Tooltip = "While the ragebot moves your server position it sends it with zero velocity, and claims the shot origin where the server last had you" }):Settings("Accuracy while moving", 230)
+        Move:Dropdown({ Name = "Accuracy guard", Flag = "rb_guard", Items = RB.GUARDS, Default = "Off", Tooltip = "Settle waits until your server position stopped jumping, Slow fire rate shoots less while you are faster than Guard speed, Wait until slow does not shoot at all" })
+        Move:Slider({ Name = "Guard speed", Flag = "rb_guard_speed", Min = 5, Max = 200, Default = 40, Decimals = 1, Suffix = " st/s" })
+        Move:Toggle({ Name = "Shift aim after misses", Flag = "rb_resolve_miss", Tooltip = "After a run of missed shots at a target the aim moves to another hitbox, lead or side offset until a shot lands" })
+        Move:Slider({ Name = "Misses before shift", Flag = "rb_resolve_n", Min = 1, Max = 10, Default = 3, Decimals = 1 })
         Assist_:Toggle({ Name = "Wallbang assist", Flag = "wb_assist", Tooltip = "Moves you (or your server position) to a wall a target can be shot through" }):Keybind({ Name = "Assist key", Flag = "wb_assist_key", Sync = true })
         Assist_:Dropdown({ Name = "Move method", Flag = "wb_assist_method", Items = { "Server position", "Velocity" }, Default = "Server position" })
         Assist_:Dropdown({ Name = "Mode", Flag = "wb_assist_mode", Items = { "Tween", "Teleport" }, Default = "Tween" })
@@ -18262,7 +19969,7 @@ do
             local folder = Workspace:FindFirstChild("Prison_Fences")
             if folder then
                 for _, object in ipairs(folder:GetDescendants()) do
-                    if object.Name == FENCE_PART and object:IsA("BasePart") then parts[#parts + 1] = object end
+                    if object:IsA("BasePart") and (object.Name == FENCE_PART or object:FindFirstChildOfClass("TouchTransmitter")) then parts[#parts + 1] = object end
                 end
             end
             state.parts = parts
@@ -18684,6 +20391,22 @@ do
         Invis:Toggle({ Name = "Hide under the map (look up)", Flag = "char_invis_under", Default = true })
         Invis:Toggle({ Name = "Move while hidden", Flag = "char_invis_move" })
         Invis:Slider({ Name = "Look-up pitch", Flag = "char_invis_pitch", Min = -90, Max = 90, Default = 90, Decimals = 1, Suffix = " deg" })
+        local Fake = Invis:Toggle({ Name = "Fake position", Flag = "misc_fakepos", Tooltip = "Other players see you shifted from where you are, or circling you, while you keep moving normally. Never inside the prison for a criminal with a forcefield. Desync and the ragebot take priority" })
+        Fake:Keybind({ Name = "Fake position key", Flag = "misc_fakepos_key", Sync = true })
+        Invis:Dropdown({ Name = "Fake position mode", Flag = "misc_fakepos_mode", Items = { "Offset", "Orbit" }, Default = "Offset", Tooltip = "Offset: a fixed shift from you. Orbit: circles around you" })
+        local FakeSet = Fake:Settings("Fake position", 230)
+        FakeSet:Depends({ { "misc_fakepos_mode", "Offset" } }, function(box)
+            box:Slider({ Name = "Offset X", Flag = "misc_fakepos_x", Min = -300, Max = 300, Default = 25, Decimals = 1, Suffix = " studs" })
+            box:Slider({ Name = "Offset Y", Flag = "misc_fakepos_y", Min = -100, Max = 300, Default = 0, Decimals = 1, Suffix = " studs", Tooltip = "Never below the void kill height" })
+            box:Slider({ Name = "Offset Z", Flag = "misc_fakepos_z", Min = -300, Max = 300, Default = 0, Decimals = 1, Suffix = " studs" })
+        end)
+        FakeSet:Depends({ { "misc_fakepos_mode", "Orbit" } }, function(box)
+            box:Slider({ Name = "Orbit radius", Flag = "misc_fakepos_radius", Min = 2, Max = 300, Default = 20, Decimals = 1, Suffix = " studs" })
+            box:Slider({ Name = "Orbit speed", Flag = "misc_fakepos_spin", Min = 5, Max = 720, Default = 120, Decimals = 1, Suffix = " deg/s" })
+            box:Slider({ Name = "Orbit height", Flag = "misc_fakepos_height", Min = -50, Max = 100, Default = 0, Decimals = 1, Suffix = " studs" })
+        end)
+        FakeSet:Slider({ Name = "Move speed", Flag = "misc_fakepos_speed", Min = 10, Max = 4000, Default = 300, Decimals = 1, Suffix = " st/s", Tooltip = "How fast the shifted position follows you; 4000 is at once" })
+        FakeSet:Toggle({ Name = "Show fake position", Flag = "misc_fakepos_visual", Tooltip = "Draws where others see you, in the Desync colours" })
         Protect:Toggle({ Name = "Anti fling", Flag = "char_anti_fling", Tooltip = "Cars stop colliding with you; car seats get an Enter prompt" })
         Protect:Toggle({ Name = "Destroy body on death", Flag = "char_destroy_body" })
         Protect:Toggle({ Name = "Anti riot shield", Flag = "char_anti_riot", Tooltip = "Shots pass through other players' riot shields" })
@@ -18746,6 +20469,17 @@ do
         return record.player ~= LocalPlayer and record.head ~= nil and record.root ~= nil and record.humanoid ~= nil and record.humanoid.Health > 0
     end
 
+    function MC.strike(record, from, melee)
+        melee = melee or Game.remote("meleeEvent")
+        if not melee or not usable(record) then return false end
+        if Game.team(LocalPlayer) == "Guards" and not Game.canDamage(record.player) then return false end
+        if (record.root.Position - from).Magnitude >= flag("mc_melee_range", 15) then return false end
+        if flag("mc_melee_friendly", true) and Game.relation(record.player) == "Friendly" then return false end
+        if flag("mc_melee_ff", true) and record.model:FindFirstChildOfClass("ForceField") then return false end
+        melee:FireServer(record.player, 1, 1)
+        return true
+    end
+
     function MC.melee(dt, now, records)
         local on = flag("mc_melee", false)
         if edge("melee", on) == "start" then MC.acc.melee = 0 end
@@ -18759,11 +20493,7 @@ do
         if not root then return end
         local range = flag("mc_melee_range", 15)
         for _, record in ipairs(records or {}) do
-            if usable(record) and (record.root.Position - root.Position).Magnitude < range
-                and not (flag("mc_melee_friendly", true) and Game.relation(record.player) == "Friendly")
-                and not (flag("mc_melee_ff", true) and record.model:FindFirstChildOfClass("ForceField")) then
-                melee:FireServer(record.player, 1, 1)
-            end
+            MC.strike(record, root.Position, melee)
         end
     end
 
@@ -18802,6 +20532,12 @@ do
         end
         if not best then return end
 
+        return MC.arrestOn(best, now, character, humanoid)
+    end
+
+    function MC.arrestOn(best, now, character, humanoid)
+        local arrest = Game.remote("Remotes.ArrestPlayer")
+        if not arrest then return end
         if not character:FindFirstChild("Handcuffs") and flag("mc_arrest_hand", true) then
             local pack = LocalPlayer:FindFirstChildOfClass("Backpack")
             local cuffs = pack and pack:FindFirstChild("Handcuffs")
@@ -18872,7 +20608,7 @@ do
         job.nextPoll = now + 0.05
         local character = LocalPlayer.Character
         if not character or not job.head.Parent or not job.humanoid or job.humanoid.Health <= 0 then return finishJob(now) end
-        if not flag("mc_taze", false) or not MC.wanted(job.player, job.model) then return finishJob(now) end
+        if not (flag("mc_taze", false) or job.manual) or not MC.wanted(job.player, job.model) then return finishJob(now) end
         if now >= job.deadline then return shootJob(job, now) end
         if job.taser.Parent == character then
             local reload = job.taser:GetAttribute("Local_ReloadSession") or 0
@@ -18898,7 +20634,14 @@ do
         end
         if not on then return end
         MC.acc.taze = MC.acc.taze + dt
-        if MC.job then return MC.runJob(now) end
+        if MC.job then
+            if not MC.job.manual then
+                MC.runJob(now)
+            elseif now >= MC.job.deadline + 1 then
+                finishJob(now)
+            end
+            return
+        end
         if MC.acc.taze < 0.05 or now < MC.cooldown or (MC.arrestUntil - now) >= 3 then return end
         MC.acc.taze = 0
         local character, humanoid, root = localParts()
@@ -18920,9 +20663,14 @@ do
             end
         end
         if not best then return end
+        MC.tazeOn(best, taser, humanoid, now, false)
+    end
+
+    function MC.tazeOn(best, taser, humanoid, now, manual)
+        local character = LocalPlayer.Character
         if taser.Parent ~= character then humanoid:EquipTool(taser) end
-        MC.job = { player = best.player, model = best.model, head = best.head, humanoid = best.humanoid, taser = taser, deadline = now + 5, nextPoll = now, kicked = false }
-        MC.runJob(now)
+        MC.job = { player = best.player, model = best.model, head = best.head, humanoid = best.humanoid, taser = taser, deadline = now + 5, nextPoll = now, kicked = false, manual = manual }
+        if not manual then MC.runJob(now) end
     end
 
     function MC.onTased()
@@ -18965,8 +20713,8 @@ do
     local function build(page)
         local Melee, Arrest, Taze, Anti = page["Melee aura"], page["Auto arrest"], page["Auto taze"], page["Anti taze"]
         Melee:Toggle({ Name = "Melee aura", Flag = "mc_melee" })
-        Melee:Slider({ Name = "Range", Flag = "mc_melee_range", Min = 1, Max = 15, Default = 15, Suffix = " studs", Decimals = 1 })
-        Melee:Slider({ Name = "Delay", Flag = "mc_melee_delay", Min = 0.1, Max = 1, Default = 0.5, Suffix = "s", Decimals = 0.05 })
+        Melee:Slider({ Name = "Range", Flag = "mc_melee_range", Min = 1, Max = 12, Default = 12, Suffix = " studs", Decimals = 1 })
+        Melee:Slider({ Name = "Delay", Flag = "mc_melee_delay", Min = 0.1, Max = 1, Default = 0.1, Suffix = "s", Decimals = 0.05 })
         Melee:Toggle({ Name = "Skip friendly players", Flag = "mc_melee_friendly", Default = true })
         Melee:Toggle({ Name = "Skip forcefield", Flag = "mc_melee_ff", Default = true })
         Arrest:Toggle({ Name = "Auto arrest", Flag = "mc_arrest" })
@@ -23780,7 +25528,816 @@ getgenv().AsterPL = {
 Util.onUnload(function() getgenv().AsterPL = nil end)
 if env.yield then env.yield("99_loop", 18, 18) end
 end
-bootMark("pl", PL3BootT, 9, 10)
+bootMark("pl", PL3BootT, 10, 12)
+
+PL3BootT = PL3BootClock()
+do
+    local sqrt, floor, max, min, abs, exp, log, pi = math.sqrt, math.floor, math.max, math.min, math.abs, math.exp, math.log, math.pi
+    local Train = { PLANS = { quick = { static = 6, moving = 4, flick = 6 }, full = { static = 10, moving = 6, flick = 10 } } }
+
+    local LIMITS = {
+        aim_smooth_start = { 0, 99, 1 }, aim_smooth_end = { 0, 99, 1 }, aim_smooth_inc = { 0, 300, 1 }, aim_smooth_rand = { 0, 30, 0.5 },
+        aim_curve = { 0, 100, 1 }, aim_over = { 0, 60, 1 }, aim_jitter = { 0, 8, 0.1 }, aim_flick = { 0, 300, 1 }, aim_reaction = { 0, 500, 1 }, aim_fov = { 10, 800, 1 },
+    }
+    local ORDER = { "aim_reaction", "aim_smooth_start", "aim_smooth_end", "aim_smooth_inc", "aim_smooth_rand", "aim_curve", "aim_over", "aim_jitter", "aim_flick", "aim_fov" }
+    local NAMES = {
+        aim_reaction = { "reaction", " ms" }, aim_smooth_start = { "smoothing start", " %" }, aim_smooth_end = { "smoothing end", " %" }, aim_smooth_inc = { "increment", " %/s" },
+        aim_smooth_rand = { "randomization", "" }, aim_curve = { "curve", " %" }, aim_over = { "overshoot", " %" }, aim_jitter = { "jitter", " px" },
+        aim_flick = { "flick release", " px" }, aim_fov = { "fov", " px" },
+    }
+    local SUPPRESS = { "aim_on", "silent_on", "silent_autofire", "trigger_on", "rb_enabled", "mc_melee", "mc_taze", "mc_arrest" }
+
+    local ONSET_PX = 6
+    local BOW_PER_CURVE = 0.225
+    local JITTER_GAIN = 2
+    local OVER_GAIN = 2
+    local FLICK_SHARE = 1
+    local FOV_MARGIN = 1.25
+    local QUANT = 1 / 6
+
+    local function clamp(v, lo, hi)
+        if v < lo then return lo end
+        if v > hi then return hi end
+        return v
+    end
+    local function sorted(list)
+        local out = {}
+        for index, v in ipairs(list) do out[index] = v end
+        table.sort(out)
+        return out
+    end
+    local function median(list)
+        local n = #list
+        if n == 0 then return nil end
+        local s = sorted(list)
+        if n % 2 == 1 then return s[(n + 1) / 2] end
+        return (s[n / 2] + s[n / 2 + 1]) / 2
+    end
+    local function percentile(list, p)
+        local n = #list
+        if n == 0 then return nil end
+        local s = sorted(list)
+        local at = 1 + (n - 1) * p
+        local lo = floor(at)
+        local hi = min(n, lo + 1)
+        return s[lo] + (s[hi] - s[lo]) * (at - lo)
+    end
+    local function mean(list)
+        if #list == 0 then return nil end
+        local sum = 0
+        for _, v in ipairs(list) do sum = sum + v end
+        return sum / #list
+    end
+    local function deviation(list)
+        local m = mean(list)
+        if not m or #list < 2 then return nil end
+        local sum = 0
+        for _, v in ipairs(list) do sum = sum + (v - m) * (v - m) end
+        return sqrt(sum / #list)
+    end
+    local function dist(ax, ay, bx, by)
+        return sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by))
+    end
+    local function fmt(v)
+        return (string.gsub(string.format("%.1f", v), "%.0$", ""))
+    end
+
+    local function smoothingOf(tau)
+        return 100 * exp(-1 / (60 * max(tau, 0.005)))
+    end
+    Train.smoothingOf = smoothingOf
+
+    function Train.limits()
+        local out = {}
+        for flag, spec in pairs(LIMITS) do
+            local opts = Aster.Elements[flag] and Aster.Elements[flag].Opts
+            local lo, hi = opts and tonumber(opts.min), opts and tonumber(opts.max)
+            if lo and hi then
+                local step = tonumber(opts.step)
+                out[flag] = { min = min(lo, hi), max = max(lo, hi), step = (step and step > 0) and step or 1 }
+            else
+                out[flag] = { min = spec[1], max = spec[2], step = spec[3] }
+            end
+        end
+        return out
+    end
+
+    function Train.snap(value, lim)
+        local top = lim.min + floor((lim.max - lim.min) / lim.step + 1e-9) * lim.step
+        local stepped = lim.min + floor((value - lim.min) / lim.step + 0.5) * lim.step
+        return tonumber(string.format("%.6g", clamp(stepped, lim.min, top)))
+    end
+
+    local RADII = { static = { 14, 20, 28, 38 }, moving = { 24, 30, 36 }, flick = { 13, 17, 22 } }
+    local BANDS = { { 90, 170 }, { 220, 420 }, { 480, 760 } }
+
+    function Train.place(kind, index, cx, cy, vw, vh, random)
+        local scale = clamp(min(vw, vh) / 1080, 0.6, 1.6)
+        local radii = RADII[kind] or RADII.static
+        local r = floor(radii[floor(random() * #radii) + 1] * scale + 0.5)
+        local lo, hi
+        if kind == "moving" then
+            lo, hi = 160, 420
+        elseif kind == "flick" then
+            lo, hi = 520, 900
+        else
+            local band = BANDS[(index - 1) % #BANDS + 1]
+            lo, hi = band[1], band[2]
+        end
+        local left, right, top, bottom = r + 50, vw - r - 50, r + 100, vh - r - 50
+        local fx, fy, fscore
+        for _ = 1, 40 do
+            local d = (lo + random() * (hi - lo)) * scale
+            local a = random() * 2 * pi
+            local x, y = cx + math.cos(a) * d, cy + math.sin(a) * d
+            if x >= left and x <= right and y >= top and y <= bottom then return floor(x + 0.5), floor(y + 0.5), r end
+            x, y = clamp(x, left, right), clamp(y, top, bottom)
+            local score = abs(dist(x, y, cx, cy) - (lo + hi) / 2 * scale)
+            if not fscore or score < fscore then fx, fy, fscore = x, y, score end
+        end
+        return floor(fx + 0.5), floor(fy + 0.5), r
+    end
+
+    function Train.measure(trial)
+        local s = trial.samples
+        local n = s and #s or 0
+        if n < 5 then return nil end
+        local tx, ty, r = trial.x, trial.y, trial.r
+        local sx, sy = s[1][2], s[1][3]
+        local m = { kind = trial.kind, hit = trial.hit == true, shots = trial.shots or 0, r = r, jit = {} }
+        local vx, vy, step = {}, {}, {}
+        for i = 2, n do
+            step[i] = max(s[i][1] - s[i - 1][1], 0.001)
+            vx[i], vy[i] = (s[i][2] - s[i - 1][2]) / step[i], (s[i][3] - s[i - 1][3]) / step[i]
+        end
+        local speed, fastest = {}, 0
+        for i = 2, n do
+            local lo, hi = max(2, i - 1), min(n, i + 1)
+            local ax, ay = 0, 0
+            for k = lo, hi do ax, ay = ax + vx[k], ay + vy[k] end
+            speed[i] = sqrt(ax * ax + ay * ay) / (hi - lo + 1)
+            fastest = max(fastest, speed[i])
+        end
+        speed[1] = speed[2]
+
+        local moving = trial.kind == "moving" and trial.tpath ~= nil
+        local first
+        if moving then
+            for i = 1, n do
+                local t = trial.tpath[i]
+                if t and dist(s[i][2], s[i][3], t[2], t[3]) <= r then first = i break end
+            end
+        end
+        local gate = max(150, min(0.2 * fastest, 450))
+        for k = max(2, first or 2), n - 1 do
+            local d1, d2 = s[k][1] - s[k - 1][1], s[k + 1][1] - s[k][1]
+            if d1 >= 0.004 and d1 <= 0.05 and d2 >= 0.004 and d2 <= 0.05 and abs(d1 - d2) <= 0.4 * max(d1, d2) and (moving or speed[k] <= gate) then
+                local ax = s[k + 1][2] - 2 * s[k][2] + s[k - 1][2]
+                local ay = s[k + 1][3] - 2 * s[k][3] + s[k - 1][3]
+                m.jit[#m.jit + 1] = ax * ax + ay * ay
+            end
+        end
+
+        if moving then
+            m.acquire = first and s[first][1] or nil
+            if first and n - first >= 8 then
+                local on, errs, lags = 0, {}, {}
+                for i = first, n do
+                    local t = trial.tpath[i]
+                    local ex, ey = t[2] - s[i][2], t[3] - s[i][3]
+                    local e = sqrt(ex * ex + ey * ey)
+                    if e <= r then on = on + 1 end
+                    errs[#errs + 1] = e / r
+                    local sp2 = t[4] * t[4] + t[5] * t[5]
+                    if sp2 >= 3600 and e <= 2.5 * r then lags[#lags + 1] = (ex * t[4] + ey * t[5]) / sp2 end
+                end
+                m.trackOn, m.trackErr, m.lag = on / (n - first + 1), mean(errs), median(lags)
+            end
+            return m
+        end
+
+        local D0 = dist(sx, sy, tx, ty)
+        m.D0 = D0
+        if D0 <= max(40, 1.5 * r) then return m end
+        local ux, uy = (tx - sx) / D0, (ty - sy) / D0
+        local onset
+        for i = 2, n do
+            if dist(s[i][2], s[i][3], sx, sy) >= ONSET_PX then onset = i break end
+        end
+        if not onset then return m end
+        m.reaction = s[onset][1]
+        local acq, k70
+        for i = onset, n do
+            local d = dist(s[i][2], s[i][3], tx, ty)
+            if not k70 and d <= 0.3 * D0 then k70 = i end
+            if d <= r then acq = i break end
+        end
+        m.acquire = acq and s[acq][1] or nil
+        local stop = acq or n
+        if stop - onset < 3 then return m end
+        local ox, oy = s[onset][2], s[onset][3]
+        local len = 0
+        for i = onset + 1, stop do len = len + dist(s[i][2], s[i][3], s[i - 1][2], s[i - 1][3]) end
+        local chord = dist(s[stop][2], s[stop][3], ox, oy)
+        m.straight = len > 0 and clamp(chord / len, 0, 1) or 1
+        local lx, ly = tx - ox, ty - oy
+        local ll = sqrt(lx * lx + ly * ly)
+        if ll > 1 then
+            local worst = 0
+            for i = onset, stop do worst = max(worst, abs((s[i][2] - ox) * ly - (s[i][3] - oy) * lx) / ll) end
+            m.bow = worst / ll
+        end
+        local past = 0
+        for i = onset, n do past = max(past, (s[i][2] - sx) * ux + (s[i][3] - sy) * uy - D0) end
+        m.over = past / D0 * 100
+        local peakAt, peak = onset, 0
+        for i = onset, stop do
+            if speed[i] > peak then peak, peakAt = speed[i], i end
+        end
+        local travel = s[stop][1] - s[onset][1]
+        m.vpeak, m.move = peak, travel
+        if travel > 0.02 then
+            m.vmean = len / travel
+            m.peakFrac = (s[peakAt][1] - s[onset][1]) / travel
+        end
+        local accel = 0
+        for i = onset + 1, peakAt do accel = max(accel, (speed[i] - speed[i - 1]) / step[i]) end
+        m.accel = accel
+        for i = peakAt + 1, n do
+            if speed[i] <= 0.35 * peak then
+                m.settle = dist(s[i][2], s[i][3], tx, ty)
+                break
+            end
+        end
+        if k70 and travel > 0.02 then
+            local early = s[k70][1] - s[onset][1]
+            if early > 0.02 then m.tauEarly = early / log(1 / 0.3) end
+            local late = s[stop][1] - s[k70][1]
+            if acq and late > 0.02 and 0.3 * D0 > 1.5 * r then m.tauLate = late / log(0.3 * D0 / r) end
+        end
+        if acq and travel > 0.02 and D0 > 1.5 * r then m.tauAll = travel / log(D0 / r) end
+        return m
+    end
+
+    function Train.analyse(trials)
+        local p = { n = { trials = #trials, static = 0, moving = 0, flick = 0, hits = 0, shots = 0 } }
+        local ms = {}
+        local hitsBy, countBy = { static = 0, moving = 0, flick = 0 }, { static = 0, moving = 0, flick = 0 }
+        for _, trial in ipairs(trials) do
+            p.n[trial.kind] = (p.n[trial.kind] or 0) + 1
+            countBy[trial.kind] = (countBy[trial.kind] or 0) + 1
+            if trial.hit then
+                p.n.hits = p.n.hits + 1
+                hitsBy[trial.kind] = (hitsBy[trial.kind] or 0) + 1
+            end
+            p.n.shots = p.n.shots + (trial.shots or 0)
+            local m = Train.measure(trial)
+            if m then ms[#ms + 1] = m end
+        end
+        p.accuracy = p.n.shots > 0 and p.n.hits / p.n.shots or 0
+        p.completion = #trials > 0 and p.n.hits / #trials or 0
+        p.byKind = {}
+        for kind, count in pairs(countBy) do p.byKind[kind] = count > 0 and hitsBy[kind] / count or nil end
+        local function collect(field, ballistic)
+            local out = {}
+            for _, m in ipairs(ms) do
+                if m[field] ~= nil and (not ballistic or m.kind ~= "moving") then out[#out + 1] = m[field] end
+            end
+            return out
+        end
+        local reactions = {}
+        for _, v in ipairs(collect("reaction", true)) do
+            if v >= 0.09 and v <= 1.5 then reactions[#reactions + 1] = v end
+        end
+        local function ms100(v) return v and v * 1000 or nil end
+        p.reaction = ms100(median(reactions))
+        p.acquire = ms100(median(collect("acquire", true)))
+        p.move = median(collect("move", true))
+        p.vpeak, p.vmean, p.accel = median(collect("vpeak", true)), median(collect("vmean", true)), median(collect("accel", true))
+        p.peakFrac = median(collect("peakFrac", true))
+        p.straight, p.bow = median(collect("straight", true)), median(collect("bow", true))
+        p.over = mean(collect("over", true))
+        p.settle = percentile(collect("settle", true), 0.75)
+        p.tauEarly, p.tauLate, p.tauAll = median(collect("tauEarly", true)), median(collect("tauLate", true)), median(collect("tauAll", true))
+        local lags = {}
+        for _, v in ipairs(collect("lag", false)) do lags[#lags + 1] = clamp(v, 0.005, 0.6) end
+        p.tauTrack = median(lags)
+        p.trackOn, p.trackErr = mean(collect("trackOn", false)), mean(collect("trackErr", false))
+        local spread = {}
+        for _, tau in ipairs(collect("tauAll", true)) do spread[#spread + 1] = smoothingOf(tau) end
+        p.spread = #spread >= 4 and deviation(spread) or nil
+        local terms = {}
+        for _, m in ipairs(ms) do
+            for _, term in ipairs(m.jit) do terms[#terms + 1] = term end
+        end
+        if #terms >= 12 then
+            local vector = median(terms) / (log(2) * 6)
+            p.jitter = sqrt(max(0, vector - QUANT))
+        end
+        p.sufficient = #collect("reaction", true) >= 3 and p.n.hits >= 3
+        return p
+    end
+
+    function Train.settings(p, limits, opts)
+        limits = limits or Train.limits()
+        opts = opts or {}
+        local out = {}
+        local function put(flag, value)
+            if value ~= nil and limits[flag] then out[flag] = Train.snap(value, limits[flag]) end
+        end
+        out.aim_smooth, out.aim_human = true, true
+        local early = p.tauEarly or p.tauAll or p.tauLate
+        local late = p.tauTrack or p.tauLate or p.tauAll or early
+        if early then
+            local a, b = smoothingOf(early), smoothingOf(late)
+            put("aim_smooth_start", a)
+            put("aim_smooth_end", b)
+            put("aim_smooth_inc", abs(a - b) / max(p.move or 0.3, 0.1))
+        end
+        if p.spread then put("aim_smooth_rand", sqrt(3) * p.spread) end
+        put("aim_reaction", p.reaction)
+        if p.over then put("aim_over", OVER_GAIN * p.over) end
+        if p.bow then put("aim_curve", p.bow * 100 / BOW_PER_CURVE) end
+        if p.jitter then put("aim_jitter", JITTER_GAIN * p.jitter) end
+        if p.vpeak then put("aim_flick", FLICK_SHARE * p.vpeak / 60) end
+        if opts.fov and p.settle then put("aim_fov", FOV_MARGIN * p.settle) end
+        return out
+    end
+
+    function Train.apply(values)
+        local count = 0
+        for _, flag in ipairs({ "aim_smooth", "aim_human" }) do
+            if values[flag] ~= nil and Aster.Elements[flag] then
+                Aster:Set(flag, values[flag])
+                count = count + 1
+            end
+        end
+        for _, flag in ipairs(ORDER) do
+            if values[flag] ~= nil and Aster.Elements[flag] then
+                Aster:Set(flag, values[flag])
+                count = count + 1
+            end
+        end
+        return count
+    end
+
+    Train.ORDER, Train.NAMES, Train.SUPPRESS, Train.fmt = ORDER, NAMES, SUPPRESS, fmt
+    Train.median, Train.percentile, Train.constants = median, percentile, { onset = ONSET_PX, bow = BOW_PER_CURVE, jitter = JITTER_GAIN, over = OVER_GAIN, flick = FLICK_SHARE, fov = FOV_MARGIN }
+    Shim.AimTrain = Train
+
+    local COUNTDOWN, GAP_MIN, GAP_MAX = 3, 0.4, 0.8
+    local TIMEOUT = { static = 3, moving = 4, flick = 2.5 }
+    local SPEED, RETARGET = { 160, 250 }, { 0.7, 1.3 }
+    local CARD_W, PAD, ROW = 480, 14, 16
+
+    function Train.queue(counts)
+        local left, out = { static = counts.static, moving = counts.moving, flick = counts.flick }, {}
+        local more = true
+        while more do
+            more = false
+            for _, kind in ipairs({ "static", "flick", "moving" }) do
+                if left[kind] > 0 then
+                    left[kind] = left[kind] - 1
+                    out[#out + 1] = kind
+                    more = true
+                end
+            end
+        end
+        return out
+    end
+
+    function Train.bounds(r, vw, vh)
+        return { r + 50, r + 100, vw - r - 50, vh - r - 50 }
+    end
+
+    function Train.mover(x, y, random, scale)
+        local angle = random() * 2 * pi
+        local t = { x = x, y = y, vx = math.cos(angle), vy = math.sin(angle) }
+        Train.steer(t, random, scale)
+        return t
+    end
+
+    function Train.steer(t, random, scale)
+        local speed = (SPEED[1] + random() * (SPEED[2] - SPEED[1])) * scale
+        local angle = math.atan2(t.vy, t.vx) + (random() * 2 - 1) * 1.2
+        t.vx, t.vy = math.cos(angle) * speed, math.sin(angle) * speed
+    end
+
+    function Train.advance(t, dt, bounds)
+        t.x, t.y = t.x + t.vx * dt, t.y + t.vy * dt
+        if t.x < bounds[1] then
+            t.x, t.vx = 2 * bounds[1] - t.x, abs(t.vx)
+        elseif t.x > bounds[3] then
+            t.x, t.vx = 2 * bounds[3] - t.x, -abs(t.vx)
+        end
+        if t.y < bounds[2] then
+            t.y, t.vy = 2 * bounds[2] - t.y, abs(t.vy)
+        elseif t.y > bounds[4] then
+            t.y, t.vy = 2 * bounds[4] - t.y, -abs(t.vy)
+        end
+        t.x, t.y = clamp(t.x, bounds[1], bounds[3]), clamp(t.y, bounds[2], bounds[4])
+    end
+
+    function Train.metrics(p)
+        local rows = { { "targets hit", p.n.hits .. " / " .. p.n.trials } }
+        local function add(label, value, unit, factor)
+            if value ~= nil then rows[#rows + 1] = { label, fmt(value * (factor or 1)) .. unit } end
+        end
+        if p.n.shots > 0 then add("accuracy", p.accuracy, " %", 100) end
+        add("reaction", p.reaction, " ms")
+        add("time to target", p.acquire, " ms")
+        add("peak speed", p.vpeak, " px/s")
+        add("overshoot", p.over, " %")
+        add("path curve", p.bow, " %", 100)
+        add("hand jitter", p.jitter, " px")
+        add("tracking", p.trackOn, " % on target", 100)
+        return rows
+    end
+
+    function Train.changes(values)
+        local rows = {}
+        for _, flag in ipairs({ "aim_smooth", "aim_human" }) do
+            if values[flag] == true and Aster.Flags[flag] ~= true then
+                rows[#rows + 1] = { flag = flag, name = flag == "aim_smooth" and "smoothing" or "humanize", text = "off -> on" }
+            end
+        end
+        for _, flag in ipairs(ORDER) do
+            local new = values[flag]
+            if new ~= nil then
+                local old = Aster.Flags[flag]
+                rows[#rows + 1] = { flag = flag, name = NAMES[flag][1], text = (type(old) == "number" and fmt(old) or "?") .. " -> " .. fmt(new) .. NAMES[flag][2] }
+            end
+        end
+        return rows
+    end
+
+    function Train.state()
+        local hook = Train.onState
+        if hook then Util.guard("aim training state", hook) end
+    end
+
+    function Train.undo()
+        local entry = Train.undoable
+        if not entry then return 0 end
+        Train.undoable = nil
+        local count = 0
+        for flag, old in pairs(entry.before) do
+            if Aster.Elements[flag] then
+                Aster:Set(flag, old)
+                count = count + 1
+            end
+        end
+        Train.state()
+        return count
+    end
+
+    local function mouse()
+        local ok, at = pcall(function() return UserInputService:GetMouseLocation() end)
+        if ok and typeof(at) == "Vector2" then return at.X, at.Y end
+        return nil
+    end
+
+    local function viewport(gui)
+        local size = gui.AbsoluteSize
+        if typeof(size) == "Vector2" and size.X > 0 and size.Y > 0 then return size.X, size.Y end
+        local camera = Workspace.CurrentCamera
+        if camera then return camera.ViewportSize.X, camera.ViewportSize.Y end
+        return 1280, 720
+    end
+
+    local function open(I, plan, counts, opts)
+        local U, Theme, Text, Input, Anim, Layer = I.Util, I.Theme, I.Text, I.Input, I.Anim, I.Layer
+        local S = { plan = plan, opts = opts, queue = Train.queue(counts), trials = {}, index = 0, hits = 0, kinds = { static = 0, moving = 0, flick = 0 }, conns = {}, muted = {}, phase = "count" }
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "AsterAimTrain"
+        if type(I.Exec) == "table" and type(I.Exec.protect) == "function" then pcall(I.Exec.protect, gui) end
+        gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        gui.DisplayOrder = 128
+        gui.Parent = Aster.Gui.Popup.Parent
+        S.gui = gui
+
+        function S.close(restore)
+            if S.closed then return end
+            S.closed = true
+            for _, conn in ipairs(S.conns) do pcall(function() conn:Disconnect() end) end
+            S.conns = {}
+            pcall(function() gui:Destroy() end)
+            if S.blocked then pcall(Input.block, false) end
+            if S.icon ~= nil then pcall(function() UserInputService.MouseIconEnabled = S.icon end) end
+            if restore then
+                for _, flag in ipairs(S.muted) do
+                    if Aster.Flags[flag] == false then Aster:Set(flag, true) end
+                end
+                if S.window and win and not win.Visible then pcall(win.Toggle, win, true) end
+            end
+            S.muted = {}
+            if Train.session == S then Train.session = nil end
+            Train.state()
+        end
+        Train.session = S
+
+        local function text(parent, name, style, token, x, y, w, h, value, align)
+            return U.new("TextLabel", {
+                Name = name, Text = value, TextStyle = style, TextXAlignment = align or Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+                BackgroundTransparency = 1, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), Theme = { TextColor3 = token }, Parent = parent,
+            })
+        end
+        local function centred(label, y)
+            label.AnchorPoint, label.Position, label.ZIndex = Vector2.new(0.5, 0), UDim2.new(0.5, 0, 0, y), 6
+            return label
+        end
+
+        U.new("TextButton", {
+            Name = "Shade", Active = true, Modal = true, BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.45, Size = UDim2.fromScale(1, 1), ZIndex = 1, Parent = gui,
+        })
+        local title = centred(text(gui, "Title", "bold", "tx", 0, 0, 420, 16, "", Enum.TextXAlignment.Center), 14)
+        local hint = centred(text(gui, "Hint", "body", "tx3", 0, 0, 420, 14, "click each target the way you aim in game, esc cancels", Enum.TextXAlignment.Center), 34)
+        local count = text(gui, "Count", "bold", "tx", 0, 0, 200, 60, "", Enum.TextXAlignment.Center)
+        count.AnchorPoint, count.Position, count.TextSize, count.ZIndex = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), 48, 6
+        local cancel = Layer.button(gui, "Cancel", function() S.cancel() end, { name = "Cancel", width = 80, height = 24, position = UDim2.new(1, -94, 0, 12) })
+        cancel.Frame.ZIndex = 6
+        S.cancelButton, S.title, S.countLabel = cancel, title, count
+
+        local target = U.new("Frame", {
+            Name = "Target", AnchorPoint = Vector2.new(0.5, 0.5), Visible = false, ZIndex = 3, BackgroundTransparency = 0.1, Theme = { BackgroundColor3 = "accent" }, Parent = gui,
+        })
+        U.new("UICorner", { CornerRadius = UDim.new(0.5, 0), Parent = target })
+        U.new("UIStroke", { Thickness = 2, Color = Color3.new(1, 1, 1), Transparency = 0.25, Parent = target })
+        local dot = U.new("Frame", { Name = "Dot", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(0.2, 0.2), Theme = { BackgroundColor3 = "bg" }, Parent = target })
+        U.new("UICorner", { CornerRadius = UDim.new(0.5, 0), Parent = dot })
+        S.target = target
+
+        local function ping(x, y, token)
+            local ring = U.new("Frame", { Name = "Ping", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(floor(x + 0.5), floor(y + 0.5)), Size = UDim2.fromOffset(10, 10), BackgroundTransparency = 1, ZIndex = 4, Parent = gui })
+            U.new("UICorner", { CornerRadius = UDim.new(0.5, 0), Parent = ring })
+            local stroke = U.new("UIStroke", { Thickness = 2, Theme = { Color = token }, Parent = ring })
+            Anim.to(ring, { Size = UDim2.fromOffset(36, 36) }, "move")
+            Anim.to(stroke, { Transparency = 1 }, "move", function() pcall(function() ring:Destroy() end) end)
+        end
+
+        local function refresh()
+            local total = #S.queue
+            title.Text = string.format("%s course   target %d / %d   hits %d", S.plan, min(S.index, total), total, S.hits)
+        end
+
+        local function fail(problem)
+            if S.closed then return end
+            S.close(true)
+            Util.notify("aim training stopped: " .. tostring(problem), "warn")
+        end
+
+        local finish
+        local function finishTrial(hit, cx, cy)
+            local tr = S.current
+            S.current = nil
+            tr.hit = hit
+            S.trials[#S.trials + 1] = tr
+            if hit then
+                S.hits = S.hits + 1
+                ping(tr.live and tr.live.x or tr.x, tr.live and tr.live.y or tr.y, "ok")
+            end
+            target.Visible = false
+            if S.index >= #S.queue then return finish() end
+            S.phase, S.at = "gap", clock() + GAP_MIN + math.random() * (GAP_MAX - GAP_MIN)
+            refresh()
+        end
+
+        local function begin()
+            S.index = S.index + 1
+            local kind = S.queue[S.index]
+            S.kinds[kind] = S.kinds[kind] + 1
+            local cx, cy = mouse()
+            local vw, vh = viewport(gui)
+            local x, y, r = Train.place(kind, S.kinds[kind], cx, cy, vw, vh, math.random)
+            local tr = { kind = kind, x = x, y = y, r = r, hit = false, shots = 0, t0 = clock(), samples = { { 0, cx, cy } } }
+            if kind == "moving" then
+                tr.scale = clamp(min(vw, vh) / 1080, 0.6, 1.6)
+                tr.live = Train.mover(x, y, math.random, tr.scale)
+                tr.tpath = { { 0, x, y, tr.live.vx, tr.live.vy } }
+                tr.bounds = Train.bounds(r, vw, vh)
+                tr.steerAt = RETARGET[1] + math.random() * (RETARGET[2] - RETARGET[1])
+            end
+            S.current, S.phase = tr, "trial"
+            target.Size = UDim2.fromOffset(2 * r, 2 * r)
+            target.Position = UDim2.fromOffset(x, y)
+            target.Visible = true
+            refresh()
+        end
+
+        local function click()
+            local tr = S.current
+            if S.phase ~= "trial" or not tr then return end
+            local cx, cy = mouse()
+            if not cx or (type(Input.over) == "function" and Input.over(cancel.Frame)) then return end
+            tr.shots = tr.shots + 1
+            if dist(cx, cy, tr.live and tr.live.x or tr.x, tr.live and tr.live.y or tr.y) <= tr.r then finishTrial(true, cx, cy) else ping(cx, cy, "bad") end
+        end
+
+        local function step()
+            if S.closed or S.phase == "result" then return end
+            local now = clock()
+            local dt = clamp(now - (S.last or now), 0, 0.1)
+            S.last = now
+            if S.phase == "count" then
+                local left = S.at - now
+                if left <= 0 then
+                    count.Visible = false
+                    S.phase, S.at = "gap", now + 0.4
+                else
+                    count.Text = tostring(math.ceil(left))
+                end
+            elseif S.phase == "gap" then
+                if now >= S.at then begin() end
+            else
+                local tr = S.current
+                local t = now - tr.t0
+                local cx, cy = mouse()
+                if cx then
+                    tr.samples[#tr.samples + 1] = { t, cx, cy }
+                    if tr.live then
+                        Train.advance(tr.live, dt, tr.bounds)
+                        if t >= tr.steerAt then
+                            Train.steer(tr.live, math.random, tr.scale)
+                            tr.steerAt = t + RETARGET[1] + math.random() * (RETARGET[2] - RETARGET[1])
+                        end
+                        tr.tpath[#tr.tpath + 1] = { t, tr.live.x, tr.live.y, tr.live.vx, tr.live.vy }
+                        target.Position = UDim2.fromOffset(floor(tr.live.x + 0.5), floor(tr.live.y + 0.5))
+                    end
+                end
+                if t >= TIMEOUT[tr.kind] then finishTrial(false, cx, cy) end
+            end
+        end
+
+        local function frame()
+            local ok, problem = pcall(step)
+            if not ok then fail(problem) end
+        end
+
+        local function row(parent, y, x, w, name, value)
+            text(parent, "Name", "body", "tx3", x, y, floor(w * 0.52), ROW, name)
+            text(parent, "Value", "body", "tx", x + floor(w * 0.52), y, w - floor(w * 0.52), ROW, value, Enum.TextXAlignment.Right)
+        end
+
+        local function showResult()
+            local p = S.profile
+            local metrics = Train.metrics(p)
+            local changes = S.values and Train.changes(S.values) or {}
+            local rows = max(#metrics, #changes, 2)
+            local height = 84 + rows * ROW + 16 + 24 + PAD
+            local port = { viewport(gui) }
+            local card = U.new("Frame", { Name = "Result", ZIndex = 8, Position = UDim2.fromOffset(U.snap((port[1] - CARD_W) / 2), U.snap((port[2] - height) / 2)), Size = UDim2.fromOffset(CARD_W, height), Theme = { BackgroundColor3 = "card" }, Parent = gui })
+            U.new("UIStroke", { Thickness = 1, Theme = { Color = "ln3" }, Parent = card })
+            text(card, "Title", "small", "tx4", PAD, 12, CARD_W - 2 * PAD, 10, Text.caps("small", "aim training result"))
+            text(card, "Subject", "bold", "tx", PAD, 28, CARD_W - 2 * PAD, 16, string.format("%s course: %d of %d targets", S.plan, p.n.hits, p.n.trials))
+            text(card, "MineHead", "small", "tx4", PAD, 56, 196, 10, Text.caps("small", "your aim"))
+            text(card, "SettingsHead", "small", "tx4", 244, 56, 222, 10, Text.caps("small", S.values and "settings" or "not enough data"))
+            for index, entry in ipairs(metrics) do row(card, 72 + (index - 1) * ROW, PAD, 196, entry[1], entry[2]) end
+            if S.values then
+                for index, entry in ipairs(changes) do row(card, 72 + (index - 1) * ROW, 244, 222, entry.name, entry.text) end
+                if #changes == 0 then text(card, "Same", "body", "tx3", 244, 72, 222, ROW, "nothing would change") end
+            else
+                local note = text(card, "Note", "body", "tx3", 244, 72, 222, 3 * ROW, "hit at least 3 targets and move the mouse toward each one")
+                note.TextWrapped, note.TextYAlignment = true, Enum.TextYAlignment.Top
+            end
+            local top = height - PAD - 24
+            text(card, "Keys", "tiny", "tx4", PAD, top + 6, 150, 12, "enter applies, esc discards")
+            local apply = Layer.button(card, "Apply", function() S.accept() end, { name = "Apply", width = 96, height = 24, position = UDim2.fromOffset(CARD_W - PAD - 200, top) })
+            local stroke = apply.Frame:FindFirstChildOfClass("UIStroke")
+            if stroke then Theme.bind(stroke, "Color", "accent") end
+            Layer.button(card, "Discard", function() S.discard() end, { name = "Discard", width = 96, height = 24, position = UDim2.fromOffset(CARD_W - PAD - 96, top) })
+            if not S.values then apply.SetDisabled(true) end
+            S.card, S.applyButton = card, apply
+        end
+
+        finish = function()
+            S.phase = "result"
+            S.current = nil
+            title.Visible, hint.Visible, cancel.Frame.Visible, target.Visible = false, false, false, false
+            local ok, problem = pcall(function()
+                S.profile = Train.analyse(S.trials)
+                S.values = S.profile.sufficient and Train.settings(S.profile, Train.limits(), { fov = opts.fov == true }) or nil
+            end)
+            if not ok then return fail(problem) end
+            Train.last = { plan = S.plan, profile = S.profile, values = S.values, applied = false }
+            if not Util.guard("aim training result", showResult) then return fail("the result card failed") end
+            Train.state()
+        end
+
+        function S.cancel()
+            S.close(true)
+            Util.notify("aim training cancelled", "info")
+        end
+
+        function S.discard()
+            S.close(true)
+            Util.notify("aim training: nothing was changed", "info")
+        end
+
+        function S.accept()
+            if S.closed or S.phase ~= "result" or not S.values then return false end
+            local values, before = S.values, {}
+            for flag in pairs(values) do before[flag] = Aster.Flags[flag] end
+            S.close(true)
+            local applied = Train.apply(values)
+            Train.undoable = { before = before, after = values }
+            if Train.last then Train.last.applied = true end
+            Util.notify("aim training: " .. applied .. " aim assist settings applied", "ok")
+            Train.state()
+            return true
+        end
+
+        for _, flag in ipairs(SUPPRESS) do
+            if Aster.Flags[flag] == true then
+                S.muted[#S.muted + 1] = flag
+                Aster:Set(flag, false)
+            end
+        end
+        S.window = win ~= nil and win.Visible == true
+        if S.window then pcall(win.Toggle, win, false) end
+        if type(Input.block) == "function" then S.blocked = Input.block(true) == true end
+        S.icon = UserInputService.MouseIconEnabled
+        pcall(function() UserInputService.MouseIconEnabled = true end)
+        S.conns[#S.conns + 1] = Input.onKey(function(name, down)
+            if not down or S.closed then return end
+            if name == "m1" then
+                click()
+            elseif name == "escape" then
+                if S.phase == "result" then S.discard() else S.cancel() end
+            elseif (name == "return" or name == "keypadenter") and S.phase == "result" then
+                S.accept()
+            end
+        end)
+        S.conns[#S.conns + 1] = RunService.RenderStepped:Connect(frame)
+        S.at = clock() + COUNTDOWN
+        refresh()
+        count.Text = tostring(COUNTDOWN)
+        Train.state()
+        return S
+    end
+
+    function Train.start(plan, opts)
+        plan = plan or "quick"
+        local counts = Train.PLANS[plan]
+        local I = Shim.Prompt and Shim.Prompt.internals and Shim.Prompt.internals() or nil
+        if Train.session then return nil, "a course is already running" end
+        if not counts then return nil, "unknown course " .. tostring(plan) end
+        if Util.unloaded or not I then return nil, "the overlay layers are not available" end
+        if not mouse() then return nil, "the mouse position is not available" end
+        local ok, session = pcall(open, I, plan, counts, opts or {})
+        if ok then return session end
+        Util.note("aim training open", "aim training failed to open:", session)
+        if Train.session then Train.session.close(true) end
+        return nil, "the course could not be opened"
+    end
+
+    function Train.stop()
+        local session = Train.session
+        if session then session.cancel() end
+        return session ~= nil
+    end
+
+    Util.onUnload(function()
+        if Train.session then Train.session.close(false) end
+    end)
+
+    function Shim.buildAimTrain()
+        local card = Pages.toolCards and Pages.toolCards.aimtrain
+        if not card then return nil end
+        local fit = card:Toggle({ name = "Fit the FOV too", default = false, save = false, tip = "also sizes the aim assist FOV circle to where your flicks settle" })
+        local function go(plan)
+            local session, why = Train.start(plan, { fov = fit.Value == true })
+            if not session then Util.notify("aim training: " .. tostring(why), "warn") end
+        end
+        card:Buttons({ items = {
+            { name = "Quick course", callback = function() go("quick") end },
+            { name = "Full course", callback = function() go("full") end },
+        } })
+        local last = card:Stat({ name = "last course", default = "not run yet" })
+        local undo = card:Button({ name = "Undo last apply", callback = function()
+            local count = Train.undo()
+            Util.notify(count > 0 and ("aim training: " .. count .. " settings put back") or "aim training: nothing to undo", count > 0 and "ok" or "warn")
+        end })
+        undo:SetDisabled(true)
+        Train.onState = function()
+            local result = Train.last
+            local text = "not run yet"
+            if Train.session and not Train.session.profile then
+                text = "running"
+            elseif result then
+                local p = result.profile
+                text = string.format("%d / %d hit%s", p.n.hits, p.n.trials, p.reaction and (", " .. fmt(p.reaction) .. " ms") or "")
+            end
+            last:Set(text)
+            undo:SetDisabled(Train.undoable == nil)
+        end
+        Util.onUnload(function() Train.onState = nil end)
+        Train.card = card
+        return card
+    end
+end
+bootMark("aimtrain", PL3BootT, 11, 12)
 
 PL3BootT = PL3BootClock()
 do
@@ -23804,6 +26361,7 @@ do
     if ok then Util.guard("avatar page", Shim.buildAvatar, env.AsterPL) end
     if ok then Util.guard("esp preview", Shim.buildEspPreview) end
     if ok and Shim.buildFxPreviews then Util.guard("fx previews", Shim.buildFxPreviews) end
+    if ok and Shim.buildAimTrain then Util.guard("aim training", Shim.buildAimTrain) end
     Util.guard("menu finish", Pages.finish)
 
     Util.stage("importing pl configs", 0.86)
@@ -23822,7 +26380,10 @@ do
     Util.guard("players link", Shim.linkPlayers, Pages.settings)
     Pages.tabs.settings = Pages.settings.Tab
     if ThemeManager then ThemeManager:ApplyToTab(Pages.settings.Tab) end
-    if SaveManager then SaveManager:BuildConfigSection(Pages.settings.Tab) end
+    if SaveManager then
+        local configs = SaveManager:BuildConfigSection(Pages.settings.Tab)
+        Util.guard("config prompts", Shim.Prompt.guardConfigs, configs)
+    end
     Util.guard("pl config card", function() Shim.Import.build(Pages.settings.Pages and Pages.settings.Pages.configs) end)
 
     env.AsterPL3 = {
@@ -23842,4 +26403,4 @@ do
     for _, path in ipairs(Boot.missing) do Util.notify("could not load " .. path .. ", continuing without it", "warn") end
     Util.notify("loaded, press insert to toggle the menu", "ok")
 end
-bootMark("tail", PL3BootT, 10, 10)
+bootMark("tail", PL3BootT, 12, 12)

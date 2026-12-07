@@ -3272,7 +3272,7 @@ do
             { "Ragebot", { "Ragebot" }, { "Target list" }, { "Target rules", "Status and safety" } },
             { "Void", { "Void spam", "Void safety" }, { "Void pattern" }, { "Void hide", "Peek spot" } },
             { "Gun", { "Gun mods", "Weapon utility" }, { "Wallbang", "Prediction & resolver" }, { "Wallbang assist" } },
-            { "Other", { "Desync" }, { "Orbit target" }, { "Indicators", "Killer detector" } },
+            { "Other", { "Desync", "CSync" }, { "Orbit target" }, { "Indicators", "Killer detector" } },
         } },
         { "ESP", "eye", {
             { "Enemies", { "Players ESP" }, { "Chams" }, { "Arrows" } },
@@ -3912,7 +3912,7 @@ do
         Game.hits.watched[player] = entry
         local function kill(pending)
             entry.killed = true
-            Game.events.onKill:Fire(player, pending.position, pending.partName)
+            Game.killfeed.claim(player, pending)
         end
         entry.connections[1] = humanoid.HealthChanged:Connect(function(health)
             health = type(health) == "number" and health or humanoid.Health
@@ -3946,6 +3946,108 @@ do
         unwatch(player)
         Game.hits.pending[player] = nil
     end))
+
+    local KF = { state = {}, live = false, nextTry = 0, GRACE = 0.6, DUP = 3 }
+    Game.killfeed = KF
+
+    function KF.find(text)
+        if type(text) ~= "string" or text == "" then return nil end
+        local lower = string.lower(text)
+        local byDisplay
+        for _, player in ipairs(Players:GetPlayers()) do
+            if string.lower(player.Name) == lower then return player end
+            if not byDisplay and string.lower(tostring(player.DisplayName)) == lower then byDisplay = player end
+        end
+        return byDisplay
+    end
+
+    function KF.parse(object)
+        local texts = { object.Name }
+        local okValue, value = pcall(function() return object.Value end)
+        if okValue and type(value) == "string" then texts[2] = value end
+        for _, text in ipairs(texts) do
+            local lower = string.lower(text)
+            local victim = string.match(lower, "killed%s+@?([%w_]+)")
+            local killer = string.match(lower, "@([%w_]+)%)") or string.match(lower, "^%s*@?([%w_]+)%s+killed")
+            if victim and killer then return killer, victim end
+        end
+        return nil
+    end
+
+    function KF.stateOf(player)
+        local st = KF.state[player]
+        if not st then
+            st = {}
+            KF.state[player] = st
+        end
+        return st
+    end
+
+    function KF.emit(player, st, pending, now)
+        st.claim, st.done = nil, now
+        Game.events.onKill:Fire(player, pending.position, pending.partName)
+    end
+
+    function KF.recent(victim, now)
+        local entry = Game.hits.watched[victim]
+        local last = entry and entry.last
+        if last and now - last.at < 2 then return last end
+        local character = victim.Character
+        local root = character and (character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Torso"))
+        return { position = root and root.Position or Vector3.new(0, 0, 0), partName = "Torso" }
+    end
+
+    function KF.resolve(victim, mine)
+        local now = os.clock()
+        local st = KF.stateOf(victim)
+        if not mine then
+            st.claim, st.other = nil, now
+            return
+        end
+        if st.done and now - st.done < KF.DUP then
+            st.claim = nil
+            return
+        end
+        KF.emit(victim, st, st.claim or KF.recent(victim, now), now)
+    end
+
+    function KF.onEntry(object)
+        local killerName, victimName = KF.parse(object)
+        if not killerName then return end
+        KF.live = true
+        local victim = KF.find(victimName)
+        if not victim or victim == LocalPlayer then return end
+        KF.resolve(victim, KF.find(killerName) == LocalPlayer)
+    end
+
+    function KF.connect(now)
+        if KF.conn ~= nil or now < KF.nextTry then return end
+        KF.nextTry = now + 10
+        local ok, connection = pcall(function()
+            local folder = ReplicatedStorage:FindFirstChild("Killfeed")
+            if not folder then return nil end
+            return folder.ChildAdded:Connect(function(object) Util.guard("killfeed", KF.onEntry, object) end)
+        end)
+        if ok and connection then KF.conn = Util.track(connection) end
+    end
+
+    function KF.claim(player, pending)
+        local now = os.clock()
+        local st = KF.stateOf(player)
+        KF.connect(now)
+        if not KF.live then return KF.emit(player, st, pending, now) end
+        if (st.done and now - st.done < KF.DUP) or (st.other and now - st.other < KF.DUP) then return end
+        st.claim = pending
+        task.delay(KF.GRACE, function()
+            if st.claim == pending then KF.emit(player, st, pending, os.clock()) end
+        end)
+    end
+
+    KF.connect(os.clock())
+    Util.track(Players.PlayerRemoving:Connect(function(player) KF.state[player] = nil end))
+    Util.onUnload(function()
+        KF.state, KF.live, KF.conn = {}, false, nil
+    end)
 
     local function hookTracers()
         local module
@@ -5579,7 +5681,7 @@ do
     end)
 
     local C4 = { entries = {}, added = {}, conn = nil, ref = nil }
-    local C4_OWNER_KEYS = { "Owner", "OwnerName", "OwnerId", "Placer", "PlacedBy", "Player", "Creator", "UserId" }
+    local C4_OWNER_KEYS = { "UserId", "Owner", "OwnerName", "OwnerId", "Placer", "PlacedBy", "Player", "Creator" }
     local C4_OWNER_VALUES = { owner = true, creator = true, placer = true, player = true, placedby = true }
 
     function C4.refMesh()
@@ -5648,6 +5750,65 @@ do
         return best, best ~= nil
     end
 
+    C4.TAG = "C4"
+
+    function C4.service()
+        if C4.tags == nil then
+            local ok, service = pcall(function() return game:GetService("CollectionService") end)
+            C4.tags = ok and service or false
+        end
+        return C4.tags
+    end
+
+    function C4.fromTag(inst)
+        local part = inst
+        if inst:IsA("Model") then part = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true) end
+        if not (part and part:IsA("BasePart")) or part:FindFirstAncestorOfClass("Tool") then return nil end
+        local name = string.lower(part.Name)
+        if name == "ghostc4" or name == "clientc4" then return nil end
+        return part
+    end
+
+    function C4.trackTagged(inst, now, fresh)
+        local ok, part = pcall(C4.fromTag, inst)
+        if ok and part then C4.track(part, now, fresh) end
+    end
+
+    function C4.scanTags(now, fresh)
+        local service = C4.service()
+        if not service then return end
+        local ok, list = pcall(function() return service:GetTagged(C4.TAG) end)
+        for _, inst in ipairs(ok and list or {}) do C4.trackTagged(inst, now, fresh) end
+    end
+
+    function C4.refresh(entry, now)
+        if entry.checked and now - entry.checked < 0.5 then return end
+        entry.checked = now
+        local owner = C4.owner(entry.part, false)
+        if owner then entry.owner, entry.guess = owner, false end
+    end
+
+    function C4.sameTeam(owner)
+        local mine = Game.team(LocalPlayer)
+        return mine ~= "Neutral" and Game.team(owner) == mine
+    end
+
+    function C4.tint(entry, color)
+        local owner = entry.owner
+        if not owner or entry.guess or owner == LocalPlayer or not C4.sameTeam(owner) then return color end
+        local ok, tint = pcall(function() return owner.TeamColor.Color end)
+        return ok and typeof(tint) == "Color3" and tint or color
+    end
+
+    function C4.ownerText(entry)
+        local owner = entry.owner
+        if not owner then return nil end
+        if entry.guess then return owner.Name .. "?" end
+        if owner == LocalPlayer then return owner.Name .. " (you)" end
+        if C4.sameTeam(owner) then return owner.Name .. " (team)" end
+        return owner.Name
+    end
+
     function C4.track(part, now, fresh)
         if C4.entries[part] then return end
         local entry = { part = part, born = now }
@@ -5672,6 +5833,8 @@ do
 
     function C4.stop()
         if C4.conn then pcall(function() C4.conn:Disconnect() end) end
+        if C4.tagConn then pcall(function() C4.tagConn:Disconnect() end) end
+        C4.tagConn = nil
         C4.conn, C4.added, C4.rescan = nil, {}, false
         for part in pairs(C4.entries) do C4.untrack(part) end
     end
@@ -5679,6 +5842,7 @@ do
     C4.QUEUE_MAX, C4.PER_FRAME = 20000, 500
 
     function C4.scan(now, fresh)
+        C4.scanTags(now, fresh)
         local okList, list = pcall(function() return Workspace:GetDescendants() end)
         for _, inst in ipairs(okList and list or {}) do
             local okCheck, found = pcall(C4.isC4, inst)
@@ -5693,11 +5857,20 @@ do
             end)
         end)
         C4.conn = ok and conn or false
+        local service = C4.service()
+        if service then
+            local okTag, tagConn = pcall(function()
+                return service:GetInstanceAddedSignal(C4.TAG):Connect(function(inst) C4.trackTagged(inst, os.clock(), true) end)
+            end)
+            C4.tagConn = okTag and tagConn or nil
+        end
         C4.scan(now, false)
     end
 
     function C4.draw(cam, entry, origin, now, color, alpha, S)
         local part = entry.part
+        if entry.guess or not entry.owner then C4.refresh(entry, now) end
+        color = C4.tint(entry, color)
         local dist = (part.Position - origin).Magnitude
         local shown = dist <= C4.maxdist
         if entry.light or (shown and flag("esp_c4_highlight", false)) then
@@ -5741,7 +5914,8 @@ do
         end
         entry.box.Visible, entry.edge.Visible = box, box and S.outline ~= false
         local text = { "C4" }
-        if flag("esp_c4_owner", true) and entry.owner then text[#text + 1] = entry.owner.Name .. (entry.guess and "?" or "") end
+        local ownerText = flag("esp_c4_owner", true) and C4.ownerText(entry)
+        if ownerText then text[#text + 1] = ownerText end
         if flag("esp_c4_dist", true) then text[#text + 1] = math.floor(dist * STUDS_TO_M) .. "m" end
         if flag("esp_c4_timer", false) then text[#text + 1] = string.format("%.0fs", now - entry.born) end
         entry.label.Text = table.concat(text, " | ")
@@ -14576,18 +14750,22 @@ do
         end
     end
 
-    local KillBricks = { list = {}, parts = {}, byPart = {}, late = {}, ready = false, scanning = false, scannedAt = -1e9, prunedAt = 0, connected = false, dirty = false }
+    local KillBricks = { list = {}, parts = {}, byPart = {}, late = {}, learned = {}, ready = false, scanning = false, scannedAt = -1e9, prunedAt = 0, connected = false, dirty = false }
     local VoidKit = {
-        pool = { key = "", at = -1e9, from = ZERO, list = {} }, snapshot = {}, snapshotCount = 0, evals = 0, rays = 0, why = {},
-        notified = false, notifiedAt = -1e9, status = nil, tries = 18, size = 10, tier = 0.12, hysteresis = 0.2, move = 8, gap = 0.1, budget = 600,
+        pool = { key = "", at = -1e9, from = ZERO, list = {} }, snapshot = {}, snapshotCount = 0, evals = 0, rays = 0, why = {}, lastWhy = { counts = {}, names = {} }, trail = {},
+        leaps = 0, leapWhy = {}, notified = false, notifiedAt = -1e9, status = nil, tries = 18, size = 10, tier = 0.12, hysteresis = 0.2, move = 8, gap = 0.1, budget = 600,
+        box = Vector3.new(4, 5, 4), low = -10, high = 179.99,
     }
     Combat.killBricks, Combat.voidKit = KillBricks, VoidKit
 
     do
         local K, VK = KillBricks, VoidKit
         local BUILTIN = { "kill", "lava", "death", "deadly", "acid", "hurt", "damage", "toxic", "spike", "laser", "poison", "magma", "hazard", "lethal", "electr", "shock" }
+        local TOUCH_SKIP = { "door", "gate", "detector", "giver" }
         local BODY = { Vector3.new(0, 1.5, 0), Vector3.new(0, -2, 0) }
         local slab = SafeZone.slab
+        K.order = { "name", "tag", "attribute", "lava", "touch", "boundary", "fence", "learned" }
+        K.label = { name = "name", tag = "tag", attribute = "attribute", lava = "material", touch = "touch-part", boundary = "BOUNDARY", fence = "fence", learned = "learned" }
 
         local function finite(value)
             return typeof(value) == "Vector3" and value.X == value.X and value.Y == value.Y and value.Z == value.Z
@@ -14624,16 +14802,32 @@ do
             return K.wordList
         end
 
+        local function benign(part)
+            if named(part.Name, TOUCH_SKIP) then return true end
+            local node = part.Parent
+            for _ = 1, 3 do
+                if not node or node == Workspace then break end
+                if named(node.Name, TOUCH_SKIP) then return true end
+                node = node.Parent
+            end
+            return false
+        end
+
         function K.kind(part)
             local words = K.words()
             local size = part.Size
-            if typeof(size) ~= "Vector3" or size.Magnitude > 30000 then return nil end
-            local node, depth, hit = part, 0, nil
+            if typeof(size) ~= "Vector3" or size.Magnitude > 1e6 then return nil end
+            local node, depth, hit, edge = part, 0, nil, false
             while node and node ~= Workspace and depth < 4 do
-                if depth > 0 and node:FindFirstChildOfClass("Humanoid") then return nil end
+                if depth > 0 and (node.ClassName == "Tool" or node.ClassName == "Accessory" or node:FindFirstChildOfClass("Humanoid")) then return nil end
+                if #node.Name == 8 and string.upper(node.Name) == "BOUNDARY" then edge = true end
                 if not hit and named(node.Name, words) then hit = "name" end
                 node, depth = node.Parent, depth + 1
             end
+            if edge then return "boundary" end
+            if size.Magnitude > 30000 then return nil end
+            local fences = K.fences
+            if fences and part:IsDescendantOf(fences) and (part.Name == "damagePart" or part:FindFirstChildOfClass("TouchTransmitter")) then return "fence" end
             if hit then return hit end
             local tagged, tags = pcall(function() return part:GetTags() end)
             if tagged and type(tags) == "table" then
@@ -14648,7 +14842,7 @@ do
                 end
             end
             if part.Material == Enum.Material.CrackedLava then return "lava" end
-            if part.Transparency >= 0.9 and part:FindFirstChildOfClass("TouchTransmitter") then return "touch" end
+            if part.Transparency >= 0.9 and part:FindFirstChildOfClass("TouchTransmitter") and not benign(part) then return "touch" end
             return nil
         end
 
@@ -14660,6 +14854,7 @@ do
 
         function K.add(part)
             if K.byPart[part] or #K.list >= 600 then return false end
+            K.fences = K.fences or Workspace:FindFirstChild("Prison_Fences")
             local kind = K.kind(part)
             if not kind then return false end
             local entry = { part = part, kind = kind, size = part.Size }
@@ -14682,6 +14877,17 @@ do
             K.sync()
         end
 
+        function K.learn(part)
+            if K.byPart[part] then return false end
+            local entry = { part = part, kind = "learned", size = part.Size }
+            K.byPart[part] = entry
+            K.list[#K.list + 1] = entry
+            K.parts[#K.parts + 1] = part
+            K.learned[#K.learned + 1] = entry
+            if #K.learned > 40 then K.drop(table.remove(K.learned, 1).part) end
+            return true
+        end
+
         function K.prune()
             local dropped = false
             for index = #K.list, 1, -1 do
@@ -14698,6 +14904,7 @@ do
         function K.scan(now)
             if K.scanning then return end
             K.scanning, K.scannedAt = true, now
+            K.fences = Workspace:FindFirstChild("Prison_Fences")
             task.spawn(function()
                 local found, byPart = {}, {}
                 pcall(function()
@@ -14713,6 +14920,12 @@ do
                         if index % 3000 == 0 then task.wait() end
                     end
                 end)
+                for _, entry in ipairs(K.learned) do
+                    if not byPart[entry.part] and entry.part:IsDescendantOf(Workspace) then
+                        found[#found + 1] = entry
+                        byPart[entry.part] = entry
+                    end
+                end
                 K.list, K.byPart = found, byPart
                 K.sync()
                 local late = K.late
@@ -14763,10 +14976,10 @@ do
             return math.sqrt(dx * dx + dy * dy + dz * dz)
         end
 
-        function K.near(point, margin)
+        function K.near(point, margin, skip)
             for _, entry in ipairs(K.list) do
                 local part = entry.part
-                if part.Parent and (part.Position - point).Magnitude <= entry.size.Magnitude / 2 + margin then
+                if entry.kind ~= skip and part.Parent and (part.Position - point).Magnitude <= entry.size.Magnitude / 2 + margin then
                     local distance = K.distance(entry, point)
                     if distance <= margin then return entry, distance end
                 end
@@ -14781,13 +14994,13 @@ do
             return t0
         end
 
-        function K.crosses(from, to, margin)
+        function K.crosses(from, to, margin, moving)
             local grow = math.min(margin, 2)
             local delta = to - from
             local length = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
             for _, entry in ipairs(K.list) do
                 local part, size = entry.part, entry.size
-                if part.Parent and entry.kind ~= "touch" then
+                if part.Parent and entry.kind ~= "touch" and (moving or entry.kind ~= "boundary") then
                     local center = part.Position
                     local t = 0
                     if length > 0 then
@@ -14813,6 +15026,7 @@ do
             if type(height) ~= "number" or height ~= height or height < -1e5 or height > 1e4 then height = -500 end
             return height
         end
+        VK.killHeight = killHeight
 
         local function ignoreList()
             local list = {}
@@ -14824,12 +15038,12 @@ do
             return list
         end
 
-        local function overlapParams(list)
+        local function overlapParams(list, limit)
             local ok, params = pcall(function()
                 local made = OverlapParams.new()
                 made.FilterType = Enum.RaycastFilterType.Exclude
                 made.FilterDescendantsInstances = list
-                made.MaxParts = 16
+                made.MaxParts = limit or 16
                 return made
             end)
             return ok and params or nil
@@ -14864,6 +15078,20 @@ do
             }
         end
 
+        function VK.reach()
+            local now = clock()
+            if now - (VK.bodyAt or -1e9) > 5 then
+                VK.bodyAt = now
+                local size = VK.box
+                local ok, got = pcall(function() return Game.localCharacter():GetExtentsSize() end)
+                if ok and typeof(got) == "Vector3" and got.Magnitude > 1 then
+                    size = Vector3.new(math.clamp(got.X, 1, 12), math.clamp(got.Y, 2, 12), math.clamp(got.Z, 1, 12))
+                end
+                VK.extent, VK.bodyReach = size, size.Magnitude / 2
+            end
+            return VK.bodyReach
+        end
+
         function VK.threats()
             local list = {}
             for _, record in ipairs(Entities.update()) do
@@ -14890,7 +15118,7 @@ do
         end
 
         function VK.danger(point, threats, params, ctx)
-            local score, lines = 0, 0
+            local score, lines, armed = 0, 0, 0
             for _, threat in ipairs(threats) do
                 local distance = (point - threat.origin).Magnitude
                 if distance <= threat.range + 5 then
@@ -14902,41 +15130,174 @@ do
                     local near = 1 - math.min(distance / threat.range, 1)
                     score = score + threat.weight * (clear / #BODY * (0.6 + 0.4 * near) + 0.02 * near)
                     lines = lines + clear
+                    if threat.armed and threat.weight >= 1 then armed = armed + clear end
                 end
             end
-            return score, lines
+            return score, lines, armed
         end
 
-        function VK.occupied(point, ctx)
-            if not ctx or not ctx.overlap then return false end
-            local ok, parts = pcall(function() return Workspace:GetPartBoundsInBox(CFrame.new(point), Vector3.new(4, 5, 4), ctx.overlap) end)
-            if not ok or type(parts) ~= "table" then return false end
-            for _, part in ipairs(parts) do
-                if part.CanCollide ~= false or K.kind(part) then return true end
+        function VK.occupied(point, ctx, margin)
+            if not ctx or not ctx.overlap then return nil end
+            local extent = VK.extent or VK.box
+            local ok, parts = pcall(function() return Workspace:GetPartBoundsInBox(CFrame.new(point), extent, ctx.overlap) end)
+            local solid
+            if ok and type(parts) == "table" then
+                for _, part in ipairs(parts) do
+                    local kind = K.kind(part)
+                    if kind then return "kill-near", { part = part, kind = kind } end
+                    if part.CanCollide ~= false then solid = solid or part end
+                end
             end
-            return false
+            if margin and margin > 0 then
+                local wide = extent + Vector3.new(margin * 2, margin * 2, margin * 2)
+                local okWide, near = pcall(function() return Workspace:GetPartBoundsInBox(CFrame.new(point), wide, ctx.overlap) end)
+                if okWide and type(near) == "table" then
+                    for _, part in ipairs(near) do
+                        local kind = K.kind(part)
+                        if kind then return "kill-near", { part = part, kind = kind } end
+                    end
+                end
+            end
+            if solid then return "inside-solid", { part = solid } end
+            return nil
         end
 
-        function VK.valid(point, from, s, ctx)
+        function VK.band(from, to)
+            if not (finite(from) and finite(to)) then return nil end
+            if (from.Y - VK.low) * (to.Y - VK.low) < 0 then return "below-limit" end
+            if (from.Y - VK.high) * (to.Y - VK.high) < 0 then return "above-limit" end
+            return nil
+        end
+
+        function VK.lethal(from, to)
+            local band = VK.band(from, to)
+            if band then return band end
+            if not (finite(from) and finite(to)) then return nil end
+            local crossed = K.crosses(from, to, VK.reach(), true)
+            if crossed then return "kill-path", crossed end
+            return nil
+        end
+
+        function VK.leap(from, to, speed)
+            if type(speed) ~= "number" or speed >= 4000 or not flag("rb_void_safe", true) then return speed end
+            if not K.ready then K.ensure(clock()) end
+            local code, entry = VK.lethal(from, to)
+            if not code then return speed end
+            VK.leaps = VK.leaps + 1
+            VK.leapWhy[code] = (VK.leapWhy[code] or 0) + 1
+            VK.leapLast = { code = code, from = from, to = to, name = entry and entry.part.Name, at = clock() }
+            return 1e9
+        end
+
+        local LABEL = {
+            ["kill-near"] = "refused near kill part", ["kill-path"] = "refused crossing kill part", ["below-kill-height"] = "below the kill height",
+            ["above-limit"] = "above the height limit", ["below-limit"] = "below the height limit", ["inside-solid"] = "inside solid part", ["prison-zone"] = "prison zone",
+            ["enemy-LOS"] = "seen by an enemy", ["death-zone"] = "near a death spot", ["invalid"] = "invalid",
+        }
+
+        function VK.refuse(code, entry)
+            VK.why[code] = (VK.why[code] or 0) + 1
+            local last = VK.lastWhy
+            last.counts[code] = (last.counts[code] or 0) + 1
+            local name = entry and entry.part and entry.part.Name
+            if name and not last.names[code] then last.names[code] = name end
+            VK.last = { code = code, name = name, at = clock() }
+        end
+
+        function VK.summary(last)
+            last = last or VK.lastWhy
+            local items = {}
+            for code, count in pairs(last.counts) do items[#items + 1] = { code = code, count = count } end
+            table.sort(items, function(a, b)
+                if a.count ~= b.count then return a.count > b.count end
+                return a.code < b.code
+            end)
+            local out = {}
+            for index = 1, math.min(#items, 3) do
+                local item = items[index]
+                local name = last.names[item.code]
+                out[#out + 1] = item.count .. " " .. (LABEL[item.code] or item.code) .. (name and (" " .. name) or "")
+            end
+            return table.concat(out, ", ")
+        end
+
+        function VK.relaxNote()
+            return VK.relaxed and (", relaxed: " .. VK.relaxed) or ""
+        end
+
+        function VK.valid(point, from, s, ctx, speed)
             if not finite(point) then return false, "invalid" end
             if s.kill then
-                if point.Y < killHeight() + 20 then return false, "kill height" end
-                if VK.blocked and VK.blocked(point) then return false, "death zone" end
-                if K.near(point, s.margin) then return false, "kill brick" end
-                if K.crosses(from, point, s.margin) then return false, "kill brick path" end
-                if VK.occupied(point, ctx) then return false, "inside geometry" end
+                if point.Y < killHeight() + 20 then return false, "below-kill-height" end
+                if VK.blocked and VK.blocked(point) then return false, "death-zone" end
+                local near = K.near(point, s.margin + VK.reach())
+                if near then return false, "kill-near", near end
+                local crossed = K.crosses(from, point, s.margin, speed ~= nil)
+                if crossed then return false, "kill-path", crossed end
+                local why, entry = VK.occupied(point, ctx, s.margin)
+                if why then return false, why, entry end
+                local band = speed and VK.band(from, point)
+                if band then return false, band end
             end
             if s.zone then
-                if SafeZone.contains(point) then return false, "prison" end
-                if not SafeZone.pathAllowed(from, point) then return false, "prison path" end
+                if SafeZone.contains(point) then return false, "prison-zone" end
+                if not SafeZone.pathAllowed(from, point) then return false, "prison-zone" end
             end
             return true
         end
 
         function VK.pathOk(from, point, s)
-            if s.kill and (K.near(point, s.margin) or K.crosses(from, point, s.margin)) then return false end
-            if s.zone and not SafeZone.pathAllowed(from, point) then return false end
+            if s.kill then
+                local near = K.near(point, s.margin + VK.reach())
+                if near then return false, "kill-near", near end
+                local crossed = K.crosses(from, point, s.margin)
+                if crossed then return false, "kill-path", crossed end
+            end
+            if s.zone and not SafeZone.pathAllowed(from, point) then return false, "prison-zone" end
             return true
+        end
+
+        local function grade(items, from, s, ctx, params, threats)
+            VK.lastWhy = { counts = {}, names = {} }
+            local fine, seen = {}, {}
+            for _, item in ipairs(items) do
+                local ok, why, entry = VK.valid(item.pos, from, s, ctx)
+                if ok then
+                    if not item.score then
+                        item.score = 2
+                        if not params then
+                            item.score = 0
+                        elseif ctx.rays < VK.budget then
+                            local score, _, armed = VK.danger(item.pos, threats, params, ctx)
+                            item.score, item.armed = score, armed
+                        end
+                    end
+                    item.rank = item.score - (item.old and VK.hysteresis or 0)
+                    if (item.armed or 0) > 0 then
+                        VK.refuse("enemy-LOS")
+                        seen[#seen + 1] = item
+                    else
+                        fine[#fine + 1] = item
+                    end
+                else
+                    VK.refuse(why, entry)
+                end
+            end
+            return fine, seen
+        end
+
+        local function poolOf(items, key, now, from, s, note)
+            table.sort(items, function(a, b) return a.rank < b.rank end)
+            local pool = { key = key, at = now, from = from, list = {}, s = s, relaxed = note }
+            if items[1] then
+                local limit = items[1].rank + VK.tier
+                for _, item in ipairs(items) do
+                    if item.rank > limit or #pool.list >= VK.size then break end
+                    pool.list[#pool.list + 1] = { pos = item.pos, score = item.score }
+                end
+                pool.best = items[1].score
+            end
+            return pool
         end
 
         function VK.rebuild(generate, from, now, s, threats, key)
@@ -14953,33 +15314,25 @@ do
                 local ok, pos = pcall(generate)
                 if ok and pos then candidates[#candidates + 1] = { pos = pos } end
             end
-            local scored = {}
-            for _, item in ipairs(candidates) do
-                local ok, why = VK.valid(item.pos, from, s, ctx)
-                if ok then
-                    item.score = 2
-                    if not params then
-                        item.score = 0
-                    elseif ctx.rays < VK.budget then
-                        item.score = VK.danger(item.pos, threats, params, ctx)
-                    end
-                    item.rank = item.score - (item.old and VK.hysteresis or 0)
-                    scored[#scored + 1] = item
-                else
-                    VK.why[why] = (VK.why[why] or 0) + 1
+            local stages = { { s, nil } }
+            if s.kill and s.margin > 2 then
+                local tight = {}
+                for name, value in pairs(s) do tight[name] = value end
+                tight.margin = 2
+                stages[2] = { tight, "safe distance 2 studs" }
+            end
+            local pool
+            for _, stage in ipairs(stages) do
+                local fine, seen = grade(candidates, from, stage[1], ctx, params, threats)
+                if #fine > 0 then
+                    pool = poolOf(fine, key, now, from, stage[1], stage[2])
+                elseif #seen > 0 then
+                    pool = poolOf(seen, key, now, from, stage[1], stage[2] and (stage[2] .. ", no line-of-sight check") or "no line-of-sight check")
                 end
+                if pool then break end
             end
             VK.rays = VK.rays + ctx.rays
-            table.sort(scored, function(a, b) return a.rank < b.rank end)
-            local pool = { key = key, at = now, from = from, list = {} }
-            if scored[1] then
-                local limit = scored[1].rank + VK.tier
-                for _, item in ipairs(scored) do
-                    if item.rank > limit or #pool.list >= VK.size then break end
-                    pool.list[#pool.list + 1] = { pos = item.pos, score = item.score }
-                end
-                pool.best = scored[1].score
-            end
+            pool = pool or poolOf({}, key, now, from, s, nil)
             VK.snapshot, VK.snapshotCount = {}, #threats
             for _, threat in ipairs(threats) do VK.snapshot[threat.player] = { origin = threat.origin, armed = threat.armed } end
             VK.pool = pool
@@ -14987,16 +15340,19 @@ do
         end
 
         function VK.none(now)
-            VK.status = "no safe spot"
+            local text = VK.summary()
+            VK.relaxed = nil
+            VK.status = text ~= "" and ("no safe spot: " .. text) or "no safe spot"
+            VK.lastNone = { text = VK.status, at = now }
             if VK.notified or now - VK.notifiedAt < 10 then return end
             VK.notified, VK.notifiedAt = true, now
-            Util.notify({ Title = "Void", Text = "void hide: no safe spot", Duration = 4 })
+            Util.notify({ Title = "Void", Text = "void hide: " .. VK.status, Duration = 4 })
         end
 
         function VK.pick(generate, from, now)
             local s = VK.settings()
             if not (s.kill or s.zone or s.los) then
-                VK.status = nil
+                VK.status, VK.relaxed = nil, nil
                 return generate()
             end
             if s.kill then
@@ -15020,10 +15376,12 @@ do
                 for _ = 1, 4 do
                     if #pool.list == 0 then break end
                     local item = pool.list[math.random(1, #pool.list)]
-                    if VK.pathOk(from, item.pos, s) then
-                        VK.notified, VK.status = false, nil
+                    local ok, why, entry = VK.pathOk(from, item.pos, pool.s or s)
+                    if ok then
+                        VK.notified, VK.status, VK.relaxed = false, nil, pool.relaxed
                         return item.pos
                     end
+                    VK.refuse(why, entry)
                 end
                 if built or #pool.list == 0 then break end
                 pool = VK.rebuild(generate, from, now, s, threats, key)
@@ -15032,6 +15390,92 @@ do
             VK.none(now)
             return nil
         end
+
+        function VK.wrote(point, kind, now)
+            VK.lastWrite = now
+            local trail = VK.trail
+            local last = trail[#trail]
+            if last and last.pos == point then
+                last.at = now
+                return
+            end
+            trail[#trail + 1] = { pos = point, at = now, kind = kind }
+            if #trail > 16 then table.remove(trail, 1) end
+        end
+
+        function VK.recent(seconds, kind)
+            local points = {}
+            for index = #VK.trail, 1, -1 do
+                local entry = VK.trail[index]
+                if (VK.lastWrite or 0) - entry.at <= seconds and (not kind or entry.kind == kind) then points[#points + 1] = entry.pos end
+            end
+            return points
+        end
+
+        function VK.around(points, radius, limit, touchOnly, maxSize)
+            local found, seen = {}, {}
+            local params = overlapParams(ignoreList(), 200)
+            if not params then return found end
+            local extent = VK.extent or VK.box
+            for _, point in ipairs(points) do
+                if finite(point) and math.abs(point.X) < 1e7 and math.abs(point.Y) < 1e7 and math.abs(point.Z) < 1e7 then
+                    local ok, parts = pcall(function()
+                        return Workspace:GetPartBoundsInBox(CFrame.new(point), extent + Vector3.new(radius * 2, radius * 2, radius * 2), params)
+                    end)
+                    if ok and type(parts) == "table" then
+                        for _, part in ipairs(parts) do
+                            if not seen[part] and not K.byPart[part] and part:IsA("BasePart") and not part:IsA("Terrain") and (not touchOnly or part.CanTouch ~= false) then
+                                local model = part:FindFirstAncestorOfClass("Model")
+                                local owner = part.Parent
+                                local held = owner ~= nil and (owner.ClassName == "Tool" or owner.ClassName == "Accessory")
+                                if not held and not (model and model:FindFirstChildOfClass("Humanoid")) and (not maxSize or part.Size.Magnitude <= maxSize) then
+                                    local distance = K.distance({ part = part, size = part.Size }, point)
+                                    if distance <= radius then
+                                        seen[part] = true
+                                        found[#found + 1] = { part = part, distance = distance }
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            table.sort(found, function(a, b) return a.distance < b.distance end)
+            while #found > limit do found[#found] = nil end
+            return found
+        end
+
+        function VK.died()
+            local now = clock()
+            if now - (VK.lastWrite or -1e9) > 2 then return end
+            local points = VK.recent(3, "void")
+            if #points == 0 then return end
+            local flagged, gap = nil, 1e9
+            for _, point in ipairs(points) do
+                for _, entry in ipairs(K.list) do
+                    if entry.part.Parent then
+                        local distance = K.distance(entry, point)
+                        if distance < gap then flagged, gap = entry, distance end
+                    end
+                end
+            end
+            local names = {}
+            for _, item in ipairs(VK.around(points, 6, 4, true, 400)) do
+                if K.learn(item.part) then names[#names + 1] = item.part.Name end
+            end
+            VK.pool = { key = "", at = -1e9, from = ZERO, list = {} }
+            local tail = (flagged and gap <= 12) and string.format(" | nearest flagged part: %s (%s) %.1f studs", flagged.part.Name, K.label[flagged.kind] or flagged.kind, gap) or ""
+            local text
+            if #names > 0 then
+                text = "died near a void position: learned " .. #names .. " kill part(s): " .. table.concat(names, ", ") .. tail
+            else
+                text = "died near a void position: no unflagged part within 6 studs" .. tail
+            end
+            VK.learnedText = text
+            print("[pl void] " .. text)
+            Util.notify({ Title = "Void", Text = text, Duration = 8 })
+        end
+        Util.track(Game.events.onLocalDied:Connect(function() Util.guard("void learn", VK.died) end))
     end
 
     function Combat.aimRef()
@@ -15895,9 +16339,9 @@ do
         end
         if goal then
             spSpeed, spStyle = speed, style
-            SP.pos = follow(SP.pos or realPos, goal, speed, dt)
+            SP.pos = follow(SP.pos or realPos, goal, VoidKit.leap(SP.pos or realPos, goal, speed), dt)
         elseif SP.pos then
-            SP.pos = follow(SP.pos, realPos, spSpeed, dt)
+            SP.pos = follow(SP.pos, realPos, VoidKit.leap(SP.pos, realPos, spSpeed), dt)
             if (SP.pos - realPos).Magnitude < 0.05 then SP.pos = nil end
         end
         if SP.pos then
@@ -16013,88 +16457,191 @@ do
     SP.desyncRequest = desyncRequest
 
     do
-        local FP = { angle = 0, at = nil, last = nil, snaps = 0, shares = { 1, 0.75, 0.5, 0.25 }, above = 20 }
+        local CS = { part = nil, cf = nil, conn = nil, hooked = false }
+        Combat.csync = CS
+
+        local function currentRoot()
+            local char = LocalPlayer.Character
+            if not char then return nil end
+            return char:FindFirstChild("HumanoidRootPart")
+        end
+
+        local function serverCF(real)
+            local mode = flag("misc_csync_mode", "Fixed")
+            if mode == "Offset" then
+                local o = real.Position + Vector3.new(
+                    flag("misc_csync_ox", 0),
+                    flag("misc_csync_oy", -4),
+                    flag("misc_csync_oz", 0)
+                )
+                return CFrame.new(o) * (real - real.Position)
+            end
+            return CFrame.new(
+                flag("misc_csync_x", 100),
+                flag("misc_csync_y", 50),
+                flag("misc_csync_z", 85)
+            )
+        end
+
+        if not CS.hooked then
+            CS.hooked = true
+            local index
+            index = hookmetamethod(game, "__index", newcclosure(function(self, property)
+                if not checkcaller() and CS.cf and CS.part and self == CS.part and property == "CFrame" then
+                    return CS.cf
+                end
+                return index(self, property)
+            end))
+        end
+
+        local function onHeartbeat()
+            if not Util.bindOn("misc_csync", "misc_csync_key") then
+                CS.cf = nil
+                CS.part = nil
+                return
+            end
+            if SP.active then
+                return
+            end
+            local part = currentRoot()
+            if not part then
+                CS.part = nil
+                CS.cf = nil
+                return
+            end
+            CS.part = part
+            local real = part.CFrame
+            CS.cf = real
+            local ok = pcall(function()
+                part.CFrame = serverCF(real)
+            end)
+            if not ok then return end
+            RunService.RenderStepped:Wait()
+            if CS.cf and CS.part == part and part.Parent then
+                pcall(function()
+                    part.CFrame = CS.cf
+                end)
+            end
+        end
+
+        CS.conn = RunService.Heartbeat:Connect(function()
+            pcall(onHeartbeat)
+        end)
+
+        Util.onUnload(function()
+            if CS.conn then
+                pcall(function() CS.conn:Disconnect() end)
+                CS.conn = nil
+            end
+            local part = currentRoot()
+            if part and CS.cf then
+                pcall(function() part.CFrame = CS.cf end)
+            end
+            CS.cf, CS.part = nil, nil
+        end)
+    end
+
+
+    do
+        local FP = {
+            root = nil,
+            char = nil,
+            dsfs = 0,
+            pulsing = false,
+            rateApplied = false,
+            running = false,
+            token = 0,
+        }
         Combat.fakepos = FP
 
-        function FP.finite(value)
-            return typeof(value) == "Vector3" and value.X == value.X and value.Y == value.Y and value.Z == value.Z
-                and math.abs(value.X) < 1e6 and math.abs(value.Y) < 1e6 and math.abs(value.Z) < 1e6
-        end
-
-        function FP.floorY()
-            local destroyAt = Workspace.FallenPartsDestroyHeight
-            if type(destroyAt) ~= "number" or destroyAt ~= destroyAt or destroyAt < -1e5 or destroyAt > 1e4 then destroyAt = -500 end
-            return destroyAt + FP.above
-        end
-
-        function FP.offset(real, x, y, z)
-            return real + Vector3.new(x, y, z)
-        end
-
-        function FP.orbit(real, angle, radius, height)
-            return real + Vector3.new(math.cos(angle) * radius, height, math.sin(angle) * radius)
-        end
-
-        function FP.turn(angle, degrees, dt)
-            return (angle + math.rad(degrees) * math.clamp(dt, 0, 0.1)) % (2 * math.pi)
-        end
-
-        function FP.goal(real, dt)
-            local mode, goal, reach = flag("misc_fakepos_mode", "Offset"), nil, 0
-            if mode == "Orbit" then
-                local radius, spin = flag("misc_fakepos_radius", 20), flag("misc_fakepos_spin", 120)
-                FP.angle = FP.turn(FP.angle, spin, dt)
-                goal, reach = FP.orbit(real, FP.angle, radius, flag("misc_fakepos_height", 0)), radius * math.rad(spin)
-            else
-                goal = FP.offset(real, flag("misc_fakepos_x", 25), flag("misc_fakepos_y", 0), flag("misc_fakepos_z", 0))
+        function FP.rootPart()
+            local char = LocalPlayer.Character
+            if not char then
+                FP.root, FP.char = nil, nil
+                return nil
             end
-            if FP.finite(goal) then goal = Vector3.new(goal.X, math.max(goal.Y, FP.floorY()), goal.Z) end
-            return goal, reach, mode
-        end
-
-        function FP.fit(from, real, goal)
-            local zone = Combat.safeZone
-            if not zone or not zone.active() then return goal, 1 end
-            for _, share in ipairs(FP.shares) do
-                local point = share == 1 and goal or real + (goal - real) * share
-                if zone.allowed(point) and zone.pathAllowed(from, point) then return point, share end
+            if FP.char ~= char or not FP.root or FP.root.Parent ~= char then
+                FP.char = char
+                FP.root = char:FindFirstChild("HumanoidRootPart")
             end
-            return nil, 0
+            return FP.root
         end
 
-        function FP.pause(real, why)
-            local zone = Combat.safeZone
-            local at = SP.pos
-            if at and zone and zone.active() and (zone.contains(at) or not zone.pathAllowed(at, real)) then
-                SP.pos = nil
-                FP.snaps = FP.snaps + 1
-            end
-            FP.last = { paused = true, why = why }
-            return nil
+        function FP.applyRate()
+            if FP.rateApplied then return end
+            local rate = tonumber(flag("misc_fakepos_rate", 1000)) or 1000
+            pcall(setfflag, "S2PhysicsSenderRate", tostring(rate))
+            FP.rateApplied = true
         end
 
-        function FP.request(_, real)
-            local now = clock()
-            local dt = FP.at and now - FP.at or 0
-            FP.at = now
-            local goal, reach, mode = FP.goal(real, dt)
-            if not (FP.finite(goal) and FP.finite(real)) then return FP.pause(real, "invalid position") end
-            local zone = Combat.safeZone
-            if zone and zone.active() then
-                if zone.contains(real) then return FP.pause(real, "inside the prison") end
-                if SP.pos and zone.contains(SP.pos) then
-                    SP.pos = nil
-                    FP.snaps = FP.snaps + 1
+        function FP.loop(token)
+            while FP.running and FP.token == token do
+                if not Util.bindOn("misc_fakepos", "misc_fakepos_key") then
+                    task.wait(0.05)
+                else
+                    FP.applyRate()
+                    local root = FP.rootPart()
+                    if not root then
+                        task.wait(0.1)
+                    elseif FP.pulsing then
+                        task.wait()
+                    else
+                        local waitPulse = tonumber(flag("misc_fakepos_pulse", 0.1)) or 0.1
+                        local cooldown = math.max(1, math.floor(tonumber(flag("misc_fakepos_cooldown", 20)) or 20))
+                        if FP.dsfs <= 0 then
+                            FP.pulsing = true
+                            pcall(sethiddenproperty, root, "PhysicsRepRootPart", nil)
+                            task.wait(math.clamp(waitPulse, 0.01, 1))
+                            root = FP.rootPart()
+                            if root then
+                                pcall(sethiddenproperty, root, "PhysicsRepRootPart", root)
+                            end
+                            FP.pulsing = false
+                            FP.dsfs = cooldown
+                        else
+                            FP.dsfs = FP.dsfs - 1
+                            pcall(sethiddenproperty, root, "PhysicsRepRootPart", root)
+                            task.wait(1 / 240)
+                        end
+                    end
                 end
             end
-            local point, share = FP.fit(SP.pos or real, real, goal)
-            if not point then return FP.pause(real, "no point outside the prison") end
-            FP.last = { mode = mode, goal = point, share = share }
-            local style
-            if flag("misc_fakepos_visual", false) then style = Combat.style("misc_desync_fill", "misc_desync_line") end
-            return point, flag("misc_fakepos_speed", 300) + reach, style
+            local root = FP.rootPart()
+            if root then
+                pcall(sethiddenproperty, root, "PhysicsRepRootPart", root)
+            end
+            FP.pulsing = false
+            FP.dsfs = 0
+        end
+
+        function FP.start()
+            if FP.running then return end
+            FP.running = true
+            FP.token = FP.token + 1
+            local token = FP.token
+            task.spawn(function()
+                FP.loop(token)
+            end)
+        end
+
+        function FP.stop()
+            FP.running = false
+            FP.token = FP.token + 1
+            local root = FP.rootPart()
+            if root then
+                pcall(sethiddenproperty, root, "PhysicsRepRootPart", root)
+            end
+            FP.pulsing, FP.dsfs = false, 0
+        end
+
+        function FP.request()
+            return nil
         end
         SP.fakeRequest = FP.request
+        FP.start()
+        Util.onUnload(function()
+            FP.stop()
+        end)
     end
 
     local Aim = { locked = nil, last = nil, acquiredAt = 0, accX = 0, accY = 0, pauseUntil = 0, humanFor = nil, bend = 0, over = 0, startLen = 1, missRoll = 0, missOff = ZERO, warned = false }
@@ -17053,7 +17600,7 @@ do
         if flag("rb_ff", false) and record.state.forcefield then return false end
         if flag("rb_hostile", false) and Combat.peaceful(player) then return false end
         if flag("rb_down", false) and Combat.down(record) then return false end
-        if flag("rb_can_damage", false) and not Game.canDamage(player) then return false end
+        if not RB.mayTarget(record, now) then return false end
         return true
     end
 
@@ -17099,6 +17646,94 @@ do
 
     function R.scanKill(now)
         KillBricks.ensure(now)
+    end
+
+    function VoidKit.goal(point)
+        local s = VoidKit.settings()
+        VoidKit.goalWhy = nil
+        if not s.kill then return point end
+        KillBricks.ensure(clock())
+        if not KillBricks.ready then return point end
+        local entry = KillBricks.near(point, s.margin + VoidKit.reach(), "touch")
+        if not entry then return point end
+        VoidKit.why["kill-near"] = (VoidKit.why["kill-near"] or 0) + 1
+        VoidKit.last = { code = "kill-near", name = entry.part.Name, at = clock() }
+        VoidKit.goalWhy = " (peek spot near kill part " .. entry.part.Name .. ")"
+        RB.note("kill", "peek spot refused: near kill part " .. entry.part.Name)
+        return nil
+    end
+
+    function VoidKit.lines()
+        local K, VK = KillBricks, VoidKit
+        local lines = {}
+        local function add(text) lines[#lines + 1] = "[pl void] " .. text end
+        local function ago(at) return at and string.format("%.0f s ago", clock() - at) or "never" end
+        local counts, rules = {}, {}
+        for _, entry in ipairs(K.list) do counts[entry.kind] = (counts[entry.kind] or 0) + 1 end
+        for _, kind in ipairs(K.order) do rules[#rules + 1] = K.label[kind] .. " " .. (counts[kind] or 0) end
+        add(string.format("kill parts: %d | %s", #K.list, table.concat(rules, ", ")))
+        local here = SP.realPos() or ZERO
+        local criminal, forcefield = SafeZone.state()
+        add(string.format("kill height %.0f (spots stay above %.0f) | finite-speed moves stay inside Y %.0f..%.2f | you at %.0f, %.0f, %.0f", VK.killHeight(), VK.killHeight() + 20, VK.low, VK.high, here.X, here.Y, here.Z))
+        add(string.format("avoid kill bricks %s | safe distance %.1f + body %.1f | SafeZone %s (criminal %s, forcefield %s) | cache %s, %d learned", tostring(flag("rb_void_safe", true)), flag("rb_void_safe_margin", 4), VK.reach(), tostring(SafeZone.active()), tostring(criminal), tostring(forcefield), K.ready and "ready" or "not ready", #K.learned))
+        local reasons = {}
+        for code, count in pairs(VK.why) do reasons[#reasons + 1] = code .. " " .. count end
+        table.sort(reasons)
+        add("refused so far: " .. (#reasons > 0 and table.concat(reasons, ", ") or "nothing") .. " | last: " .. (VK.last and (VK.last.code .. (VK.last.name and (" " .. VK.last.name) or "") .. ", " .. ago(VK.last.at)) or "none"))
+        add("last no safe spot: " .. (VK.lastNone and (VK.lastNone.text .. ", " .. ago(VK.lastNone.at)) or "never") .. " | status: " .. tostring(VK.status) .. " | pool " .. #VK.pool.list .. (VK.pool.relaxed and (", relaxed: " .. VK.pool.relaxed) or ""))
+        local leaps = {}
+        for code, count in pairs(VK.leapWhy) do leaps[#leaps + 1] = code .. " " .. count end
+        table.sort(leaps)
+        add("finite-speed moves made teleports: " .. VK.leaps .. (#leaps > 0 and (" (" .. table.concat(leaps, ", ") .. ")") or "") .. (VK.leapLast and (" | last " .. VK.leapLast.code .. ", " .. ago(VK.leapLast.at)) or ""))
+        add("learned from death: " .. (VK.learnedText or "nothing"))
+        local near = {}
+        for _, entry in ipairs(K.list) do
+            if entry.part.Parent then near[#near + 1] = { entry = entry, distance = K.distance(entry, here) } end
+        end
+        table.sort(near, function(a, b) return a.distance < b.distance end)
+        add("nearest kill parts to you:" .. (#near == 0 and " none" or ""))
+        for index = 1, math.min(#near, 15) do
+            local entry = near[index].entry
+            local part = entry.part
+            local path = string.gsub(part:GetFullName(), "^Workspace%.", "")
+            if #path > 60 then path = "..." .. string.sub(path, -57) end
+            add(string.format("%2d. %s [%s] %s | %.1f studs | %s", index, part.Name, part.ClassName, path, near[index].distance, K.label[entry.kind] or entry.kind))
+        end
+        local points, origin = VK.recent(5), "the last void positions"
+        if #points == 0 then points, origin = { here }, "you (no void position yet)" end
+        local around = VK.around(points, 8, 8)
+        add("not flagged within 8 studs of " .. origin .. ":" .. (#around == 0 and " none" or ""))
+        for _, item in ipairs(around) do
+            local part = item.part
+            add(string.format("%s [%s] CanTouch %s, Transparency %.2f, TouchTransmitter %s | %.1f studs", part.Name, part.ClassName, tostring(part.CanTouch), tonumber(part.Transparency) or 0, tostring(part:FindFirstChildOfClass("TouchTransmitter") ~= nil), item.distance))
+        end
+        local shown = {}
+        for _, kind in ipairs(K.order) do
+            if (counts[kind] or 0) > 0 then shown[#shown + 1] = K.label[kind] .. " " .. counts[kind] end
+        end
+        local text = #K.list .. " kill parts" .. (#shown > 0 and (" (" .. table.concat(shown, ", ") .. ")") or "")
+        if near[1] then text = text .. ", nearest " .. near[1].entry.part.Name .. " " .. string.format("%.0f", near[1].distance) .. " studs" end
+        return lines, text .. ". Details in the F9 console"
+    end
+
+    function VoidKit.report()
+        task.spawn(function()
+            KillBricks.connect()
+            KillBricks.words()
+            KillBricks.scan(clock())
+            local waited = 0
+            while KillBricks.scanning and waited < 30 do
+                task.wait(0.1)
+                waited = waited + 0.1
+            end
+            local ok, lines, text = pcall(VoidKit.lines)
+            if not ok then
+                Util.notify({ Title = "Kill parts", Text = "scan failed: " .. tostring(lines), Duration = 6 })
+                return
+            end
+            for _, line in ipairs(lines) do print(line) end
+            Util.notify({ Title = "Kill parts", Text = text, Duration = 8 })
+        end)
     end
 
     function R.mapBounds()
@@ -17419,7 +18054,8 @@ do
                 return nil
             end
             R.voidUsedAt = now
-            R.status = "in void (" .. why .. ")"
+            R.status = "in void (" .. why .. VoidKit.relaxNote() .. ")"
+            VoidKit.wrote(at, "void", now)
             return at, 1e9, style
         end
         if Options.rb_void_key and Util.keyActive("rb_void_key") and not Util.typing() then return inVoid("void key") end
@@ -17509,14 +18145,16 @@ do
         else
             goal = R.peek(record, base, now)
             if goal then goal = RB.zoneGoal(goal) end
+            if goal then goal = VoidKit.goal(goal) end
             R.goal, R.goalAt, R.goalFor = goal, now, record.player
         end
         if not goal then
-            R.status = "no clear spot"
+            R.status = "no clear spot" .. (VoidKit.goalWhy or "")
             if voidOn then return inVoid("no clear spot near target") end
             return nil
         end
         R.status = "killing " .. record.player.Name
+        VoidKit.wrote(goal, "peek", now)
         if now - R.peekAt >= flag("rb_shot_delay", 0.03) + R.tune.delay and now >= R.nextShot then
             R.nextShot = now + 1 / math.max(flag("rb_rate", 12), 1)
             if R.randomSpot then R.randAngle = math.random() * math.pi * 2 end
@@ -17628,7 +18266,40 @@ do
         return pick.action
     end
 
+    local decideBase = RB.decide
+
+    function RB.taserHeld()
+        local held = Game.weapon()
+        return held ~= nil and Combat.toolKey(held.Name) == "taser"
+    end
+
+    function RB.damageBlocked(record)
+        if not flag("rb_can_damage", true) or Game.team(LocalPlayer) ~= "Guards" or RB.taserHeld() then return false end
+        return not Game.canDamage(record.player)
+    end
+
+    function RB.mayTarget(record, now)
+        if not RB.damageBlocked(record) then return true end
+        local mode = flag("rb_mode", "Shoot")
+        if mode == "Taze & arrest" then return true end
+        if mode ~= "Auto" then return false end
+        local why, action = RB.why, RB.action
+        local picked = decideBase(record, now)
+        RB.why, RB.action = why, action
+        return picked == "taze" or picked == "arrest"
+    end
+
+    function RB.decide(record, now)
+        local action = decideBase(record, now)
+        if (action == "shoot" or action == "melee") and RB.damageBlocked(record) then
+            RB.why, RB.action = "target can not be damaged", "none"
+            return "none"
+        end
+        return action
+    end
+
     function RB.killNear(point, margin)
+        if not KillBricks.ready then R.scanKill(clock()) end
         local zones = R.killParts
         if type(zones) ~= "table" then return false end
         for _, part in ipairs(zones) do
@@ -17902,8 +18573,9 @@ do
             VoidHide.status = VoidKit.status or "no safe spot"
             return nil
         end
-        VoidHide.status = "in void (" .. why .. ")"
+        VoidHide.status = "in void (" .. why .. VoidKit.relaxNote() .. ")"
         R.voidUsedAt = clock()
+        VoidKit.wrote(at, "void", R.voidUsedAt)
         return at, 1e9, nil
     end
 
@@ -19329,7 +20001,7 @@ do
         Main:Toggle({ Name = "Auto reload", Flag = "rb_reload", Default = true })
 
         Rules:Dropdown({ Name = "Sort targets by", Flag = "rb_sort", Items = RB.SORTS, Default = "Distance", Tooltip = "Which target is picked first: the nearest, the lowest health, or the nearest armed player (armed players count as half the distance)" })
-        Rules:Toggle({ Name = "Skip targets you can not damage", Flag = "rb_can_damage", Tooltip = "Skips targets the game would not let your shots hurt: your own team, forcefields, and peaceful inmates when you are a guard" })
+        Rules:Toggle({ Name = "Skip targets you can not damage", Flag = "rb_can_damage", Default = true, Tooltip = "As a guard, shooting and melee skip targets the game would not let you hurt (peaceful inmates, forcefields); taze and arrest still go for trespassers" })
         Rules:Toggle({ Name = "Skip stuck targets", Flag = "rb_anti_stuck", Tooltip = "Drops a target for a few seconds when there was no spot to shoot or act from for 3 seconds" })
         Rules:Slider({ Name = "Max distance", Flag = "rb_range", Min = 50, Max = 5000, Default = 2000, Decimals = 1, Suffix = " studs" })
         local Swap = Rules:Toggle({ Name = "Swap targets", Flag = "rb_swap", Tooltip = "Skips a target that took no damage for a while" }):Settings("Swap", 200)
@@ -19371,12 +20043,13 @@ do
         Spam:Toggle({ Name = "Wait in void", Flag = "rb_wait_void", Tooltip = "Stays in the void while no listed target is around" })
         Spam:Slider({ Name = "Smart wait", Flag = "rb_smart_wait", Min = 1, Max = 30, Default = 8, Decimals = 0.5, Suffix = " s" })
         Spam:Slider({ Name = "Smart void time", Flag = "rb_smart_void", Min = 1, Max = 30, Default = 5, Decimals = 0.5, Suffix = " s" })
-        Safe:Toggle({ Name = "Avoid kill bricks", Flag = "rb_void_safe", Default = true, Tooltip = "Void spots and the straight path to them keep away from kill bricks (named, tagged, lava or touch-trigger parts), stay above the kill height and outside solid parts. With no safe spot you stay visible" })
+        Safe:Toggle({ Name = "Avoid kill bricks", Flag = "rb_void_safe", Default = true, Tooltip = "Void spots, peek spots and the straight path to them keep away from kill bricks (named, tagged, lava, BOUNDARY, fence or touch-trigger parts), stay above the kill height and outside solid parts. With no safe spot you stay visible" })
         Safe:Slider({ Name = "Safe distance from kill bricks", Flag = "rb_void_safe_margin", Min = 0, Max = 60, Default = 4, Decimals = 1, Suffix = " studs" })
         Safe:Input({ Name = "Kill part names", Flag = "rb_void_safe_names", Default = "kill,lava,death,deadly,acid,hurt,damage,toxic,spike,laser", Tooltip = "Parts (or their parent models) whose name has one of these words count as kill bricks, next to the built-in words and tags" })
         Safe:Toggle({ Name = "Avoid enemy line of sight", Flag = "rb_void_los", Default = true, Tooltip = "Prefers void spots that no armed enemy can see: behind geometry or beyond the weapon range. Spots are scored with rays from every enemy's head" })
         Safe:Slider({ Name = "Re-evaluate interval", Flag = "rb_void_interval", Min = 0.1, Max = 5, Default = 0.5, Decimals = 0.05, Suffix = " s", Tooltip = "How often the safe spots are checked again. An enemy that moves or appears checks them at once" })
         Safe:Toggle({ Name = "Stay out of prison (criminal + forcefield)", Flag = "rb_void_zone", Default = true, Tooltip = "As a criminal with a forcefield the void spots, the ragebot and the paths to them never enter the prison compound" })
+        Combat.voidKit.button = Safe:Button({ Name = "Scan kill parts", Callback = function() Util.guard("void-scan", Combat.voidKit.report) end })
         Pattern:Dropdown({ Name = "Pattern", Flag = "rb_pattern", Items = { "Under map", "Map edge", "Near", "Far", "Extreme" }, Default = "Under map" })
         Pattern:Slider({ Name = "Under map radius", Flag = "rb_under_radius", Min = 10, Max = 1000, Default = 250, Decimals = 1, Suffix = " studs" })
         Pattern:Slider({ Name = "Edge jump", Flag = "rb_edge_jump", Min = 0, Max = 500, Default = 0, Decimals = 1, Suffix = " studs" })
@@ -19451,6 +20124,16 @@ do
         pickColor(DVis, "Fill", "misc_desync_fill", Color3.fromRGB(150, 110, 255), 0.6)
         pickColor(DVis, "Outline", "misc_desync_line", WHITE, 0)
         DVis:Toggle({ Name = "Tracer", Flag = "misc_desync_tracer" }):Colorpicker({ Name = "Tracer", Flag = "misc_desync_tracer_color", Default = WHITE })
+
+        local CSync = sub.CSync or Desync
+        CSync:Toggle({ Name = "CSync", Flag = "misc_csync", Tooltip = "CFrame desync: each frame moves the root to a server pose, then restores it before render. __index spoofs CFrame so local scripts still see your real pose. Skips while SP desync/rage is active." }):Keybind({ Name = "CSync key", Flag = "misc_csync_key", Sync = true })
+        CSync:Dropdown({ Name = "Server pose", Flag = "misc_csync_mode", Items = { "Fixed", "Offset" }, Default = "Fixed", Tooltip = "Fixed: world position. Offset: relative to your real CFrame" })
+        CSync:Slider({ Name = "Server X", Flag = "misc_csync_x", Min = -2000, Max = 2000, Default = 100, Decimals = 1, Suffix = " studs" })
+        CSync:Slider({ Name = "Server Y", Flag = "misc_csync_y", Min = -500, Max = 500, Default = 50, Decimals = 1, Suffix = " studs" })
+        CSync:Slider({ Name = "Server Z", Flag = "misc_csync_z", Min = -2000, Max = 2000, Default = 85, Decimals = 1, Suffix = " studs" })
+        CSync:Slider({ Name = "Offset X", Flag = "misc_csync_ox", Min = -200, Max = 200, Default = 0, Decimals = 1, Suffix = " studs" })
+        CSync:Slider({ Name = "Offset Y", Flag = "misc_csync_oy", Min = -50, Max = 50, Default = -4, Decimals = 1, Suffix = " studs" })
+        CSync:Slider({ Name = "Offset Z", Flag = "misc_csync_oz", Min = -200, Max = 200, Default = 0, Decimals = 1, Suffix = " studs" })
 
         Orb:Toggle({ Name = "Orbit target", Flag = "orbit_on", Tooltip = "While silent aim has a target, your server position circles under it" }):Keybind({ Name = "Orbit key", Flag = "orbit_key", Sync = true })
         Orb:Dropdown({ Name = "Height", Flag = "orbit_mode", Items = { "Under the map", "Below target", "Near void" }, Default = "Under the map" })
@@ -20241,7 +20924,7 @@ do
     end
 
     function Player.clear()
-        Player.flagged, Player.cheats = {}, {}
+        Player.flagged, Player.cheats, Player.suspects = {}, {}, {}
         Player.refreshLabel()
     end
 
@@ -20267,6 +20950,118 @@ do
         if speed > limit then Player.report(other, speed, distance) end
     end
 
+    local SUSPECT = { every = 0.2, decay = 0.5, settle = 2, studs = 50, gap = 0.6, up = 60 }
+    local CHECKS = {
+        { key = "noclip", flag = "mon_noclip", label = "noclip", limit = 6 },
+        { key = "state", flag = "mon_state", label = "invalid state", limit = 3 },
+        { key = "teleport", flag = "mon_teleport", label = "teleport", limit = 1 },
+        { key = "vertical", flag = "mon_vspeed", label = "vertical speed", limit = 4 },
+    }
+    local OK_STATES = {
+        Running = true, Jumping = true, Freefall = true, Landed = true, FallingDown = true, GettingUp = true,
+        Climbing = true, Seated = true, Ragdoll = true, Dead = true, None = true,
+    }
+    Player.suspects = {}
+
+    local function solidParams()
+        local params = OverlapParams.new()
+        local skip = {}
+        for _, name in ipairs({ "CarContainer", "Doors" }) do
+            local folder = Workspace:FindFirstChild(name)
+            if folder then skip[#skip + 1] = folder end
+        end
+        pcall(function() params.CollisionGroup = "Players" end)
+        pcall(function() params.FilterDescendantsInstances = skip end)
+        pcall(function() params.FilterType = Enum.RaycastFilterType.Exclude end)
+        pcall(function() params.MaxParts = 8 end)
+        return params
+    end
+
+    local function insideSolid(character, head, params)
+        local ok, parts = pcall(function() return Workspace:GetPartBoundsInBox(CFrame.new(head.Position), Vector3.new(0.4, 0.4, 0.4), params) end)
+        if not ok or type(parts) ~= "table" then return false end
+        for _, part in ipairs(parts) do
+            if read(part, "CanCollide") and read(part, "Anchored") and not part:IsDescendantOf(character) then return true end
+        end
+        return false
+    end
+
+    function Player.suspect(other, check)
+        local fresh = Player.flagged[other] == nil
+        Player.report(other, 0, 0, check.label)
+        local entry = Player.flagged[other]
+        entry.kinds, entry.labels = entry.kinds or {}, entry.labels or {}
+        if entry.kinds[check.key] then return end
+        entry.kinds[check.key] = true
+        entry.labels[#entry.labels + 1] = check.label
+        entry.kind = table.concat(entry.labels, ", ")
+        if not fresh and flag("mon_notify", true) then
+            Util.notify({ Title = "Player monitor", Text = string.format("%s may be cheating (%s)", other.Name, check.label), Duration = 5, Id = "mon_" .. other.Name .. "_" .. check.key })
+        end
+    end
+
+    function Player.suspectScore(book, check, hit, now)
+        local cell = book.cells[check.key]
+        if not cell then
+            cell = { n = 0, at = now, hot = false }
+            book.cells[check.key] = cell
+        end
+        cell.n = math.max(0, cell.n - (now - cell.at) * SUSPECT.decay)
+        cell.at = now
+        if hit then cell.n = cell.n + 1 end
+        if cell.n > check.limit - 1e-9 and hit and not cell.hot then
+            cell.hot = true
+            return true
+        end
+        if cell.n < check.limit / 2 then cell.hot = false end
+        return false
+    end
+
+    function Player.suspectStep(other, now)
+        if other == LocalPlayer then return end
+        local character = other.Character
+        local humanoid = character and Game.humanoid(character)
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        if not (humanoid and root) or (read(humanoid, "Health") or 0) <= 0 then
+            Player.suspects[other] = nil
+            return
+        end
+        local book = Player.suspects[other]
+        if not book or book.root ~= root then
+            Player.suspects[other] = { root = root, at = now, position = root.Position, quiet = now + SUSPECT.settle, cells = {} }
+            return
+        end
+        if now - book.at < SUSPECT.every then return end
+        local elapsed, last, position = now - book.at, book.position, root.Position
+        book.at, book.position = now, position
+        if read(humanoid, "SeatPart") or character:FindFirstChildOfClass("ForceField") then book.quiet = now + SUSPECT.settle end
+        if now < book.quiet then return end
+        local head = character:FindFirstChild("Head")
+        local params
+        for _, check in ipairs(CHECKS) do
+            if flag(check.flag, false) then
+                local hit = false
+                if check.key == "noclip" then
+                    if head then
+                        params = params or solidParams()
+                        hit = insideSolid(character, head, params)
+                    end
+                elseif check.key == "state" then
+                    local ok, state = pcall(function() return humanoid:GetState() end)
+                    local name = ok and state and state.Name
+                    hit = name ~= nil and not OK_STATES[name] and not Game.state(other).tased and character:GetAttribute("Arrested") ~= true
+                elseif check.key == "teleport" then
+                    local flat = Vector3.new(position.X - last.X, 0, position.Z - last.Z).Magnitude
+                    hit = elapsed <= SUSPECT.gap and flat > SUSPECT.studs
+                else
+                    local velocity = read(root, "AssemblyLinearVelocity")
+                    hit = typeof(velocity) == "Vector3" and velocity.Y > SUSPECT.up
+                end
+                if Player.suspectScore(book, check, hit, now) then Player.suspect(other, check) end
+            end
+        end
+    end
+
     function Player.monitorStep(dt, now)
         if flag("char_anti_invis", false) then
             Player.antiInvis(dt)
@@ -20275,6 +21070,7 @@ do
         end
         if not flag("mon_on", false) then
             if next(Player.tracks) then Player.tracks = {} end
+            if next(Player.suspects) then Player.suspects = {} end
             return
         end
         local limit = flag("mon_speed", 150)
@@ -20283,6 +21079,7 @@ do
             if other ~= LocalPlayer then
                 seen[other] = true
                 Player.sample(other, now, dt, limit)
+                Player.suspectStep(other, now)
             end
         end
         for other in pairs(Player.tracks) do
@@ -20344,7 +21141,7 @@ do
     end))
 
     Util.track(Players.PlayerRemoving:Connect(function(other)
-        Player.tracks[other], Player.cheats[other] = nil, nil
+        Player.tracks[other], Player.cheats[other], Player.suspects[other] = nil, nil, nil
         if Player.flagged[other] then
             Player.flagged[other] = nil
             Player.labelAt = 0
@@ -20391,22 +21188,12 @@ do
         Invis:Toggle({ Name = "Hide under the map (look up)", Flag = "char_invis_under", Default = true })
         Invis:Toggle({ Name = "Move while hidden", Flag = "char_invis_move" })
         Invis:Slider({ Name = "Look-up pitch", Flag = "char_invis_pitch", Min = -90, Max = 90, Default = 90, Decimals = 1, Suffix = " deg" })
-        local Fake = Invis:Toggle({ Name = "Fake position", Flag = "misc_fakepos", Tooltip = "Other players see you shifted from where you are, or circling you, while you keep moving normally. Never inside the prison for a criminal with a forcefield. Desync and the ragebot take priority" })
+        local Fake = Invis:Toggle({ Name = "Fake position", Flag = "misc_fakepos", Tooltip = "PhysicsRepRootPart desync: raises S2PhysicsSenderRate and pulses PhysicsRepRootPart so server replication drifts from your client. No CFrame teleport." })
         Fake:Keybind({ Name = "Fake position key", Flag = "misc_fakepos_key", Sync = true })
-        Invis:Dropdown({ Name = "Fake position mode", Flag = "misc_fakepos_mode", Items = { "Offset", "Orbit" }, Default = "Offset", Tooltip = "Offset: a fixed shift from you. Orbit: circles around you" })
         local FakeSet = Fake:Settings("Fake position", 230)
-        FakeSet:Depends({ { "misc_fakepos_mode", "Offset" } }, function(box)
-            box:Slider({ Name = "Offset X", Flag = "misc_fakepos_x", Min = -300, Max = 300, Default = 25, Decimals = 1, Suffix = " studs" })
-            box:Slider({ Name = "Offset Y", Flag = "misc_fakepos_y", Min = -100, Max = 300, Default = 0, Decimals = 1, Suffix = " studs", Tooltip = "Never below the void kill height" })
-            box:Slider({ Name = "Offset Z", Flag = "misc_fakepos_z", Min = -300, Max = 300, Default = 0, Decimals = 1, Suffix = " studs" })
-        end)
-        FakeSet:Depends({ { "misc_fakepos_mode", "Orbit" } }, function(box)
-            box:Slider({ Name = "Orbit radius", Flag = "misc_fakepos_radius", Min = 2, Max = 300, Default = 20, Decimals = 1, Suffix = " studs" })
-            box:Slider({ Name = "Orbit speed", Flag = "misc_fakepos_spin", Min = 5, Max = 720, Default = 120, Decimals = 1, Suffix = " deg/s" })
-            box:Slider({ Name = "Orbit height", Flag = "misc_fakepos_height", Min = -50, Max = 100, Default = 0, Decimals = 1, Suffix = " studs" })
-        end)
-        FakeSet:Slider({ Name = "Move speed", Flag = "misc_fakepos_speed", Min = 10, Max = 4000, Default = 300, Decimals = 1, Suffix = " st/s", Tooltip = "How fast the shifted position follows you; 4000 is at once" })
-        FakeSet:Toggle({ Name = "Show fake position", Flag = "misc_fakepos_visual", Tooltip = "Draws where others see you, in the Desync colours" })
+        FakeSet:Slider({ Name = "Physics sender rate", Flag = "misc_fakepos_rate", Min = 60, Max = 2000, Default = 1000, Decimals = 0, Tooltip = "S2PhysicsSenderRate while enabled" })
+        FakeSet:Slider({ Name = "Pulse length", Flag = "misc_fakepos_pulse", Min = 0.02, Max = 0.5, Default = 0.1, Decimals = 2, Suffix = " s", Tooltip = "How long PhysicsRepRootPart stays nil each pulse" })
+        FakeSet:Slider({ Name = "Pulse cooldown", Flag = "misc_fakepos_cooldown", Min = 1, Max = 60, Default = 20, Decimals = 0, Tooltip = "Ticks between nil pulses" })
         Protect:Toggle({ Name = "Anti fling", Flag = "char_anti_fling", Tooltip = "Cars stop colliding with you; car seats get an Enter prompt" })
         Protect:Toggle({ Name = "Destroy body on death", Flag = "char_destroy_body" })
         Protect:Toggle({ Name = "Anti riot shield", Flag = "char_anti_riot", Tooltip = "Shots pass through other players' riot shields" })
@@ -20416,8 +21203,13 @@ do
     end
 
     local function buildMonitor(box)
-        box:Toggle({ Name = "Movement monitor", Flag = "mon_on", Tooltip = "Lists players whose root moves faster than the limit (teleports, speed)" })
+        local MonToggle = box:Toggle({ Name = "Movement monitor", Flag = "mon_on", Tooltip = "Lists players whose root moves faster than the limit (teleports, speed)" })
+        local MonChecks = MonToggle:Settings("Detector checks", 230)
         box:Slider({ Name = "Speed limit", Flag = "mon_speed", Min = 30, Max = 1000, Default = 150, Decimals = 1, Suffix = " studs/s" })
+        MonChecks:Toggle({ Name = "Noclip check", Flag = "mon_noclip", Tooltip = "Flags a player whose head stays inside solid map geometry" })
+        MonChecks:Toggle({ Name = "Invalid state check", Flag = "mon_state", Tooltip = "Flags humanoid states a normal character is never in (flying, swimming, platform standing)" })
+        MonChecks:Toggle({ Name = "Teleport check", Flag = "mon_teleport", Tooltip = "Flags a jump of more than 50 studs between two samples; not in vehicles, not right after a respawn" })
+        MonChecks:Toggle({ Name = "Vertical speed check", Flag = "mon_vspeed", Tooltip = "Flags a climb faster than any normal jump" })
         box:Toggle({ Name = "Notify", Flag = "mon_notify", Default = true })
         Player.label = box:Label({ Name = "Nobody flagged yet; players moving too fast show up here" })
         box:Button({ Name = "Clear list", Callback = function() Player.clear() end })

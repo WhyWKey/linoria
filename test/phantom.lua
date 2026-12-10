@@ -1,7 +1,7 @@
 
 local BUILD = "phantom-1"
 local SOURCE_URL = ""
-local UI_REPO = "https://raw.githubusercontent.com/WhyWKey/linoria/main/"
+local UI_REPO = "https://raw.githubusercontent.com/WhyWKey/linoria/main/ui-test/"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -40,6 +40,8 @@ do
     Compat.actorthreads = fn(getactorthreads, get_actor_threads)
     Compat.run_on_thread = fn(run_on_thread, runonthread)
     Compat.deletedactors = fn(getdeletedactors, get_deleted_actors)
+    Compat.actorstates = fn(getactorstates)
+    Compat.cloneref = fn(cloneref) or function(object) return object end
     Compat.create_channel = fn(create_comm_channel)
     Compat.get_channel = fn(get_comm_channel)
 
@@ -59,7 +61,30 @@ do
         if not ok or typeof(container) ~= "Instance" then return nil end
         local okLayer, layer = pcall(function() return container:IsA("LayerCollector") end)
         if okLayer and layer then return nil end
-        return container
+        local okRef, ref = pcall(Compat.cloneref, container)
+        return okRef and ref or container
+    end
+
+    -- Volt's docs do not say whether LuaStateProxy:Execute forwards varargs, so arguments are inlined as literals
+    local function inline(src, ...)
+        local args = {}
+        for index = 1, select("#", ...) do
+            local value = select(index, ...)
+            if type(value) == "string" then args[index] = string.format("%q", value)
+            elseif type(value) == "number" or type(value) == "boolean" then args[index] = tostring(value)
+            else error("cannot inline a " .. type(value) .. " argument", 0) end
+        end
+        if #args == 0 then return src end
+        return "return (function(...)\n" .. src .. "\nend)(" .. table.concat(args, ", ") .. ")"
+    end
+
+    local function actorStates()
+        local out = {}
+        for _, state in ipairs(Compat.actorstates() or {}) do
+            local ok, isActor = pcall(function() return state.IsActorState end)
+            if not ok or isActor ~= false then out[#out + 1] = state end
+        end
+        return out
     end
 
     function Compat.actorSources()
@@ -76,6 +101,9 @@ do
                 return Compat.run_on_thread(target, ...)
             end }
         end
+        if Compat.actorstates then
+            sources[#sources + 1] = { list = actorStates, run = function(state, src, ...) return state:Execute(inline(src, ...)) end }
+        end
         return sources
     end
 
@@ -85,7 +113,7 @@ do
     local lower = string.lower(Compat.name)
     local PROFILES = {
         potassium = {},
-        volt = { commReceiver = true, getgcFunctionsOnly = true },
+        volt = {},
         real = { huiIsRobloxGui = true, deletedActorsAreThreads = true },
     }
     for key, profile in pairs(PROFILES) do
@@ -94,11 +122,14 @@ do
     Compat.profile = Compat.profile or {}
 
     Compat.has.actors = #Compat.actorSources() > 0 and Compat.create_channel ~= nil and Compat.get_channel ~= nil
-    Compat.why.actors = "needs getactors + run_on_actor (or getactorthreads + run_on_thread) and create_comm_channel / get_comm_channel"
+    Compat.why.actors = "needs getactors + run_on_actor (or getactorthreads + run_on_thread, or getactorstates) and create_comm_channel / get_comm_channel"
 end
 
 local __ok, __err = xpcall(function()
 
+-- Anti-cheat traps (reported through a cached FireServer, so the NetworkClient.send hook cannot filter them):
+-- never define shared.require outside the game's actor, never parent anything to ReplicatedFirst or TestService,
+-- never move or delete Actors (the "lol" decoys respawn) or ReplicatedStorage.RemoteEvent.
 do
     local function inGameVm()
         local ok, request = pcall(function() return getrenv().shared.require end)
@@ -136,7 +167,6 @@ do
                             local function onReply()
                                 if found then return end
                                 found = true
-                                getgenv().PF_INACTOR = true
                                 pcall(run, actor, "getgenv().PF_INACTOR = true\n" .. source)
                             end
                             if not pcall(function() channel.Event:Connect(onReply) end) then
@@ -202,6 +232,32 @@ function Util.lerpColor(a, b, t)
     return Color3.new(a.R + (b.R - a.R) * t, a.G + (b.G - a.G) * t, a.B + (b.B - a.B) * t)
 end
 
+Util.ease = {
+    outCubic = function(t) return 1 - (1 - t) ^ 3 end,
+    outQuint = function(t) return 1 - (1 - t) ^ 5 end,
+    outExpo = function(t) return t >= 1 and 1 or 1 - 2 ^ (-10 * t) end,
+    inCubic = function(t) return t * t * t end,
+    inOutSine = function(t) return 0.5 - 0.5 * math.cos(math.pi * t) end,
+    outBack = function(t)
+        local c = 1.70158
+        return 1 + (c + 1) * (t - 1) ^ 3 + c * (t - 1) ^ 2
+    end,
+}
+
+-- 0 -> 1 envelope: quick fade in over `rise`, hold, eased fade out over the last `tail` share.
+function Util.envelope(t, rise, tail)
+    if t <= 0 or t >= 1 then return 0 end
+    local fadeIn = rise > 0 and math.min(t / rise, 1) or 1
+    local out = math.clamp((t - (1 - tail)) / tail, 0, 1)
+    return fadeIn * (1 - out * out * out)
+end
+
+-- Scale punch: starts at 1 + amount, settles to 1 with a small overshoot.
+function Util.punch(t, amount, length)
+    local k = math.clamp(t / length, 0, 1)
+    return 1 + amount * (1 - Util.ease.outBack(k))
+end
+
 function Util.typing()
     return UserInputService:GetFocusedTextBox() ~= nil
 end
@@ -218,74 +274,45 @@ end
 
 local WHITE, BLACK = Color3.new(1, 1, 1), Color3.new(0, 0, 0)
 
-local function patchLibrarySource(source)
-    local function swap(find, replace)
-        local first, last = string.find(source, find, 1, true)
-        if first then source = string.sub(source, 1, first - 1) .. replace .. string.sub(source, last + 1) end
-    end
+local MIRRORS = { UI_REPO, "https://gcore.jsdelivr.net/gh/WhyWKey/linoria@main/ui-test/", "https://cdn.jsdelivr.net/gh/WhyWKey/linoria@main/ui-test/" }
 
-    swap("Key = 'MB2';", "Key = 'MB2';\n                elseif Input.UserInputType == Enum.UserInputType.MouseButton3 then\n                    Key = 'MB3';")
-    swap("return InputService:IsKeyDown(Enum.KeyCode[KeyPicker.Value]);",
-         "if KeyPicker.Value == 'MB3' then return InputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton3); end;\n                    return InputService:IsKeyDown(Enum.KeyCode[KeyPicker.Value]);")
-    swap("elseif Input.UserInputType == Enum.UserInputType.Keyboard then\n                        if Input.KeyCode.Name == Key then",
-         "elseif Key == 'MB3' and Input.UserInputType == Enum.UserInputType.MouseButton3 then\n                        KeyPicker.Toggled = not KeyPicker.Toggled;\n                        KeyPicker:DoClick()\n                    elseif Input.UserInputType == Enum.UserInputType.Keyboard then\n                        if Input.KeyCode.Name == Key then")
-    return source
-end
-
-local function loadRemote(path, patch)
-    local body, problem = Compat.httpGet(UI_REPO .. path)
-    if type(body) ~= "string" then error("[Aster] could not download " .. path .. ": " .. tostring(problem), 0) end
+local function loadRemote(path)
     if type(loadstring) ~= "function" then error("[Aster] this executor has no loadstring", 0) end
-    if patch then
-        local okPatch, patched = pcall(patch, body)
-        if okPatch and type(patched) == "string" then
-            local chunk = loadstring(patched)
+    local last
+    for _, base in ipairs(MIRRORS) do
+        local body, problem = Compat.httpGet(base .. path)
+        if type(body) == "string" and #body > 64 and not string.find(body, "^%s*[<{]") then
+            local chunk, reason = loadstring(body, "=" .. path)
             if chunk then return chunk() end
+            last = reason
+        else
+            last = problem
         end
     end
-    local chunk, reason = loadstring(body)
-    if not chunk then error("[Aster] could not load " .. path .. ": " .. tostring(reason), 0) end
-    return chunk()
+    error("[Aster] could not load " .. path .. ": " .. tostring(last), 0)
 end
 
-local Library = loadRemote("Library.lua", patchLibrarySource)
-local ThemeManager = loadRemote("addons/ThemeManager.lua")
-local SaveManager = loadRemote("addons/SaveManager.lua")
+local Library = loadRemote("library.lua")
+local ThemeManager = loadRemote("addons/thememanager.lua")
+local SaveManager = loadRemote("addons/savemanager.lua")
 
 getgenv().Library = Library
-local Options, Toggles = getgenv().Options, getgenv().Toggles
+local Flags, Elements = Library.Flags, Library.Elements
+local LibWindow
 
-Library:OnUnload(function()
-    for index = #Util.cleanup, 1, -1 do pcall(Util.cleanup[index]) end
-    for _, connection in ipairs(getgenv().PF_Connections or {}) do
-        pcall(function() connection:Disconnect() end)
-    end
-    getgenv().PF_Connections = {}
+local loader
+pcall(function() loader = Library:Loader({ title = "Aster", game = "Phantom Forces", build = BUILD }) end)
+local function stage(text, progress)
+    if loader then pcall(loader.Stage, loader, text, progress) end
+end
+stage("loading modules", 0.2)
+
+pcall(function()
+    ThemeManager:SetLibrary(Library)
+    ThemeManager:SetFolder("Aster")
+    SaveManager:SetLibrary(Library)
+    SaveManager:SetFolder("Aster")
 end)
-
-if Compat.actorProblem then
-    pcall(function() Library:Notify(Compat.actorProblem, 15) end)
-end
-
-function Util.flag(name, default)
-    local object = Toggles[name]
-    if object == nil then object = Options[name] end
-    if object == nil or object.Value == nil then return default end
-    return object.Value
-end
-local flag = Util.flag
-
-function Util.opacity(name)
-    local option = Options[name]
-    if option and type(option.Transparency) == "number" then return 1 - math.clamp(option.Transparency, 0, 1) end
-    return 1
-end
-
-function Util.alpha(name, default)
-    local option = Options[name]
-    if option and type(option.Transparency) == "number" then return math.clamp(option.Transparency, 0, 1) end
-    return default or 0
-end
 
 function Util.toSet(value)
     local out = {}
@@ -297,293 +324,549 @@ function Util.toSet(value)
     return out
 end
 
+-- Linoria-style Options/Toggles over the Aster elements, so the game logic keeps reading flags unchanged
+local Options, Toggles
+do
+    local custom, shims = {}, setmetatable({}, { __mode = "k" })
+
+    local function controlOf(el)
+        local cached = shims[el]
+        if cached then return cached end
+        local kind, opts = el.Kind, el.Opts
+        local shim, mapSrc, map = { Type = kind, Multi = opts.multi == true }, nil, nil
+        function shim:SetValue(value)
+            if kind == "dropdown" then
+                if opts.multi then
+                    local set, list = Util.toSet(value), {}
+                    for _, name in ipairs(el:Options()) do
+                        if set[name] then list[#list + 1] = name end
+                    end
+                    return el:Set(list)
+                elseif type(value) == "number" then
+                    value = el:Options()[value]
+                end
+            end
+            return el:Set(value)
+        end
+        function shim:OnChanged(fn)
+            return el:OnChanged(function() fn(self.Value) end)
+        end
+        if kind == "dropdown" then
+            -- Linoria semantics: swap the list only; SetOptions would reset the value and fire the callback
+            function shim:SetValues(list)
+                opts.options, opts.values, opts.items = list, nil, nil
+                local open = el:IsOpen()
+                if open then el:Close() end
+                el:_paint()
+                if open then el:Open() end
+            end
+        elseif kind == "color" then
+            function shim:SetValueRGB(color, transparency)
+                el:Set(color)
+                if transparency ~= nil then el:SetAlpha(1 - transparency) end
+            end
+        elseif kind == "keybind" then
+            function shim:GetState() return el:Active() end
+        end
+        setmetatable(shim, { __index = function(_, key)
+            if key == "Value" then
+                local value = el.Value
+                if kind == "dropdown" and opts.multi then
+                    if mapSrc ~= value then mapSrc, map = value, Util.toSet(value) end
+                    return map
+                elseif kind == "keybind" then
+                    return value.key
+                end
+                return value
+            elseif key == "Transparency" and kind == "color" then
+                return 1 - el:Alpha()
+            elseif key == "Mode" and kind == "keybind" then
+                return el.Value.mode
+            elseif key == "Values" and kind == "dropdown" then
+                return el:Options()
+            end
+            return nil
+        end })
+        shims[el] = shim
+        return shim
+    end
+
+    local function proxy(wantToggle)
+        return setmetatable({}, {
+            __index = function(_, name)
+                local extra = custom[name]
+                if extra ~= nil then return extra end
+                local el = Elements[name]
+                if not el or (el.Kind == "toggle") ~= wantToggle then return nil end
+                return controlOf(el)
+            end,
+            __newindex = function(_, name, value) custom[name] = value end,
+        })
+    end
+    Options, Toggles = proxy(false), proxy(true)
+
+    function Util.flag(name, default)
+        local value = Flags[name]
+        if value == nil and custom[name] then value = custom[name].Value end
+        if value == nil then return default end
+        return value
+    end
+end
+local flag = Util.flag
+
+Library:OnUnload(function()
+    for index = #Util.cleanup, 1, -1 do pcall(Util.cleanup[index]) end
+    for _, connection in ipairs(getgenv().PF_Connections or {}) do
+        pcall(function() connection:Disconnect() end)
+    end
+    getgenv().PF_Connections = {}
+end)
+
+function Util.opacity(name)
+    local el = Elements[name]
+    if el and el.Alpha then return el:Alpha() end
+    return 1
+end
+
+function Util.alpha(name, default)
+    local el = Elements[name]
+    if el and el.Alpha then return 1 - el:Alpha() end
+    return default or 0
+end
+
 function Util.set(name, fallback)
     return Util.toSet(flag(name, fallback))
 end
 
 function Util.keyActive(name)
-    local picker = Options[name]
-    if picker and type(picker.GetState) == "function" then
-        local ok, state = pcall(picker.GetState, picker)
-        return ok and state == true
-    end
+    local el = Elements[name]
+    if el and el.Active then return el:Active() == true end
     return true
 end
 
 function Util.menuOpen()
-    return Library.Toggled == true
+    return LibWindow ~= nil and LibWindow.Visible == true
+end
+
+local function notify(text, duration, kind)
+    return Library:Notify({ source = "Aster", text = tostring(text), kind = kind, duration = duration })
 end
 
 function Util.notify(info)
-    if type(Library.NotifyById) == "table" then
-        local ok, note = pcall(Library.Notify, Library, info)
-        if ok then return note end
-    end
     local text = tostring(info.Text or "")
     if info.Title then text = info.Title .. ": " .. text end
-    pcall(function() Library:Notify(text, info.Duration or 5) end)
-    return nil
+    local ok, note = pcall(notify, text, info.Duration or 5)
+    return ok and note or nil
 end
 
-pcall(function()
-    ThemeManager:SetLibrary(Library)
-    ThemeManager:SetFolder("Aster/PhantomForces")
-    if ThemeManager.SetDefaultTheme then ThemeManager:SetDefaultTheme(getgenv().AsterDefaultTheme or "Spoof") end
-    if ThemeManager.PreApply then ThemeManager:PreApply() end
-end)
+if Compat.actorProblem then pcall(notify, Compat.actorProblem, 15, "warn") end
 
-local LibWindow = Library:CreateWindow({
-    Title = "Aster",
-    Size = UDim2.fromOffset(780, 560),
-    Center = true,
-    AutoShow = false,
-    MenuFadeTime = 0.2,
-    UseBlur = false,
-    UseDarken = false,
+stage("building menu", 0.4)
+LibWindow = Library:Window({
+    title = "Aster", folder = "Aster", key = "delete", game = "Phantom Forces",
+    user = { id = LocalPlayer and LocalPlayer.UserId or 0, display = LocalPlayer and LocalPlayer.DisplayName or "", name = LocalPlayer and LocalPlayer.Name or "" },
 })
-pcall(function() Library.ScreenGui.DisplayOrder = 100 end)
 
-local introPlayed = false
-if not getgenv().AsterSkipIntro and type(Library.PlayIntro) == "function" then
-    introPlayed = pcall(function()
-        Library:PlayIntro({
-            Title = "ASTER",
-            Subtitle = "Aster.lua",
-            Duration = 3,
-            Steps = { "Loading modules", "Hooking network", "Waiting for game", "Ready" },
-            Blur = true,
-            OnFinish = function()
-                if not Library.Toggled and not Library.Unloaded then Library:Toggle() end
-            end,
-        })
-    end)
-end
+local UI = { notify = notify }
 
-local UI = {}
+do
+    local wrapGroup
 
-local function keyName(key)
-    local ok, name = pcall(function() return key.Name end)
-    if ok and type(name) == "string" then return name end
-    return tostring(key or "None")
-end
+    local function keyOf(key)
+        local ok, name = pcall(function() return key.Name end)
+        if not (ok and type(name) == "string") then name = tostring(key or "None") end
+        local lower = string.lower(name)
+        local button = string.match(lower, "^mb(%d)$")
+        if button then return "m" .. button end
+        if lower == "none" then return "" end
+        return name
+    end
 
-local function toRounding(decimals)
-    if type(decimals) ~= "number" or decimals <= 0 or decimals >= 1 then return 0 end
-    return math.clamp(math.floor(-math.log10(decimals) + 0.5), 0, 4)
-end
+    local function truthy(value)
+        return not (value == nil or value == false or value == 0 or value == "" or (type(value) == "table" and next(value) == nil))
+    end
 
-local function escapeUnbinds(name, fallback)
-    local picker = Options[name]
-    if not picker then return end
-    picker:OnChanged(function()
-        if picker.Value == "Escape" then
-            pcall(function() picker:SetValue({ fallback, picker.Mode }) end)
-        end
-    end)
-end
-
-local wrapGroup
-
-local function wrapElement(object)
-    local element = {}
-    function element:SetText(text)
-        if object.SetText then pcall(function() object:SetText(text) end) end
-    end
-    function element:Colorpicker(info)
-        if not object.AddColorPicker then return element end
-        local pickerInfo = { Default = info.Default or WHITE, Title = info.Name or "Color" }
-        if info.Alpha then pickerInfo.Transparency = type(info.Alpha) == "number" and info.Alpha or 0 end
-        object:AddColorPicker(info.Flag, pickerInfo)
-        return element
-    end
-    function element:Settings(name, width)
-        local popup = object:AddSettings(name, { Width = width or 230 })
-        return wrapGroup(popup, { load = { 0, 0 } }, 1)
-    end
-    function element:Keybind(info)
-        if not object.AddKeyPicker then return element end
-        object:AddKeyPicker(info.Flag, {
-            Default = keyName(info.Default),
-            Mode = info.Mode or "Toggle",
-            Text = info.Name or "Keybind",
-            NoUI = false,
-            SyncToggleState = info.Sync == true,
-        })
-        escapeUnbinds(info.Flag, "None")
-        return element
-    end
-    return element
-end
-
-function wrapGroup(group, page, side)
-    local wrapped = {}
-    local function bump() page.load[side] = page.load[side] + 1 end
-
-    function wrapped:Toggle(info)
-        bump()
-        return wrapElement(group:AddToggle(info.Flag, {
-            Text = info.Name, Default = info.Default == true, Tooltip = info.Tooltip, Callback = info.Callback,
-        }))
-    end
-    function wrapped:Slider(info)
-        bump()
-        group:AddSlider(info.Flag, {
-            Text = info.Name, Min = info.Min, Max = info.Max,
-            Default = math.clamp(info.Default or info.Min, info.Min, info.Max),
-            Rounding = toRounding(info.Decimals), Suffix = info.Suffix or "",
-            Compact = false, HideMax = true, Tooltip = info.Tooltip, Callback = info.Callback,
-        })
-    end
-    function wrapped:Dropdown(info)
-        bump()
-        group:AddDropdown(info.Flag, {
-            Text = info.Name, Values = info.Items, Default = info.Default, Multi = info.Multi == true,
-            AllowNull = info.Default == nil, Tooltip = info.Tooltip, Callback = info.Callback, Searchable = info.Searchable,
-        })
-    end
-    function wrapped:Label(info)
-        bump()
-        return wrapElement(group:AddLabel(info.Name, #info.Name > 28))
-    end
-    function wrapped:Button(info)
-        bump()
-        group:AddButton(info.Name, info.Callback)
-    end
-    function wrapped:Input(info)
-        bump()
-        group:AddInput(info.Flag, {
-            Text = info.Name, Default = info.Default or "", Placeholder = info.Placeholder or "",
-            Finished = false, Callback = info.Callback,
-        })
-    end
-    function wrapped:Viewport(info)
-        if type(group.AddViewport) ~= "function" then return nil end
-        bump()
-        return group:AddViewport(info.Flag, info)
-    end
-    function wrapped:Gallery(info)
-        if type(group.AddGallery) ~= "function" then return nil end
-        bump()
-        return group:AddGallery(info.Flag, info)
-    end
-    function wrapped:Depends(conds, build)
-        local target, box = wrapped, nil
-        if type(group.AddDependencyBox) == "function" then
-            local ok, made = pcall(group.AddDependencyBox, group)
-            if ok and type(made) == "table" then target, box = wrapGroup(made, page, side), made end
-        end
-        build(target)
-        if box then
-            local list = {}
+    local function dependsOn(conds)
+        if not conds or #conds == 0 then return nil end
+        if #conds == 1 and conds[1][2] == true then return conds[1][1] end
+        return function()
             for _, cond in ipairs(conds) do
-                local control = Toggles[cond[1]] or Options[cond[1]]
-                if control then list[#list + 1] = { control, cond[2] } end
+                local value, want = Flags[cond[1]], cond[2]
+                local ok
+                if type(want) == "function" then ok = want(value)
+                elseif type(want) == "table" then ok = table.find(want, value) ~= nil
+                elseif want == true then ok = truthy(value)
+                elseif want == false then ok = not truthy(value)
+                else ok = value == want end
+                if not ok then return false end
             end
-            pcall(box.SetupDependencies, box, list)
+            return true
         end
-        return target
     end
-    return wrapped
-end
 
-local ICON_FALLBACK = "layers"
-local function tabIcon(name)
-    if type(name) == "string" and Library.IconData and Library.IconData[name] then return name end
-    return ICON_FALLBACK
-end
+    -- row heights of the library's kinds (Kinds.*.height in library.lua) plus card/section chrome, for column balancing
+    local SIZE = { line = 20, slider = 36, dropdown = 48, input = 48, search = 32, button = 32, card = 42, section = 28 }
 
-local function addBox(owner, column, name, icon)
-    if column == 2 and type(owner.AddMiddleGroupbox) == "function" then return owner:AddMiddleGroupbox(name, icon) end
-    if column == 3 then return owner:AddRightGroupbox(name, icon) end
-    return owner:AddLeftGroupbox(name, icon)
-end
-
-local function surface(tab, onBox)
-    local state = { load = { 0, 0, 0 } }
-    local middle = type(tab.AddMiddleGroupbox) == "function"
-    local function pick(column)
-        if column == 1 or column == 3 or (column == 2 and middle) then return column end
-        if column == nil and middle and state.load[2] < math.min(state.load[1], state.load[3]) then return 2 end
-        return state.load[1] <= state.load[3] and 1 or 3
+    local function labelHeight(text)
+        local lines = 0
+        for line in string.gmatch(tostring(text) .. "\n", "(.-)\n") do lines = lines + math.max(1, math.ceil(#line / 44)) end
+        return lines <= 1 and SIZE.line or lines * 14 + 6
     end
-    function state:Section(info)
-        local column = pick(info.Column)
-        local group = addBox(tab, column, info.Name, info.Icon)
-        if onBox then onBox(group.Outer) end
-        return wrapGroup(group, state, column)
+
+    -- library labels are one fixed 20px line cut off at the end; wrap the text and size the row to it
+    local function fitLabel(el)
+        local text = type(el) == "table" and el.TextLabel
+        if typeof(text) ~= "Instance" then return end
+        local height = SIZE.line
+        rawset(el, "_height", function() return height end)
+        local function fit()
+            local tall = text.TextBounds.Y > SIZE.line - 4
+            local want = tall and math.ceil(text.TextBounds.Y) + 6 or SIZE.line
+            text.TextYAlignment = tall and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center
+            text.Position = UDim2.new(text.Position.X.Scale, text.Position.X.Offset, 0, tall and 3 or 0)
+            text.Size = UDim2.new(text.Size.X.Scale, text.Size.X.Offset, 0, tall and want - 6 or SIZE.line)
+            if want ~= height then
+                height = want
+                el:_relayout()
+            end
+        end
+        pcall(function()
+            text.TextWrapped, text.TextTruncate = true, Enum.TextTruncate.None
+            Util.track(text:GetPropertyChangedSignal("TextBounds"):Connect(function() pcall(fit) end))
+        end)
+        pcall(fit)
     end
-    function state:MultiSection(info)
-        local column = pick(info.Column)
-        local sections = {}
-        if column == 2 and type(tab.AddMiddleTabbox) ~= "function" then
+
+    local function caption(parent, text, props)
+        local object = Instance.new("TextLabel")
+        object.BackgroundTransparency, object.Font, object.TextSize, object.ZIndex = 1, Enum.Font.Gotham, 12, 2
+        object.TextColor3, object.Text = Color3.fromRGB(150, 150, 160), tostring(text or "")
+        for key, value in pairs(props) do object[key] = value end
+        object.Parent = parent
+        return object
+    end
+
+    -- the old Linoria Viewport on the library's Preview: drag to orbit, wheel to zoom, double click to reset, idle spin
+    local function viewport(group, info)
+        local handle = group:Preview({ kind = "custom", viewHeight = info.Height or 200, fov = info.FOV or 40 })
+        if type(handle) ~= "table" or typeof(handle.World) ~= "Instance" then return nil end
+        local view, cam = handle.Viewport, handle.Camera
+        pcall(function()
+            view.Active = true
+            view.Ambient, view.LightColor, view.LightDirection = Color3.fromRGB(150, 150, 160), WHITE, Vector3.new(-1, -1, -0.6)
+        end)
+        local empty = caption(handle.Frame, info.EmptyText or "No model", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(1, -16, 0, 16), TextWrapped = true })
+        local hint = info.Hint and caption(handle.Frame, info.Hint, { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 8, 1, -5), Size = UDim2.new(1, -16, 0, 14), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left })
+        local s = { yaw = 35, pitch = 15, dist = 10, fit = 10, min = 1, max = 30, center = Vector3.new(), spin = 0, last = -math.huge }
+        local adapter = { Handle = handle, Frame = handle.Frame }
+
+        local function apply()
+            local yaw, pitch = math.rad(s.yaw), math.rad(s.pitch)
+            local flat = math.cos(pitch) * s.dist
+            cam.CFrame = CFrame.new(s.center + Vector3.new(math.sin(yaw) * flat, math.sin(pitch) * s.dist, math.cos(yaw) * flat), s.center)
+        end
+        local function fit(keep)
+            local center, size
+            pcall(function()
+                if s.model:IsA("BasePart") then
+                    center, size = s.model.Position, s.model.Size
+                else
+                    local frame
+                    frame, size = s.model:GetBoundingBox()
+                    center = frame.Position
+                end
+            end)
+            local radius = math.max(size and size.Magnitude / 2 or 1, 0.05)
+            local fitDist = radius / math.sin(math.rad(cam.FieldOfView) / 2) * 1.1
+            local ratio = s.dist / s.fit
+            s.center, s.fit = center or Vector3.new(), fitDist
+            s.min, s.max = math.min(radius * 0.5, fitDist), fitDist * 3
+            s.dist = keep and math.clamp(fitDist * ratio, s.min, s.max) or fitDist
+            if not keep then s.yaw, s.pitch = 35, 15 end
+            apply()
+        end
+        local function touched()
+            s.last, s.spin = os.clock(), 0
+            if hint then hint.Visible = false end
+        end
+
+        function adapter:SetModel(model, keep)
+            local old = s.model
+            if old ~= model then
+                if old then pcall(function() old.Parent = s.oldParent end) end
+                s.model, s.oldParent = nil, nil
+                if typeof(model) == "Instance" then
+                    local parent = model.Parent
+                    if pcall(function() model.Parent = handle.World end) then s.model, s.oldParent = model, parent end
+                end
+            end
+            empty.Visible = s.model == nil
+            fit(keep and old ~= nil)
+            return s.model
+        end
+        function adapter:SetEmptyText(text)
+            empty.Text = type(text) == "string" and text or "No model"
+        end
+
+        Util.track(view.InputBegan:Connect(function(input)
+            if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+            local now = os.clock()
+            touched()
+            if s.click and now - s.click < 0.35 then
+                s.click, s.drag = nil, nil
+                fit(false)
+                return
+            end
+            s.click, s.drag = now, input.Position
+        end))
+        Util.track(UserInputService.InputChanged:Connect(function(input)
+            if not s.drag or input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+            local pos = input.Position
+            s.yaw = (s.yaw - (pos.X - s.drag.X) * 0.4) % 360
+            s.pitch = math.clamp(s.pitch + (pos.Y - s.drag.Y) * 0.4, -80, 80)
+            s.drag = pos
+            touched()
+            apply()
+        end))
+        Util.track(UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then s.drag = nil end
+        end))
+        Util.track(view.InputChanged:Connect(function(input)
+            if input.UserInputType ~= Enum.UserInputType.MouseWheel or input.Position.Z == 0 then return end
+            s.dist = math.clamp(s.dist * (0.88 ^ (input.Position.Z > 0 and 1 or -1)), s.min, s.max)
+            touched()
+            apply()
+        end))
+        Util.track(RunService.RenderStepped:Connect(function(dt)
+            if not s.model or not Util.menuOpen() then return end
+            local idle = info.AutoRotate and not s.drag and os.clock() - s.last >= 1.5 and handle.Element:IsShown()
+            local target = idle and 24 or 0
+            if target == 0 and s.spin == 0 then return end
+            s.spin = s.spin + (target - s.spin) * math.min(1, dt * 2.5)
+            if target == 0 and math.abs(s.spin) < 0.05 then
+                s.spin = 0
+                return
+            end
+            s.yaw = (s.yaw + s.spin * dt) % 360
+            apply()
+        end))
+        return adapter
+    end
+
+    -- the old Linoria Gallery (cases -> skins) on the library's Tiles: a case opens in place, a skin toggles selection
+    local function gallery(group, info, height)
+        local s = { items = info.Items or {}, query = "" }
+        local tiles
+        local function tile(item)
+            return { name = item.Name, sub = item.Subtitle, image = item.Image, color = item.Color, source = item,
+                on = item.Children == nil and not item.back and item.Id ~= nil and item.Id == s.value }
+        end
+        local function level()
+            local out = {}
+            if s.query ~= "" then
+                for _, case in ipairs(s.items) do
+                    for _, skin in ipairs(case.Children or {}) do
+                        if string.find(string.lower(tostring(skin.Name) .. " " .. tostring(skin.Id) .. " " .. tostring(case.Name)), s.query, 1, true) then out[#out + 1] = tile(skin) end
+                    end
+                end
+            elseif s.case then
+                out[1] = tile({ Name = "Back", Subtitle = "all cases", back = true })
+                for _, skin in ipairs(s.case.Children or {}) do out[#out + 1] = tile(skin) end
+            else
+                for _, item in ipairs(s.items) do out[#out + 1] = tile(item) end
+            end
+            return out
+        end
+        local function refresh()
+            if tiles then pcall(tiles.Refresh, tiles) end
+        end
+        if info.Search then
+            group:Input({ placeholder = info.Placeholder or "Search...", callback = function(value)
+                s.query = string.lower((string.gsub(tostring(value or ""), "^%s*(.-)%s*$", "%1")))
+                refresh()
+            end })
+        end
+        tiles = group:Tiles({ items = level, maxHeight = height, empty = info.EmptyText or "no items", click = function(entry)
+            local item = entry.source
+            if item.back then
+                s.case = nil
+            elseif item.Children then
+                s.case = item
+            else
+                local on = s.value ~= item.Id
+                s.value = on and item.Id or nil
+                if info.Callback then info.Callback(item, {}, on) end
+            end
+            refresh()
+        end })
+        if type(tiles) ~= "table" then return nil end
+        local adapter = { Tiles = tiles }
+        function adapter:SetItems(items)
+            s.items = type(items) == "table" and items or {}
+            local open = s.case
+            s.case = nil
+            for _, item in ipairs(s.items) do
+                if open and item.Children and item.Id == open.Id then s.case = item end
+            end
+            refresh()
+        end
+        function adapter:SetValue(value)
+            if s.value == value then return end
+            s.value = value
+            refresh()
+        end
+        return adapter
+    end
+
+    local function wrapElement(object, ctx)
+        local element = {}
+        function element:SetText(text)
+            pcall(function() object:SetText(text) end)
+        end
+        function element:Colorpicker(info)
+            local pick = { flag = info.Flag, default = info.Default or WHITE }
+            if type(info.Alpha) == "number" then pick.alpha = 1 - info.Alpha else pick.opaque = true end
+            if ctx and ctx.label then
+                pcall(function() object:Destroy() end)
+                pick.name, pick.depends = ctx.text, ctx.depends
+                object = ctx.group:Color(pick)
+                ctx.label = false
+            else
+                object:Color(pick)
+            end
+            return element
+        end
+        function element:Settings(name, width)
+            local popup = object:Settings({ title = name, width = width or 230 })
+            return wrapGroup(popup, function() end, nil)
+        end
+        function element:Keybind(info)
+            object:Keybind({
+                flag = info.Flag, default = keyOf(info.Default), mode = string.lower(info.Mode or "Toggle"),
+                sync = info.Sync == true, hud = info.Name,
+            })
+            return element
+        end
+        return element
+    end
+
+    function wrapGroup(group, bump, conds)
+        local wrapped = {}
+        local function opts(info, extra)
+            extra.name, extra.flag, extra.tip, extra.callback = info.Name, info.Flag, info.Tooltip, info.Callback
+            extra.depends = dependsOn(conds)
+            return extra
+        end
+
+        function wrapped:Toggle(info)
+            bump(SIZE.line)
+            return wrapElement(group:Toggle(opts(info, { default = info.Default == true })))
+        end
+        function wrapped:Slider(info)
+            bump(SIZE.slider)
+            local step = type(info.Decimals) == "number" and info.Decimals > 0 and info.Decimals or 1
+            group:Slider(opts(info, {
+                min = info.Min, max = info.Max, step = step, unit = info.Suffix,
+                default = math.clamp(info.Default or info.Min, info.Min, info.Max),
+            }))
+        end
+        function wrapped:Dropdown(info)
+            bump(SIZE.dropdown)
+            group:Dropdown(opts(info, { options = info.Items, default = info.Default, multi = info.Multi == true }))
+        end
+        function wrapped:Label(info)
+            bump(labelHeight(info.Name))
+            local extra = opts(info, {})
+            extra.flag, extra.callback = nil, nil
+            local object = group:Label(extra)
+            fitLabel(object)
+            return wrapElement(object, { label = true, text = info.Name, group = group, depends = extra.depends })
+        end
+        function wrapped:Button(info)
+            bump(SIZE.button)
+            group:Button(opts(info, {}))
+        end
+        function wrapped:Input(info)
+            bump(SIZE.input)
+            group:Input(opts(info, { default = info.Default or "", placeholder = info.Placeholder or "" }))
+        end
+        function wrapped:Viewport(info)
+            local ok, adapter = pcall(viewport, group, info)
+            if not ok then Util.note("ui-viewport", "3D preview:", adapter) end
+            if not (ok and adapter) then return nil end
+            bump(4 + (info.Height or 200) + 8)
+            return adapter
+        end
+        function wrapped:Gallery(info)
+            local height = math.max(120, (info.Height or 236) - (info.Search and SIZE.search or 0))
+            local ok, adapter = pcall(gallery, group, info, height)
+            if not ok then Util.note("ui-gallery", "case gallery:", adapter) end
+            if not (ok and adapter) then return nil end
+            bump((info.Search and SIZE.search or 0) + 4 + height + 8)
+            return adapter
+        end
+        function wrapped:Depends(list, build)
+            local merged = {}
+            for _, cond in ipairs(conds or {}) do merged[#merged + 1] = cond end
+            for _, cond in ipairs(list) do merged[#merged + 1] = cond end
+            local target = wrapGroup(group, bump, merged)
+            build(target)
+            return target
+        end
+        return wrapped
+    end
+
+    local function surface(page)
+        local load = { 0, 0 }
+        local function pick(column)
+            if load[1] ~= load[2] then return load[1] < load[2] and 1 or 2 end
+            return column == 3 and 2 or 1
+        end
+        local function bumper(side)
+            return function(height) load[side] = load[side] + height end
+        end
+        local state = {}
+        function state:Section(info)
+            local side = pick(info.Column)
+            load[side] = load[side] + SIZE.card
+            local card = page:Card({ name = info.Name, side = side == 1 and "left" or "right" })
+            return wrapGroup(card, bumper(side), nil)
+        end
+        function state:MultiSection(info)
+            local side = pick(info.Column)
+            load[side] = load[side] + SIZE.card + SIZE.section * #info.Sections
+            local card = page:Card({ name = info.Name, side = side == 1 and "left" or "right" })
+            local sections = {}
             for index, name in ipairs(info.Sections) do
-                local group = addBox(tab, 2, name, info.Icons and info.Icons[index])
-                if onBox then onBox(group.Outer) end
-                sections[index] = wrapGroup(group, state, 2)
+                sections[index] = wrapGroup(card:Section({ name = name, open = true }), bumper(side), nil)
             end
             return table.unpack(sections)
         end
-        local box
-        if column == 2 then box = tab:AddMiddleTabbox(info.Name) elseif column == 1 then box = tab:AddLeftTabbox(info.Name) else box = tab:AddRightTabbox(info.Name) end
-        if onBox then onBox(box.Outer) end
-        for index, name in ipairs(info.Sections) do
-            sections[index] = wrapGroup(box:AddTab(name), state, column)
-        end
-        return table.unpack(sections)
+        return state
     end
-    return state
-end
 
-local function wrapPage(tab, pageName)
-    local page = surface(tab)
-
-    function page:SubTabs(names)
-        local plain, icons = {}, {}
-        for index, entry in ipairs(names) do
-            if type(entry) == "table" then plain[index], icons[index] = entry[1], entry[2] else plain[index] = entry end
-        end
-        local subs = {}
-        if type(tab.AddSubTab) == "function" then
-            for index, name in ipairs(plain) do
-                local sub = tab:AddSubTab(name, icons[index])
-                subs[name] = surface(sub)
+    function UI.page(name, icon)
+        local tab = LibWindow:Tab({ name = name, icon = icon })
+        local wrapper = { tab = tab }
+        function wrapper:SubTabs(names)
+            local subs = {}
+            for _, entry in ipairs(names) do
+                local pageName = type(entry) == "table" and entry[1] or entry
+                subs[pageName] = surface(tab:Page({ name = pageName }))
             end
             return subs
         end
-        local viewFlag = "ui_view_" .. pageName
-        local boxes = {}
-        local function show(name)
-            for viewName, list in pairs(boxes) do
-                for _, frame in ipairs(list) do frame.Visible = viewName == name end
-            end
-        end
-        local baseSearch = Library.ApplySearch
-        if type(baseSearch) == "function" then
-            function Library:ApplySearch(...)
-                baseSearch(self, ...)
-                local option = Options[viewFlag]
-                show(option and option.Value or plain[1])
-            end
-        end
-        local selector = tab:AddLeftGroupbox(pageName .. " view", "list")
-        selector:AddDropdown(viewFlag, { Text = "Section", Values = plain, Default = plain[1], Callback = show })
-        for _, name in ipairs(plain) do
-            boxes[name] = {}
-            local sub = surface(tab, function(frame)
-                table.insert(boxes[name], frame)
-                local option = Options[viewFlag]
-                frame.Visible = (option and option.Value or plain[1]) == name
-            end)
-            sub.load[1] = 2
-            subs[name] = sub
-        end
-        return subs
+        return wrapper
     end
-    return page
-end
 
-function UI.page(name, icon)
-    return wrapPage(LibWindow:AddTab(name, tabIcon(icon)), name)
+    function UI.pageIn(parent, pageName)
+        local wrapper, inner = {}, nil
+        function wrapper:Section(info)
+            inner = inner or surface(parent.tab:Page({ name = pageName }))
+            return inner:Section(info)
+        end
+        return wrapper
+    end
 end
 
 print("[Aster] build " .. BUILD)
@@ -593,7 +876,8 @@ local Game = { ready = false, mods = {}, via = {}, missing = {}, frame = 0, acce
 local REQUIRED = { "ReplicationInterface", "CharacterInterface", "CameraInterface" }
 local OPTIONAL = { "PublicSettings", "NetworkClient", "HudCrosshairsInterface", "HudDamageInterface", "BulletInterface", "PlayerStatusEvents", "ContentInterface",
     "CharacterObject", "ActiveLoadoutUtils", "PlayerDataClientInterface", "PlayerDataUtils", "SkinCaseUtils", "FirearmObject", "MeleeObject", "GrenadeObject",
-    "HudScreenGui", "PlayerSettingsInterface", "WeaponUtils", "ContentUtils", "RoundSystemClientEvents" }
+    "HudScreenGui", "PlayerSettingsInterface", "WeaponUtils", "ContentUtils", "RoundSystemClientEvents", "CharacterConfig", "ActionBindInterface",
+    "HudScopeInterface", "ReplicationObject", "ThirdPersonObject" }
 
 function Game.load()
     Game.ready, Game.mods, Game.via, Game.missing = false, {}, {}, {}
@@ -630,9 +914,10 @@ function Game.load()
 
     local gaps = false
     for _, name in ipairs(REQUIRED) do if not Game.mods[name] then gaps = true end end
-    local scanNow = os.clock()
-    if gaps and Compat.getgc and scanNow - (Game.scanAt or -math.huge) >= 30 then
-        Game.scanAt = scanNow
+    -- full getgc rescans back off 30, 60, 120 ... 480 s; Reload core resets them
+    local scanNow, scanGap = os.clock(), Game.scanGap or 15
+    if gaps and Compat.getgc and scanNow - (Game.scanAt or -math.huge) >= scanGap then
+        Game.scanAt, Game.scanGap = scanNow, math.min(scanGap * 2, 480)
         pcall(function()
             for _, value in ipairs(Compat.getgc(true)) do
                 if type(value) == "table" then
@@ -674,12 +959,19 @@ function Game.camera()
     return Workspace.CurrentCamera
 end
 
-local PhantomCam = { api = nil, failed = false, retryAt = 0 }
-
 local Stretch = { base = nil, written = nil, eye = nil }
 
 local function sameFrame(a, b)
     return a.Position == b.Position and a.LookVector == b.LookVector and a.UpVector == b.UpVector and a.RightVector == b.RightVector
+end
+
+-- Third person: `eye` is the game's first-person frame, `written` the pulled-back frame we put on the camera this frame
+Game.tp = { eye = nil, written = nil, active = false, hidden = {}, scanAt = 0, buildAt = 0, scopeWas = false }
+
+function Game.tp.eyeFor(frame)
+    local tp = Game.tp
+    if tp.written and tp.eye and sameFrame(frame, tp.written) then return tp.eye end
+    return frame
 end
 
 function Stretch.cf(cam)
@@ -703,20 +995,15 @@ function Stretch.apply(cam)
         local sx, sy = math.clamp(flag("world_stretch_x", 0.75), 0.3, 1.27), math.clamp(flag("world_stretch_y", 1), 0.3, 1.2)
         if math.abs(sx - 1) < 1e-3 and math.abs(sy - 1) < 1e-3 then return end
         local base = cam.CFrame
-        local api = PhantomCam.api
-        local frame = api and api.GameCFrame()
         cam.CFrame = base * CFrame.new(0, 0, 0, sx, 0, 0, 0, sy, 0, 0, 0, 1)
         Stretch.base, Stretch.written = base, cam.CFrame
-        Stretch.eye = typeof(frame) == "CFrame" and frame or base
+        Stretch.eye = Game.tp.eyeFor(base)
     end)
 end
 
 function Game.eye(cam)
     if Stretch.eye then return Stretch.eye end
-    local api = PhantomCam.api
-    local frame = api and api.GameCFrame()
-    if typeof(frame) == "CFrame" then return frame end
-    return cam.CFrame
+    return Game.tp.eyeFor(cam.CFrame)
 end
 
 Game.mapSnap = setmetatable({}, { __mode = "k" })
@@ -942,17 +1229,62 @@ function Game.hookNetwork()
                 local _, player, position, part = ...
                 pcall(Game.onBulletHit, player, position, part)
             end
+            if method == "stab" and Game.tp.stab then pcall(Game.tp.stab) end
             return original(self, method, ...)
         end
     end)
 end
 
+-- Camera effects: the springs are analytic (assigning .p re-seeds them), so each one is swapped for a still stub for the
+-- duration of the game's step and swapped back; they keep integrating underneath and toggling off is seamless.
+function Game.hookCamera()
+    if Game.hooked.camera then return end
+    local object = Game.gameCamera()
+    local class = object and getmetatable(object)
+    if type(class) ~= "table" or type(rawget(class, "step")) ~= "function" then return end
+    local stubs = { sway = { p = 0 }, shake = { p = Vector3.zero }, tilt = { v = Vector3.zero } }
+    -- reused every frame; the camera step does not re-enter itself
+    local saved = {}
+    local function finish(ok, ...)
+        local self, character = saved.self, saved.character
+        self._swaySpring, self._suppressionSpring, self._damageSpring, self._accelSpring = saved[1], saved[2], saved[3], saved[4]
+        if character then character._speed = saved.speed end
+        saved.self, saved.character, saved[1], saved[2], saved[3], saved[4] = nil, nil, nil, nil, nil, nil
+        if not ok then error((...), 0) end
+        return ...
+    end
+    Game.hooked.camera = Util.hook(class, "step", function(original)
+        return function(self, ...)
+            local bob, sway, shake, tilt = flag("cam_nobob", false), flag("cam_noscopesway", false), flag("cam_noshake", false), flag("cam_notilt", false)
+            if not (bob or sway or shake or tilt) or type(self) ~= "table" then return original(self, ...) end
+            local character
+            local interface = bob and Game.mods.CharacterInterface
+            if type(interface) == "table" then
+                local ok, object = pcall(interface.getCharacterObject)
+                if ok and type(object) == "table" and type(object._speed) == "number" then character = object end
+            end
+            -- _speed also drives parkour, sprint and walk sway (CharacterObject), so it is put back right after the step
+            saved.self, saved.character, saved.speed = self, character, character and character._speed
+            saved[1], saved[2], saved[3], saved[4] = self._swaySpring, self._suppressionSpring, self._damageSpring, self._accelSpring
+            if character then character._speed = 0 end
+            if sway then self._swaySpring = stubs.sway end
+            if shake then self._suppressionSpring, self._damageSpring = stubs.shake, stubs.shake end
+            if tilt then self._accelSpring = stubs.tilt end
+            return finish(pcall(original, self, ...))
+        end
+    end)
+end
+
+-- before the core loads a missing hook only means "not yet"; called again whenever the core (re)loads
+function Game.checkNetwork()
+    if not Game.ready or Game.hooked.network or Util.warned.netclient then return end
+    Util.note("netclient", "NetworkClient send hook not installed: flaguser filter inactive, silent aim disabled")
+    pcall(function() UI.notify("NetworkClient not hooked - flaguser filter inactive, silent aim disabled", 6) end)
+end
+
 Game.load()
 Game.hookNetwork()
-if type(Game.mods.NetworkClient) ~= "table" then
-    Util.note("netclient", "NetworkClient not found: flaguser filter not installed")
-    pcall(function() Library:Notify("NetworkClient not loaded - flaguser filter inactive", 6) end)
-end
+Game.checkNetwork()
 
 local Entities = { list = {}, byPlayer = {}, frame = -1 }
 
@@ -1355,7 +1687,7 @@ function Icons.container()
     if Icons.gui and Icons.gui.Parent then return Icons.gui end
     if Compat.setidentity then pcall(Compat.setidentity, 7) end
     local parents = {}
-    pcall(function() parents[#parents + 1] = game:GetService("CoreGui") end)
+    pcall(function() parents[#parents + 1] = Compat.cloneref(game:GetService("CoreGui")) end)
     pcall(function() local hui = Compat.hui() if hui then parents[#parents + 1] = hui end end)
     for _, parent in ipairs(parents) do
         local gui
@@ -1635,6 +1967,22 @@ function Barrel.point(mode, center)
 end
 
 local ESP = { objects = {}, seen = {}, enemy = {}, team = {}, S = {}, chams = {}, lastPrint = 0 }
+
+function ESP.smoothHealth(o, target, now)
+    local shown, last = o.hpShown, o.hpAt
+    o.hpAt = now
+    -- New object, long gap (respawn, back on screen) or setting off: snap.
+    if not shown or not last or now - last > 0.5 or not flag("esp_hp_smooth", true) then
+        o.hpShown = target
+        return target
+    end
+    -- Damage drains quickly, healing fills slower, both frame-rate independent.
+    local rate = target < shown and 14 or 6
+    shown = shown + (target - shown) * (1 - math.exp(-(now - last) * rate))
+    if math.abs(shown - target) < 0.002 then shown = target end
+    o.hpShown = shown
+    return shown
+end
 local FONT_IDS = { Plex = 2, UI = 0, System = 1, Monospace = 3 }
 local STRIPS = 8
 local DARK = Color3.fromRGB(20, 20, 20)
@@ -1888,7 +2236,7 @@ function Chams.getContainer()
     if Chams.container and Chams.container.Parent then return Chams.container end
     Chams.identity()
     local parents = {}
-    pcall(function() parents[#parents + 1] = game:GetService("CoreGui") end)
+    pcall(function() parents[#parents + 1] = Compat.cloneref(game:GetService("CoreGui")) end)
     pcall(function() local hui = Compat.hui() if hui then parents[#parents + 1] = hui end end)
     for _, parent in ipairs(parents) do
         local gui
@@ -2710,7 +3058,7 @@ function ESP.draw(cam, o, rec, cfg, S, now, origin, visible, dist, viewport, cen
     end
 
     if cfg.hp or cfg.hpNum then
-        local frac = math.clamp(rec.health / math.max(rec.maxHealth, 1), 0, 1)
+        local frac = ESP.smoothHealth(o, math.clamp(rec.health / math.max(rec.maxHealth, 1), 0, 1), now)
         local left = S.hpSide == "Left"
         local barX = left and (x - 6) or (x + w + 3)
         local barH = math.max(1, math.floor(h * frac))
@@ -3160,8 +3508,8 @@ local function put(object, prop, value)
     want[object] = want[object] or {}
     want[object][prop] = value
 end
-local function on(name) return Toggles[name] and Toggles[name].Value end
-local function val(name) return Options[name] and Options[name].Value end
+local function on(name) return Flags[name] end
+local function val(name) return Flags[name] end
 
 local function assign(object, prop, value)
     if object[prop] ~= value then object[prop] = value end
@@ -3272,7 +3620,7 @@ function World.skyIds()
 end
 
 function World.notify(text)
-    pcall(function() Library:Notify(text, 6) end)
+    pcall(function() UI.notify(text, 6) end)
 end
 
 World.models, World.modelJobs = {}, {}
@@ -4377,6 +4725,7 @@ function World.apply(dt, now)
         assign(object, "Size", val("world_blur_size"))
     end)
     DynSky.post(now)
+    Util.guard("grade", World.Grade.step)
     for class, key in pairs(MODEL_FX) do
         local props = light and light[class]
         local object = effect(key, class, props ~= nil)
@@ -4387,6 +4736,350 @@ function World.apply(dt, now)
         end
     end
 end
+
+-- Colour grading (cc/grade.lua; HLSL strings generated from cc/*.hlsl by cc/embed.js, edit those and re-merge).
+World.Grade = { sent = {}, p = {}, shader = nil, shown = false, failed = nil, told = false, kick = { tint = WHITE, chroma = 0, edge = 0, at = -math.huge } }
+
+World.Grade.VERTEX = [==[
+// Full-screen triangle, verbatim from the Potassium Shader docs (Gaussian Blur example).
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VSOut main(uint id : SV_VertexID)
+{
+    VSOut o;
+    o.uv  = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+]==]
+
+World.Grade.PIXEL = [==[
+// Aster colour grade, one full-screen pass over the Potassium scene passthrough (t0/s0).
+// The backbuffer is display-referred 8-bit, so "filmic" here is a roll-off and S-curve, not HDR tonemapping.
+Texture2D    Scene  : register(t0);
+SamplerState Linear : register(s0);
+
+cbuffer Params : register(b0)
+{
+    float  time;
+    float2 resolution;
+    float2 mouse;
+};
+
+cbuffer User : register(b1)
+{
+    float  exposure;
+    float  contrast;
+    float  saturation;
+    float  vibrance;
+    float  temperature;
+    float  tint;
+    float  filmic;
+    float  intensity;
+    float3 lift;
+    float  vignette;
+    float3 gamma;
+    float  grain;
+    float3 gain;
+    float  sharpen;
+    float3 shadowTint;
+    float  splitShadow;
+    float3 highTint;
+    float  splitHigh;
+    float  chroma;
+    float  splitBalance;
+    // hit/kill pulse (Feedback.Pulse), folded in because a second shader would only see the ungraded frame
+    float3 pulseTint;
+    float  pulseChroma;
+    float  pulseEdge;
+};
+
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+float hash12(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
+{
+    float2 texel = 1.0 / max(resolution, 1.0);
+    float2 d = uv - 0.5;
+    // pulse split in px at the screen edge; part of the source so intensity does not fade it
+    float2 kick = d * 2.0 * pulseChroma * texel;
+    float3 source = Scene.SampleLevel(Linear, uv, 0).rgb;
+    [branch] if (pulseChroma > 0.0005)
+    {
+        source.r = Scene.SampleLevel(Linear, uv + kick, 0).r;
+        source.b = Scene.SampleLevel(Linear, uv - kick, 0).b;
+    }
+    float3 col = source;
+
+    [branch] if (chroma > 0.0005)
+    {
+        float2 shift = d * chroma * 0.012 + kick;
+        col.r = Scene.SampleLevel(Linear, uv + shift, 0).r;
+        col.b = Scene.SampleLevel(Linear, uv - shift, 0).b;
+    }
+
+    [branch] if (sharpen > 0.0005)
+    {
+        float3 blur = Scene.SampleLevel(Linear, uv + float2(texel.x, 0.0), 0).rgb
+                    + Scene.SampleLevel(Linear, uv - float2(texel.x, 0.0), 0).rgb
+                    + Scene.SampleLevel(Linear, uv + float2(0.0, texel.y), 0).rgb
+                    + Scene.SampleLevel(Linear, uv - float2(0.0, texel.y), 0).rgb;
+        // luma-only detail so sharpening never adds colour fringes; clamped against halos
+        float detail = dot(source - blur * 0.25, LUMA);
+        col += clamp(detail * sharpen * 2.0, -0.08, 0.08);
+    }
+
+    // exposure and white balance in linear light
+    float3 lin = pow(saturate(col), 2.2);
+    float ev = exp2(exposure);
+    lin *= ev;
+    float3 wb = float3(1.0 + 0.25 * temperature + 0.05 * tint, 1.0 - 0.15 * tint, 1.0 - 0.25 * temperature + 0.05 * tint);
+    lin *= wb / dot(wb, LUMA);
+    // extended Reinhard with white = exposure gain: identity at 0 EV, rolls highlights off instead of clipping above it
+    float white = max(ev, 1.0);
+    float3 rolled = lin * (1.0 + lin / (white * white)) / (1.0 + lin);
+    lin = lerp(lin, rolled, saturate(filmic));
+    col = pow(saturate(lin), 1.0 / 2.2);
+
+    // lift / gamma / gain
+    col = gain * col + lift * (1.0 - col);
+    col = pow(max(col, 0.0), 1.0 / max(gamma, 0.05));
+
+    col = (col - 0.46) * contrast + 0.46;
+    float3 curve = col * col * (3.0 - 2.0 * col);
+    col = lerp(col, curve, 0.35 * saturate(filmic) * step(0.0, col) * step(col, 1.0));
+
+    float lum = dot(col, LUMA);
+    float w = smoothstep(0.1, 0.9, lum + splitBalance);
+    float shadowW = (1.0 - w) * saturate(lum * 4.0);
+    float highW = w * saturate((1.0 - lum) * 4.0);
+    col += (shadowTint - dot(shadowTint, LUMA)) * splitShadow * shadowW;
+    col += (highTint - dot(highTint, LUMA)) * splitHigh * highW;
+
+    lum = dot(col, LUMA);
+    float spread = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
+    col = lerp(lum.xxx, col, saturation * (1.0 + vibrance * (1.0 - saturate(spread))));
+
+    float aspect = resolution.x / max(resolution.y, 1.0);
+    float2 centred = d * float2(aspect, 1.0);
+    col *= 1.0 - vignette * smoothstep(0.3, 1.1, length(centred));
+
+    // mono grain at 24 steps a second, strongest in the midtones
+    float frame = floor(frac(time * 0.375) * 64.0);
+    float noise = hash12(pos.xy + frame * float2(37.0, 17.0)) - 0.5;
+    lum = saturate(dot(col, LUMA));
+    col += noise * grain * 0.15 * (1.0 - abs(lum * 2.0 - 1.0) * 0.6);
+
+    col = lerp(source, col, saturate(intensity));
+    float rim = length(centred) * 2.0 / sqrt(aspect * aspect + 1.0);
+    col = lerp(col, pulseTint, saturate(smoothstep(0.45, 1.0, rim) * pulseEdge));
+    col += (hash12(pos.xy + 71.3) - 0.5) / 255.0;
+    return float4(saturate(col), 1.0);
+}
+]==]
+
+-- Neutral values; a preset only lists what it changes
+World.Grade.NEUTRAL = {
+    exposure = 0, contrast = 1, saturation = 1, vibrance = 0, temperature = 0, tint = 0, filmic = 0,
+    vignette = 0, grain = 0, sharpen = 0, chroma = 0,
+    lift = Vector3.new(0, 0, 0), gamma = Vector3.new(1, 1, 1), gain = Vector3.new(1, 1, 1),
+    shadowTint = WHITE, splitShadow = 0, highTint = WHITE, splitHigh = 0, splitBalance = 0,
+}
+
+World.Grade.ORDER = { "None", "Cinematic", "Vibrant", "Arctic", "Golden hour", "Noir", "Vintage", "Neon", "Clean" }
+World.Grade.PRESETS = {
+    None = {},
+    Cinematic = {
+        contrast = 1.1, saturation = 0.92, vibrance = 0.12, temperature = 0.03, filmic = 1,
+        lift = Vector3.new(0, 0.005, 0.012), gain = Vector3.new(1.02, 1, 0.97),
+        shadowTint = Color3.fromRGB(0, 140, 155), splitShadow = 0.22, highTint = Color3.fromRGB(255, 155, 75), splitHigh = 0.16, splitBalance = 0.05,
+        vignette = 0.28, grain = 0.035, sharpen = 0.1,
+    },
+    Vibrant = {
+        exposure = 0.05, contrast = 1.06, saturation = 1.12, vibrance = 0.35, filmic = 0.5,
+        vignette = 0.12, sharpen = 0.2,
+    },
+    Arctic = {
+        exposure = 0.08, contrast = 1.05, saturation = 0.85, temperature = -0.35, tint = -0.03, filmic = 0.6,
+        lift = Vector3.new(0, 0.01, 0.025),
+        shadowTint = Color3.fromRGB(40, 90, 190), splitShadow = 0.18, highTint = Color3.fromRGB(190, 230, 255), splitHigh = 0.1,
+        vignette = 0.2, sharpen = 0.1,
+    },
+    ["Golden hour"] = {
+        exposure = 0.05, contrast = 1.04, saturation = 1.05, vibrance = 0.15, temperature = 0.4, tint = 0.04, filmic = 0.8,
+        gain = Vector3.new(1.04, 1, 0.92),
+        shadowTint = Color3.fromRGB(115, 75, 155), splitShadow = 0.1, highTint = Color3.fromRGB(255, 190, 90), splitHigh = 0.25,
+        vignette = 0.25, grain = 0.02,
+    },
+    Noir = {
+        exposure = -0.05, contrast = 1.3, saturation = 0, vibrance = 0, filmic = 1,
+        gamma = Vector3.new(0.95, 0.95, 0.95),
+        vignette = 0.45, grain = 0.08, sharpen = 0.15,
+    },
+    Vintage = {
+        contrast = 0.92, saturation = 0.78, temperature = 0.18, filmic = 0.4,
+        lift = Vector3.new(0.06, 0.05, 0.04), gamma = Vector3.new(1.03, 1, 0.97), gain = Vector3.new(0.97, 0.95, 0.88),
+        shadowTint = Color3.fromRGB(75, 130, 115), splitShadow = 0.12, highTint = Color3.fromRGB(255, 205, 140), splitHigh = 0.15,
+        vignette = 0.35, grain = 0.12, chroma = 0.15,
+    },
+    Neon = {
+        contrast = 1.12, saturation = 1.15, vibrance = 0.4, temperature = -0.1, tint = 0.12, filmic = 0.7,
+        shadowTint = Color3.fromRGB(65, 25, 205), splitShadow = 0.3, highTint = Color3.fromRGB(25, 230, 255), splitHigh = 0.22,
+        vignette = 0.3, chroma = 0.35,
+    },
+    Clean = {
+        contrast = 1.03, saturation = 1.02, vibrance = 0.1, filmic = 0.3,
+        sharpen = 0.45,
+    },
+}
+
+function World.Grade.chroma(colour)
+    if typeof(colour) ~= "Color3" then return Vector3.new(0, 0, 0) end
+    local lum = colour.R * 0.2126 + colour.G * 0.7152 + colour.B * 0.0722
+    return Vector3.new(colour.R - lum, colour.G - lum, colour.B - lum)
+end
+
+function World.Grade.build()
+    local Grade = World.Grade
+    local base, p = Grade.PRESETS[val("world_grade_preset")] or Grade.PRESETS.None, Grade.p
+    for key, neutral in pairs(Grade.NEUTRAL) do
+        local value = base[key]
+        if value == nil then value = neutral end
+        p[key] = value
+    end
+    -- the sliders are offsets on top of the preset, so 0 always means "the preset as it is"
+    if on("world_grade_tone") == true then
+        p.exposure = p.exposure + (val("world_grade_exposure") or 0)
+        p.contrast = math.max(p.contrast + (val("world_grade_contrast") or 0), 0)
+        p.saturation = math.max(p.saturation + (val("world_grade_saturation") or 0), 0)
+        p.vibrance = math.clamp(p.vibrance + (val("world_grade_vibrance") or 0), -1, 1)
+        p.temperature = math.clamp(p.temperature + (val("world_grade_temperature") or 0), -1, 1)
+        p.tint = math.clamp(p.tint + (val("world_grade_tint") or 0), -1, 1)
+        p.filmic = math.clamp(p.filmic + (val("world_grade_filmic") or 0), 0, 1)
+    end
+    if on("world_grade_lens") == true then
+        p.vignette = math.clamp(p.vignette + (val("world_grade_vignette") or 0), 0, 1)
+        p.grain = math.clamp(p.grain + (val("world_grade_grain") or 0), 0, 1)
+        p.sharpen = math.clamp(p.sharpen + (val("world_grade_sharpen") or 0), 0, 1)
+        p.chroma = math.clamp(p.chroma + (val("world_grade_chroma") or 0), 0, 1)
+    end
+    if on("world_grade_lgg") == true then
+        local lift, gamma, gain = val("world_grade_lift") or 0, val("world_grade_gamma") or 1, val("world_grade_gain") or 1
+        p.lift = p.lift + Vector3.new(lift, lift, lift) + Grade.chroma(val("world_grade_lift_c")) * 0.1
+        p.gamma = p.gamma * gamma * (Vector3.new(1, 1, 1) + Grade.chroma(val("world_grade_gamma_c")) * 0.4)
+        p.gain = p.gain * gain * (Vector3.new(1, 1, 1) + Grade.chroma(val("world_grade_gain_c")) * 0.4)
+    end
+    if on("world_grade_split") == true then
+        p.shadowTint, p.splitShadow = val("world_grade_split_sc") or WHITE, val("world_grade_split_s") or 0
+        p.highTint, p.splitHigh = val("world_grade_split_hc") or WHITE, val("world_grade_split_h") or 0
+        p.splitBalance = val("world_grade_split_bal") or 0
+    end
+    p.intensity = math.clamp(val("world_grade_amount") or 1, 0, 1)
+    -- written by Feedback.Pulse.step each frame; a stale kick (pulse no longer stepped) counts as no pulse
+    local kick = Grade.kick
+    local live = os.clock() - kick.at < 0.25
+    p.pulseTint, p.pulseChroma, p.pulseEdge = kick.tint, live and kick.chroma or 0, live and kick.edge or 0
+    return p
+end
+
+function World.Grade.ensure()
+    local Grade = World.Grade
+    if Grade.shader then return Grade.shader end
+    if Grade.failed then return nil end
+    if Compat.id ~= "potassium" or not Draw.hasApi then
+        Grade.failed = Compat.name .. " has no HLSL shader support (Potassium only)"
+        return nil
+    end
+    local ok, shader = pcall(Drawing.new, "Shader")
+    if not ok or not shader then
+        Grade.failed = "Drawing.new(\"Shader\") failed: " .. tostring(shader)
+        return nil
+    end
+    local built, problem = pcall(function()
+        shader.Vertex = Grade.VERTEX
+        shader.Pixel = Grade.PIXEL
+        shader:Create()
+    end)
+    if not built then
+        pcall(function() shader:Remove() end)
+        Grade.failed = "the grading shader did not compile: " .. tostring(problem)
+        return nil
+    end
+    -- the docs' examples never set Visible; set it anyway in case Shader inherits Base's Visible = false
+    pcall(function() shader.Visible = true end)
+    -- lowest of the three scene shaders (grade 1, pulse 2, viewmodel 3); the docs do not say ZIndex orders shaders
+    pcall(function() shader.ZIndex = 1 end)
+    Grade.shader, Grade.shown, Grade.sent = shader, true, {}
+    return shader
+end
+
+function World.Grade.release()
+    local Grade = World.Grade
+    if not Grade.shader then return end
+    pcall(function() Grade.shader:Remove() end)
+    Grade.shader, Grade.shown, Grade.sent = nil, false, {}
+end
+
+function World.Grade.push(shader, p)
+    local sent = World.Grade.sent
+    for key, value in pairs(p) do
+        if sent[key] ~= value then
+            sent[key] = value
+            local ok, problem = pcall(shader.Set, shader, key, value)
+            -- docs say "vector" maps to 3 floats; Vector3 may not count, but a number array always does
+            if not ok and typeof(value) == "Vector3" then ok = pcall(shader.Set, shader, key, { value.X, value.Y, value.Z }) end
+            if not ok then Util.note("grade-set-" .. key, "colour grade uniform " .. key .. ":", problem) end
+        end
+    end
+end
+
+-- Roblox ColorCorrectionEffect can only do exposure, contrast, saturation and a darkening tint
+function World.Grade.approx(cc, p)
+    local k = p.intensity
+    assign(cc, "Brightness", (2 ^ p.exposure - 1) * 0.2 * k)
+    assign(cc, "Contrast", (p.contrast - 1 + 0.08 * p.filmic) * k)
+    assign(cc, "Saturation", (p.saturation * (1 + 0.5 * p.vibrance) - 1) * k)
+    local r = (1 + 0.25 * p.temperature + 0.05 * p.tint) * p.gain.X
+    local g = (1 - 0.15 * p.tint) * p.gain.Y
+    local b = (1 - 0.25 * p.temperature + 0.05 * p.tint) * p.gain.Z
+    local top = math.max(r, g, b, 1e-3)
+    assign(cc, "TintColor", Util.lerpColor(WHITE, Color3.new(r / top, g / top, b / top), k))
+end
+
+function World.Grade.step()
+    local Grade = World.Grade
+    if on("world_grade") ~= true then
+        Grade.release()
+        effect("grade", "ColorCorrectionEffect", false)
+        return
+    end
+    local shader = Grade.ensure()
+    local useCc = shader == nil and on("world_grade_fallback") ~= false
+    if not shader and not Grade.told then
+        Grade.told = true
+        Util.notify({ Title = "Colour grading", Text = tostring(Grade.failed) .. (useCc and "; using Roblox colour correction instead" or ""), Duration = 6 })
+    end
+    local cc = effect("grade", "ColorCorrectionEffect", useCc)
+    if not (shader or useCc) then return end
+    local p = Grade.build()
+    if shader then
+        local show = p.intensity > 0 and not (on("world_grade_menu") == true and Util.menuOpen())
+        if show ~= Grade.shown then
+            Grade.shown = show
+            pcall(function() shader.Visible = show end)
+        end
+        if show then Grade.push(shader, p) end
+    elseif cc then
+        World.Grade.approx(cc, p)
+    end
+end
+
+Util.onUnload(World.Grade.release)
 
 function World.dropWeather()
     local state = World.weather
@@ -4817,10 +5510,55 @@ function Tracers.presets()
     return Tracers.table
 end
 
-function Tracers.drop(record)
-    for _, beam in ipairs(record.beams) do pcall(function() beam:Destroy() end) end
-    for _, point in ipairs(record.points) do pcall(function() point:Destroy() end) end
+Tracers.pool = { Beam = {}, Attachment = {}, cap = 240 }
+
+function Tracers.take(class)
+    local list = Tracers.pool[class]
+    local object = list[#list]
+    if object then
+        list[#list] = nil
+        return object
+    end
+    object = Instance.new(class)
+    object.Name = Util.randomName()
+    return object
 end
+
+function Tracers.park(object)
+    local list = Tracers.pool[object.ClassName]
+    if list and #list < Tracers.pool.cap then
+        pcall(function()
+            if object.ClassName == "Beam" then object.Attachment0, object.Attachment1, object.Enabled = nil, nil, false end
+            object.Parent = nil
+        end)
+        list[#list + 1] = object
+    else
+        pcall(object.Destroy, object)
+    end
+end
+
+-- A pooled beam keeps whatever the last tracer gave it, so every property spawn relies on is reset here.
+function Tracers.resetBeam(beam)
+    beam.Enabled, beam.CurveSize0, beam.CurveSize1, beam.Segments = true, 0, 0, 1
+    beam.Texture, beam.TextureSpeed, beam.TextureLength = "", 1, 1
+    propSet(beam, "ZOffset", 0)
+    propSet(beam, "Brightness", 1)
+end
+
+function Tracers.drop(record)
+    for _, beam in ipairs(record.beams) do Tracers.park(beam) end
+    for _, point in ipairs(record.points) do Tracers.park(point) end
+    record.beams, record.points = {}, {}
+end
+
+Util.onUnload(function()
+    for _, class in ipairs({ "Beam", "Attachment" }) do
+        for _, object in ipairs(Tracers.pool[class]) do pcall(object.Destroy, object) end
+        Tracers.pool[class] = {}
+    end
+    -- Other unload hooks still drop records after this one; destroy those instead of pooling.
+    Tracers.pool.cap = 0
+end)
 
 function Tracers.measure(path)
     local cumulative, total = { 0 }, 0
@@ -4876,9 +5614,12 @@ function Tracers.spawn(path, color, hit, speed, mine)
     local fade = gradient and math.clamp(flag("trace_grad_fade", 0), 0, 1) or 0
     local glowColor = flag("trace_glow_color", Color3.fromRGB(255, 255, 255))
     local glowSame = flag("trace_glow_same", true)
+    local taper = math.clamp(flag("trace_taper", 0.6), 0, 1)
+    local travel = flag("trace_travel", true) and math.clamp(total / math.max(type(speed) == "number" and speed or 0, 300), 0.04, 0.6) or 0
 
     local function colorAt(t)
         if rainbow then return Color3.fromHSV((t * 0.8) % 1, 0.85, 1) end
+        if not gradient then return color end
         return Color3.new(start.R + (finish.R - start.R) * t, start.G + (finish.G - start.G) * t, start.B + (finish.B - start.B) * t)
     end
     local function colorRange(t0, t1)
@@ -4889,65 +5630,89 @@ function Tracers.spawn(path, color, hit, speed, mine)
         for step = 0, steps do keys[#keys + 1] = ColorSequenceKeypoint.new(step / steps, colorAt(t0 + (t1 - t0) * step / steps)) end
         return ColorSequence.new(keys)
     end
+    -- t = 0 is the muzzle, t = 1 the hit: thin and faint at the muzzle, full at the head.
+    local function widthAt(t) return 1 - taper * 0.75 * (1 - t) end
+    local function alphaAt(base, t) return base + (1 - base) * math.clamp(fade * t + taper * 0.55 * (1 - t), 0, 1) end
+    local function transparency(a0, a1)
+        if count > 1 then return NumberSequence.new(a0, a1) end
+        -- One straight segment: shape the ramp with a mid key so the tail falls off softly.
+        return NumberSequence.new({ NumberSequenceKeypoint.new(0, a0), NumberSequenceKeypoint.new(0.35, a0 + (a1 - a0) * 0.75), NumberSequenceKeypoint.new(1, a1) })
+    end
 
+    local ctx = { path = path, cumulative = cumulative, total = total, chord = path[#path] - path[1] }
+    if ctx.chord.Magnitude < 1e-6 then ctx.chord = Vector3.new(0, 0, -1) end
     local segment = total / count
-    local record = { beams = {}, points = {}, parts = {}, born = os.clock() }
+    local record = { beams = {}, points = {}, parts = {}, segs = {}, born = os.clock(), travel = travel, ctx = ctx }
     local ok = pcall(function()
-        for index, position in ipairs(nodes) do
-            local point = Instance.new("Attachment")
-            point.Name = Util.randomName()
-            point.Parent = terrain
-            local frame = CFrame.new(position)
-            if count > 1 then
-                local ahead = nodes[math.min(index + 1, #nodes)] - nodes[math.max(index - 1, 1)]
-                if ahead.Magnitude > 1e-4 then frame = CFrame.new(position, position + ahead) * CFrame.Angles(0, math.pi / 2, 0) end
-            end
-            point.WorldCFrame = frame
-            record.points[index] = point
+        local function point(position, ahead)
+            local attachment = Tracers.take("Attachment")
+            attachment.Parent = terrain
+            attachment.WorldCFrame = (count > 1 or travel > 0) and Tracers.frame(position, ahead) or CFrame.new(position)
+            record.points[#record.points + 1] = attachment
+            return attachment
         end
         local tiles = math.max(1, math.floor(segment / preset.TextureLength + 0.5))
         for index = 1, count do
             local t0, t1 = (index - 1) / count, index / count
-            local reach = (nodes[index + 1] - nodes[index]).Magnitude / 3
+            local ahead = nodes[index + 1] - nodes[index]
+            local base = point(nodes[index], ahead)
+            local tip = point(travel > 0 and nodes[index] or nodes[index + 1], ahead)
+            local reach = ahead.Magnitude / 3
+            local seg = { tip = tip, t0 = t0, t1 = t1, open = travel > 0, beams = {}, reach = reach }
             local function place(beam)
-                beam.Attachment0, beam.Attachment1 = record.points[index], record.points[index + 1]
+                beam.Attachment0, beam.Attachment1 = base, tip
                 if count > 1 then
-                    beam.CurveSize0, beam.CurveSize1 = reach, -reach
+                    beam.CurveSize0, beam.CurveSize1 = travel > 0 and 0 or reach, travel > 0 and 0 or -reach
                     beam.Segments = math.max(preset.Segments, 4)
                 end
                 beam.Parent = terrain
                 record.beams[#record.beams + 1] = beam
+                seg.beams[#seg.beams + 1] = beam
             end
-            local a0 = preset.Alpha + (1 - preset.Alpha) * fade * t0
-            local a1 = preset.Alpha + (1 - preset.Alpha) * fade * t1
+            local w0, w1 = widthAt(t0), widthAt(t1)
+            local a0, a1 = alphaAt(preset.Alpha, t0), alphaAt(preset.Alpha, t1)
             local sequence = colorRange(t0, t1)
             if layer then
-                local base = 0.9 - 0.06 * strength
-                local g0, g1 = base + (1 - base) * fade * t0, base + (1 - base) * fade * t1
-                local halo = Instance.new("Beam")
-                halo.Name = Util.randomName()
+                local g = 0.9 - 0.06 * strength
+                local g0, g1 = alphaAt(g, t0), alphaAt(g, t1)
+                local halo = Tracers.take("Beam")
+                Tracers.resetBeam(halo)
+                local spread = 1.5 + 0.15 * strength
                 halo.LightEmission, halo.LightInfluence, halo.FaceCamera = 1, 0, true
                 halo.Segments = preset.Segments
-                halo.Width0, halo.Width1 = preset.Width0 * scale * (1.5 + 0.15 * strength), preset.Width1 * scale * (1.5 + 0.15 * strength)
-                halo.Transparency = NumberSequence.new(g0, g1)
+                halo.Width0, halo.Width1 = preset.Width0 * scale * spread * w0, preset.Width1 * scale * spread * w1
+                halo.Transparency = transparency(g0, g1)
                 halo.Color = glowSame and sequence or ColorSequence.new(glowColor)
                 propSet(halo, "Brightness", preset.Brightness)
                 propSet(halo, "ZOffset", -0.05)
                 place(halo)
-                record.parts[#record.parts + 1] = { beam = halo, a0 = g0, a1 = g1 }
+                record.parts[#record.parts + 1] = { beam = halo, a0 = g0, a1 = g1, w0 = halo.Width0, w1 = halo.Width1, t = t0, mid = count == 1 }
+                -- Thin hot core so glow reads as light, not as a wider coloured stripe.
+                local core = Tracers.take("Beam")
+                Tracers.resetBeam(core)
+                core.LightEmission, core.LightInfluence, core.FaceCamera, core.Segments = 1, 0, true, preset.Segments
+                core.Width0, core.Width1 = preset.Width0 * scale * 0.3 * w0, preset.Width1 * scale * 0.3 * w1
+                core.Transparency = transparency(a0, a1)
+                core.Color = ColorSequence.new(Util.lerpColor(colorAt(t0), WHITE, 0.7), Util.lerpColor(colorAt(t1), WHITE, 0.7))
+                propSet(core, "Brightness", preset.Brightness * 2)
+                propSet(core, "ZOffset", 0.05)
+                place(core)
+                record.parts[#record.parts + 1] = { beam = core, a0 = a0, a1 = a1, w0 = core.Width0, w1 = core.Width1, t = t0, mid = count == 1 }
             end
-            local beam = Instance.new("Beam")
-            beam.Name = Util.randomName()
+            local beam = Tracers.take("Beam")
+            Tracers.resetBeam(beam)
             for prop, value in pairs(preset) do
-                if prop == "Width0" or prop == "Width1" then value = value * scale end
+                if prop == "Width0" then value = value * scale * w0 end
+                if prop == "Width1" then value = value * scale * w1 end
                 if prop == "Brightness" and glow then value = value * (1 + 0.2 * strength) end
                 if prop ~= "Alpha" and prop ~= "Transparency" then beam[prop] = value end
             end
             if count > 1 and not stretch then beam.TextureLength = segment / tiles end
-            beam.Transparency = NumberSequence.new(a0, a1)
+            beam.Transparency = transparency(a0, a1)
             beam.Color = sequence
             place(beam)
-            record.parts[#record.parts + 1] = { beam = beam, a0 = a0, a1 = a1 }
+            record.parts[#record.parts + 1] = { beam = beam, a0 = a0, a1 = a1, w0 = beam.Width0, w1 = beam.Width1, t = t0, mid = count == 1 }
+            record.segs[index] = seg
         end
     end)
     if not ok then
@@ -5130,18 +5895,50 @@ function Tracers.room(mine, now)
     return now - oldest.born >= (oldest.travel or 0) + 0.3
 end
 
+-- Moves each segment's tip along the real path so the tracer is drawn out at bullet speed.
+function Tracers.advance(record, age)
+    local u, open = math.clamp(age / record.travel, 0, 1), false
+    for _, seg in ipairs(record.segs) do
+        if seg.open and u > seg.t0 then
+            local position, direction = Tracers.at(record.ctx, math.min(u, seg.t1))
+            seg.tip.WorldCFrame = Tracers.frame(position, direction)
+            seg.open = u < seg.t1
+            if #record.segs > 1 then
+                local k = math.clamp((u - seg.t0) / (seg.t1 - seg.t0), 0, 1)
+                for _, beam in ipairs(seg.beams) do beam.CurveSize0, beam.CurveSize1 = seg.reach * k, -seg.reach * k end
+            end
+        end
+        open = open or seg.open
+    end
+    if not open then record.travel = 0 end
+end
+
 function Tracers.step(now)
     local life = flag("trace_time", 4)
+    local length = math.clamp(flag("trace_fade_time", 0.6), 0.1, 2)
     for index = #Tracers.list, 1, -1 do
         local record = Tracers.list[index]
         local age = now - record.born
-        if age >= life + Tracers.fade then
+        if age >= life + length then
             Tracers.drop(record)
             table.remove(Tracers.list, index)
-        elseif age > life then
-            local k = (age - life) / Tracers.fade
-            for _, part in ipairs(record.parts) do
-                propSet(part.beam, "Transparency", NumberSequence.new(part.a0 + (1 - part.a0) * k, part.a1 + (1 - part.a1) * k))
+        else
+            if record.travel > 0 then Tracers.advance(record, age) end
+            if age > life then
+                -- The muzzle end dissolves first and the fade runs toward the hit point.
+                for _, part in ipairs(record.parts) do
+                    local k = math.clamp((age - life - part.t * 0.35 * length) / (0.65 * length), 0, 1)
+                    local e = Util.ease.inOutSine(k)
+                    local shrink = 1 - 0.7 * e
+                    local beam = part.beam
+                    local a0, a1 = part.a0 + (1 - part.a0) * e, part.a1 + (1 - part.a1) * e
+                    if part.mid then
+                        beam.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, a0), NumberSequenceKeypoint.new(0.35, a0 + (a1 - a0) * 0.75), NumberSequenceKeypoint.new(1, a1) })
+                    else
+                        beam.Transparency = NumberSequence.new(a0, a1)
+                    end
+                    beam.Width0, beam.Width1 = part.w0 * shrink, part.w1 * shrink
+                end
             end
         end
     end
@@ -5982,48 +6779,6 @@ function Impacts.spray(spread, props)
     return props
 end
 
-Impacts.build["Spark burst"] = function(rec, ctx)
-    local s = ctx.size
-    Impacts.emit(rec, ctx, 1, { Lifetime = NumberRange.new(0.08, 0.12), Speed = NumberRange.new(0, 0), Size = Tracers.curve(0, 1.6 * s, 1, 0), Color = ColorSequence.new(WHITE, ctx.color) })
-    Impacts.emit(rec, ctx, 24, Impacts.spray(70, {
-        Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.2, 0.55), Speed = NumberRange.new(10 * s, 26 * s), Drag = 2,
-        Acceleration = Vector3.new(0, -50, 0), Size = Tracers.curve(0, 0.14 * s, 1, 0), Color = ColorSequence.new(WHITE, ctx.color),
-    }))
-    return 0.6
-end
-
-Impacts.build["Dust puff"] = function(rec, ctx)
-    local s = ctx.size
-    local tint = Util.lerpColor(ctx.color, Color3.fromRGB(170, 160, 145), 0.65)
-    Impacts.emit(rec, ctx, 8, Impacts.spray(60, {
-        Texture = SMOKE, LightEmission = 0, LightInfluence = 1, Lifetime = NumberRange.new(0.8, 1.6), Speed = NumberRange.new(2 * s, 5 * s), Drag = 3,
-        RotSpeed = NumberRange.new(-40, 40), Acceleration = Vector3.new(0, 0.6, 0), Size = Tracers.curve(0, 0.5 * s, 1, 2.6 * s),
-        Transparency = Tracers.curve(0, math.max(0.45, ctx.alpha), 1, 1), Color = ColorSequence.new(tint),
-    }))
-    Impacts.emit(rec, ctx, 12, Impacts.spray(80, {
-        Texture = Impacts.dust, LightEmission = 0.3, LightInfluence = 0.7, Lifetime = NumberRange.new(0.6, 1.2), Speed = NumberRange.new(3 * s, 8 * s), Drag = 2,
-        Acceleration = Vector3.new(0, -12, 0), Size = Tracers.curve(0, 0.12 * s, 1, 0.04 * s), Color = ColorSequence.new(tint, ctx.color),
-    }))
-    return 1.6
-end
-
-Impacts.build["Glow ring"] = function(rec, ctx)
-    local s, alpha = ctx.size, math.max(ctx.alpha, 0.05)
-    local soft = math.max(ctx.alpha, 0.55)
-    local ring = Impacts.disc(rec, 0.2 * s, ctx.color, alpha, 0.16 * s, 0.03)
-    local core = Impacts.disc(rec, 0.5 * s, Util.lerpColor(ctx.color, WHITE, 0.5), soft, nil, 0.02)
-    rec.ticks[#rec.ticks + 1] = function(age)
-        local k = math.clamp(age / ctx.life, 0, 1)
-        local radius = (0.2 + 2.2 * (1 - (1 - k) ^ 3)) * s
-        ring.Radius = radius
-        propSet(ring, "InnerRadius", radius * 0.8)
-        ring.Transparency, core.Transparency = alpha + (1 - alpha) * k, soft + (1 - soft) * math.min(k * 2, 1)
-        return k >= 1
-    end
-    Impacts.emit(rec, ctx, 1, { Texture = Impacts.flare, Lifetime = NumberRange.new(0.2, 0.3), Speed = NumberRange.new(0, 0), Size = Tracers.curve(0, 1.4 * s, 1, 0), Transparency = Tracers.curve(0, 0.3, 1, 1), Color = ColorSequence.new(ctx.color) })
-    return ctx.life
-end
-
 Impacts.build["Neon crater"] = function(rec, ctx)
     local s, a = ctx.size, ctx.alpha
     local pitAlpha, glowAlpha = math.max(a, 0.1), math.max(a, 0.7)
@@ -6426,6 +7181,94 @@ Impacts.build["Neon splash"] = function(rec, ctx)
         Size = Tracers.curve(0, 0.16 * s, 1, 0.05 * s), Color = ColorSequence.new(Util.lerpColor(ctx.color, WHITE, 0.4), ctx.color),
     }))
     return ctx.life
+end
+
+-- Flat on the surface: VelocityPerpendicular particles with a tiny speed along the hit normal.
+function Impacts.flat(props)
+    props.EmissionDirection, props.SpreadAngle = Enum.NormalId.Top, Vector2.new(0, 0)
+    props.Orientation, props.Speed, props.LockedToPart = Enum.ParticleOrientation.VelocityPerpendicular, NumberRange.new(0.01, 0.01), true
+    return props
+end
+
+-- Short flash light, capped so a spray of shots never stacks dozens of PointLights.
+Impacts.lights = {}
+
+function Impacts.flash(rec, color, brightness, range, length)
+    local now, live = os.clock(), 0
+    for index = #Impacts.lights, 1, -1 do
+        if Impacts.lights[index] > now then live = live + 1 else table.remove(Impacts.lights, index) end
+    end
+    if live >= 6 then return end
+    Impacts.lights[#Impacts.lights + 1] = now + length
+    local light = Tracers.make(rec, "PointLight", { Color = color, Brightness = brightness, Range = range, Shadows = false })
+    rec.ticks[#rec.ticks + 1] = function(age)
+        local k = math.clamp(age / length, 0, 1)
+        light.Brightness = brightness * (1 - Util.ease.outCubic(k))
+        return k >= 1
+    end
+end
+
+Impacts.build["Spark burst"] = function(rec, ctx)
+    local s = ctx.size
+    local hot = Util.lerpColor(ctx.color, WHITE, 0.5)
+    Impacts.emit(rec, ctx, 1, { Texture = Impacts.flare, Lifetime = NumberRange.new(0.08, 0.1), Speed = NumberRange.new(0, 0), Size = Tracers.curve(0, 0.8 * s, 0.2, 2 * s, 1, 0), Transparency = Tracers.curve(0, 0, 1, 1), Color = ColorSequence.new(WHITE, ctx.color) })
+    Impacts.emit(rec, ctx, 1, Impacts.flat({
+        Texture = Impacts.ring, Lifetime = NumberRange.new(0.22, 0.26), Size = Tracers.curve(0, 0.2 * s, 0.4, 1.3 * s, 1, 1.6 * s),
+        Transparency = Tracers.curve(0, math.max(0.15, ctx.alpha), 1, 1), Color = ColorSequence.new(hot, ctx.color),
+    }))
+    Impacts.emit(rec, ctx, 22, Impacts.spray(65, {
+        Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.18, 0.5), Speed = NumberRange.new(12 * s, 30 * s), Drag = 4,
+        Acceleration = Vector3.new(0, -45, 0), Size = Tracers.curve(0, 0.13 * s, 0.3, 0.1 * s, 1, 0), Transparency = Tracers.curve(0, 0, 0.7, 0.15, 1, 1),
+        Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, WHITE), ColorSequenceKeypoint.new(0.3, hot), ColorSequenceKeypoint.new(1, ctx.color) }),
+    }))
+    Impacts.emit(rec, ctx, 6, Impacts.spray(50, {
+        Lifetime = NumberRange.new(0.5, 0.9), Speed = NumberRange.new(2 * s, 5 * s), Drag = 2, Acceleration = Vector3.new(0, -8, 0),
+        Size = Tracers.curve(0, 0.07 * s, 1, 0), Transparency = Tracers.curve(0, 0.15, 1, 1), Color = ColorSequence.new(hot, ctx.color),
+    }))
+    Impacts.flash(rec, ctx.color, 2.5, 6 * s, 0.15)
+    return 0.9
+end
+
+-- Soft textured rings lying on the surface, two staggered waves and a short glow,
+-- replacing the hard-edged cylinder discs.
+Impacts.build["Glow ring"] = function(rec, ctx)
+    local s, a = ctx.size, math.max(ctx.alpha, 0.05)
+    local span = math.clamp(ctx.life, 0.3, 2)
+    local wave = Impacts.emit(rec, ctx, 1, Impacts.flat({
+        Texture = Impacts.ring, Lifetime = NumberRange.new(span * 0.6, span * 0.6), Size = Tracers.curve(0, 0.3 * s, 0.35, 2 * s, 1, 2.6 * s),
+        Transparency = Tracers.curve(0, a, 0.5, a + (1 - a) * 0.35, 1, 1), Color = ColorSequence.new(Util.lerpColor(ctx.color, WHITE, 0.35), ctx.color),
+    }))
+    local second = false
+    rec.ticks[#rec.ticks + 1] = function(age)
+        if not second and age >= span * 0.12 then
+            second = true
+            Tracers.burst(wave, 1)
+        end
+        return second
+    end
+    Impacts.emit(rec, ctx, 1, Impacts.flat({
+        Texture = Impacts.flare, Lifetime = NumberRange.new(span * 0.5, span * 0.5), Size = Tracers.curve(0, 1.6 * s, 0.3, 1.2 * s, 1, 0.4 * s),
+        Transparency = Tracers.curve(0, math.max(a, 0.35), 1, 1), Color = ColorSequence.new(ctx.color),
+    }))
+    Impacts.emit(rec, ctx, 1, { Texture = Impacts.flare, Lifetime = NumberRange.new(0.12, 0.15), Speed = NumberRange.new(0, 0), Size = Tracers.curve(0, 1.4 * s, 1, 0), Transparency = Tracers.curve(0, 0.2, 1, 1), Color = ColorSequence.new(WHITE, ctx.color) })
+    Impacts.flash(rec, ctx.color, 1.5, 5 * s, 0.25)
+    return span
+end
+
+Impacts.build["Dust puff"] = function(rec, ctx)
+    local s = ctx.size
+    local tint = Util.lerpColor(ctx.color, Color3.fromRGB(170, 160, 145), 0.65)
+    local a = math.max(0.45, ctx.alpha)
+    Impacts.emit(rec, ctx, 7, Impacts.spray(55, {
+        Texture = SMOKE, LightEmission = 0, LightInfluence = 1, Lifetime = NumberRange.new(0.9, 1.7), Speed = NumberRange.new(2 * s, 5 * s), Drag = 4,
+        RotSpeed = NumberRange.new(-30, 30), Acceleration = Vector3.new(0, 0.8, 0), Size = Tracers.curve(0, 0.4 * s, 0.25, 1.7 * s, 1, 2.8 * s),
+        Transparency = Tracers.curve(0, 1, 0.08, a, 0.5, a + (1 - a) * 0.4, 1, 1), Color = ColorSequence.new(tint),
+    }))
+    Impacts.emit(rec, ctx, 12, Impacts.spray(80, {
+        Texture = Impacts.dust, LightEmission = 0.3, LightInfluence = 0.7, Lifetime = NumberRange.new(0.6, 1.2), Speed = NumberRange.new(3 * s, 9 * s), Drag = 2,
+        Acceleration = Vector3.new(0, -14, 0), Size = Tracers.curve(0, 0.12 * s, 1, 0.04 * s), Transparency = Tracers.curve(0, 0, 0.7, 0.2, 1, 1), Color = ColorSequence.new(tint, ctx.color),
+    }))
+    return 1.7
 end
 
 local Nades = { list = {}, known = {}, lines = {}, badges = {}, fade = setmetatable({}, { __mode = "k" }), hooked = false, scanAt = -math.huge, predAt = -math.huge }
@@ -7157,7 +8000,7 @@ end
 function Streak.container()
     if Compat.setidentity then pcall(Compat.setidentity, 7) end
     local parents = {}
-    pcall(function() parents[#parents + 1] = game:GetService("CoreGui") end)
+    pcall(function() parents[#parents + 1] = Compat.cloneref(game:GetService("CoreGui")) end)
     pcall(function() local hui = Compat.hui() if hui then parents[#parents + 1] = hui end end)
     for _, parent in ipairs(parents) do
         local gui
@@ -7391,6 +8234,175 @@ function Feedback.onKill(info)
     end
 end
 
+-- Screen pulse on hit / kill (shaders/pulse.lua; HLSL generated by shaders/embed.js). Rides in the grade pass while it is on.
+Feedback.Pulse = { shader = nil, failed = nil, told = false, sent = {}, shown = false, at = -math.huge, len = 0.4, peak = 0, tint = WHITE, chroma = 0 }
+
+Feedback.Pulse.VERTEX = [[
+// Fullscreen triangle over the shader's own rect, as in the Potassium blur example.
+// uv is 0..1 across the rect with (0,0) at the top left.
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+
+VSOut main(uint id : SV_VertexID)
+{
+    VSOut o;
+    o.uv  = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+]]
+
+Feedback.Pulse.PIXEL = [[
+// Screen pulse on hit / kill: radial chromatic split plus a tinted edge flash.
+// Full window (Size left unset), so uv 0..1 is the whole frame and `resolution` is its size.
+
+Texture2D    Scene  : register(t0);
+SamplerState Linear : register(s0);
+
+cbuffer Params : register(b0)
+{
+    float  time;
+    float2 resolution;
+    float2 mouse;
+};
+
+cbuffer User : register(b1)
+{
+    float3 tint;
+    float  amount;
+    float  chroma;
+    float  edge;
+};
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
+{
+    float2 d = uv - 0.5;
+    // chroma is the split in pixels at the screen edge
+    float2 k = d * 2.0 * chroma * amount / max(resolution, float2(1.0, 1.0));
+    float3 c;
+    c.r = Scene.SampleLevel(Linear, uv + k, 0).r;
+    c.g = Scene.SampleLevel(Linear, uv, 0).g;
+    c.b = Scene.SampleLevel(Linear, uv - k, 0).b;
+
+    float aspect = resolution.x / max(resolution.y, 1.0);
+    float r   = length(d * float2(aspect, 1.0)) * 2.0 / sqrt(aspect * aspect + 1.0);
+    float vig = smoothstep(0.45, 1.0, r) * edge * amount;
+    c = lerp(c, tint, saturate(vig));
+    return float4(c, 1.0);
+}
+]]
+
+function Feedback.Pulse.ensure()
+    local P = Feedback.Pulse
+    if P.shader then return P.shader end
+    if P.failed then return nil end
+    if Compat.id ~= "potassium" or not Draw.hasApi then
+        P.failed = Compat.name .. " has no HLSL shader support (Potassium only)"
+        return nil
+    end
+    local ok, shader = pcall(Drawing.new, "Shader")
+    if not ok or not shader then
+        P.failed = "Drawing.new(\"Shader\") failed: " .. tostring(shader)
+        return nil
+    end
+    local built, problem = pcall(function()
+        shader.Vertex = P.VERTEX
+        shader.Pixel = P.PIXEL
+        shader:Create()
+    end)
+    if not built then
+        pcall(function() shader:Remove() end)
+        P.failed = "the pulse shader did not compile: " .. tostring(problem)
+        return nil
+    end
+    pcall(function() shader.Visible = false end)
+    pcall(function() shader.ZIndex = 2 end)
+    P.shader, P.shown, P.sent = shader, false, {}
+    return shader
+end
+
+function Feedback.Pulse.release()
+    local P = Feedback.Pulse
+    if P.shader then pcall(function() P.shader:Remove() end) end
+    P.shader, P.shown, P.sent, P.at = nil, false, {}, -math.huge
+end
+
+function Feedback.Pulse.fire(kind)
+    local P = Feedback.Pulse
+    if on("fx_pulse_" .. kind) ~= true then return end
+    local strength = val("fx_pulse_" .. kind .. "_str") or 0.6
+    -- a hit never cuts a running kill pulse short
+    local now = os.clock()
+    local left = P.peak * math.max(1 - (now - P.at) / P.len, 0)
+    if strength < left then return end
+    P.at, P.peak = now, strength
+    P.len = math.max(val("fx_pulse_" .. kind .. "_time") or 0.4, 0.05)
+    P.tint = val("fx_pulse_" .. kind .. "_color") or WHITE
+    P.chroma = val("fx_pulse_" .. kind .. "_chroma") or 0
+end
+
+function Feedback.Pulse.put(key, value)
+    local P = Feedback.Pulse
+    if P.sent[key] == value then return end
+    P.sent[key] = value
+    local ok, problem = pcall(P.shader.Set, P.shader, key, value)
+    if not ok then Util.note("pulse-set-" .. key, "screen pulse uniform " .. key .. ":", problem) end
+end
+
+function Feedback.Pulse.step(now)
+    local P = Feedback.Pulse
+    local kick, grade = World.Grade.kick, World.Grade
+    if on("fx_pulse_kill") ~= true and on("fx_pulse_hit") ~= true then
+        kick.at = -math.huge
+        if P.shader then P.release() end
+        return
+    end
+    local t = (now - P.at) / P.len
+    local show = t >= 0 and t < 1
+    local amount = show and math.floor(P.peak * (1 - t) * (1 - t) * 200 + 0.5) / 200 or 0
+    -- Passthrough only sees the raw game frame, so a separate pulse shader would wipe the grade behind it:
+    -- while the grade is on screen, the pulse rides along in the grade pass instead
+    kick.at, kick.tint, kick.chroma, kick.edge = now, P.tint, P.chroma * amount, 0.6 * amount
+    if grade.shader and grade.shown then
+        if P.shown then
+            P.shown = false
+            pcall(function() P.shader.Visible = false end)
+        end
+        return
+    end
+    local shader = P.ensure()
+    if not shader then
+        if not P.told then
+            P.told = true
+            pcall(function() UI.notify("Screen pulse: " .. tostring(P.failed), 6) end)
+        end
+        return
+    end
+    if show then
+        P.put("amount", amount)
+        P.put("tint", P.tint)
+        P.put("chroma", P.chroma)
+        P.put("edge", 0.6)
+    end
+    if show ~= P.shown then
+        P.shown = show
+        pcall(function() shader.Visible = show end)
+    end
+end
+
+Util.hook(Feedback, "onHit", function(original)
+    return function(...)
+        Util.guard("pulse", Feedback.Pulse.fire, "hit")
+        return original(...)
+    end
+end)
+Util.hook(Feedback, "onOwnKill", function(original)
+    return function(...)
+        Util.guard("pulse", Feedback.Pulse.fire, "kill")
+        return original(...)
+    end
+end)
+Util.onUnload(Feedback.Pulse.release)
+
 Feedback.queue, Feedback.hits = {}, {}
 
 function Feedback.push(queue, cap, fn, capture, ...)
@@ -7493,8 +8505,8 @@ function Feedback.hook()
 end
 
 Feedback.marks, Feedback.slots, Feedback.cfg = {}, {}, {}
-Feedback.styles = { "Classic X", "Rotated plus", "Circle ring", "Diamond", "Brackets", "Dot" }
-Feedback.anims = { "None", "Expand", "Shrink", "Spin", "Pulse" }
+Feedback.styles = { "Classic X", "Tapered X", "Rotated plus", "Circle ring", "Diamond", "Brackets", "Dot" }
+Feedback.anims = { "None", "Expand", "Shrink", "Spin", "Pulse", "Punch" }
 Feedback.corners = { Vector2.new(-1, -1), Vector2.new(1, -1), Vector2.new(-1, 1), Vector2.new(1, 1) }
 Feedback.diagonals = { Vector2.new(-1, -1).Unit, Vector2.new(1, -1).Unit, Vector2.new(-1, 1).Unit, Vector2.new(1, 1).Unit }
 Feedback.axes = { Vector2.new(1, 0), Vector2.new(0, 1), Vector2.new(-1, 0), Vector2.new(0, -1) }
@@ -7524,7 +8536,7 @@ end
 function Feedback.slot(index)
     local slot = Feedback.slots[index]
     if slot then return slot end
-    slot = { lines = {}, edges = {}, all = {}, on = {}, live = false }
+    slot = { lines = {}, edges = {}, glows = {}, all = {}, on = {}, live = false }
     local function add(kind, props)
         props.Visible = false
         local drawing = Draw.new(kind, props)
@@ -7532,48 +8544,67 @@ function Feedback.slot(index)
         return drawing
     end
     for line = 1, 8 do
+        slot.glows[line] = add("Line", { Thickness = 5, ZIndex = 10 })
         slot.edges[line] = add("Line", { Thickness = 3, Color = BLACK, ZIndex = 11 })
         slot.lines[line] = add("Line", { Thickness = 1, ZIndex = 12 })
     end
-    slot.ringEdge = add("Circle", { Filled = false, NumSides = 32, Color = BLACK, ZIndex = 11 })
-    slot.ring = add("Circle", { Filled = false, NumSides = 32, ZIndex = 12 })
+    slot.ringGlow = add("Circle", { Filled = false, NumSides = 48, ZIndex = 10 })
+    slot.ringEdge = add("Circle", { Filled = false, NumSides = 48, Color = BLACK, ZIndex = 11 })
+    slot.ring = add("Circle", { Filled = false, NumSides = 48, ZIndex = 12 })
+    slot.halo = add("Circle", { Filled = false, NumSides = 48, ZIndex = 10 })
     slot.jaw = add("Square", { Filled = true, ZIndex = 12 })
-    slot.eyes = { add("Circle", { Filled = true, NumSides = 12, Color = BLACK, ZIndex = 13 }), add("Circle", { Filled = true, NumSides = 12, Color = BLACK, ZIndex = 13 }) }
+    slot.eyes = { add("Circle", { Filled = true, NumSides = 16, Color = BLACK, ZIndex = 13 }), add("Circle", { Filled = true, NumSides = 16, Color = BLACK, ZIndex = 13 }) }
     Feedback.slots[index] = slot
     return slot
 end
 
 function Feedback.drawMark(slot, at, mark, progress, cfg)
+    local ease = Util.ease
     local on, used = slot.on, 0
+    local age = progress * (cfg.lifeNow or cfg.duration)
     local scale, spin, gap = 1, 0, cfg.gap
-    if cfg.anim == "Expand" then
-        gap = gap + progress * 4
-    elseif cfg.anim == "Shrink" then
-        scale = 1 + 0.8 * (1 - progress) ^ 2
-    elseif cfg.anim == "Spin" then
-        spin = progress * math.pi
-    elseif cfg.anim == "Pulse" then
-        scale = 1 + 0.35 * math.sin(progress * math.pi * 3) ^ 2
+    local anim = cfg.anim
+    if anim == "Expand" then
+        gap = gap + 6 * ease.outCubic(progress)
+        scale = Util.punch(age, 0.18, 0.12)
+    elseif anim == "Shrink" then
+        scale = 1 + 0.7 * (1 - ease.outExpo(math.min(progress * 1.6, 1)))
+    elseif anim == "Spin" then
+        spin = ease.outCubic(progress) * math.pi / 2
+        scale = Util.punch(age, 0.18, 0.12)
+    elseif anim == "Pulse" then
+        scale = 1 + 0.28 * math.sin(math.min(progress * 3, 1) * math.pi) * (1 - progress)
+    elseif anim == "Punch" then
+        scale = Util.punch(age, 0.55, 0.22)
     end
     local killed = mark.kill and cfg.kill
-    if killed then scale = scale * cfg.killScale end
+    if killed then scale = scale * cfg.killScale * Util.punch(age, 0.35, 0.25) end
     local size, thick = cfg.size * scale, cfg.thick
     gap = gap * scale
     local color, opacity = cfg.color, cfg.opacity
     if killed then color, opacity = cfg.killColor, cfg.killOpacity elseif mark.head then color, opacity = cfg.headColor, cfg.headOpacity end
-    local alpha = (1 - progress) * opacity
+    -- Hot-white attack that settles into the marker colour.
+    color = Util.lerpColor(WHITE, color, math.clamp(age / 0.08, 0, 1))
+    local alpha = Util.envelope(progress, 0.03, 0.45) * opacity
+    local glowA, edgeA = cfg.glow and alpha * 0.22 or 0, alpha * 0.55
     local cos, sin = math.cos(spin), math.sin(spin)
-    local function seg(x0, y0, x1, y1)
+    local function seg(x0, y0, x1, y1, width)
         used = used + 1
+        width = width or thick
         local from = Vector2.new(at.X + x0 * cos - y0 * sin, at.Y + x0 * sin + y0 * cos)
         local to = Vector2.new(at.X + x1 * cos - y1 * sin, at.Y + x1 * sin + y1 * cos)
         local line = slot.lines[used]
-        line.From, line.To, line.Color, line.Thickness, line.Transparency = from, to, color, thick, alpha
+        line.From, line.To, line.Color, line.Thickness, line.Transparency = from, to, color, width, alpha
         on[line] = true
         if cfg.outline then
             local edge = slot.edges[used]
-            edge.From, edge.To, edge.Thickness, edge.Transparency = from, to, thick + 2, alpha
+            edge.From, edge.To, edge.Thickness, edge.Transparency = from, to, width + 2, edgeA
             on[edge] = true
+        end
+        if glowA > 0 then
+            local glow = slot.glows[used]
+            glow.From, glow.To, glow.Color, glow.Thickness, glow.Transparency = from, to, color, width + 5, glowA
+            on[glow] = true
         end
     end
     local function circle(centre, radius, filled)
@@ -7582,9 +8613,21 @@ function Feedback.drawMark(slot, at, mark, progress, cfg)
         on[ring] = true
         if cfg.outline then
             local edge = slot.ringEdge
-            edge.Position, edge.Radius, edge.Thickness, edge.Transparency = centre, filled and radius + 1 or radius, filled and 2 or thick + 2, alpha
+            edge.Position, edge.Radius, edge.Thickness, edge.Transparency = centre, filled and radius + 1 or radius, filled and 2 or thick + 2, edgeA
             on[edge] = true
         end
+        if glowA > 0 then
+            local glow = slot.ringGlow
+            glow.Position, glow.Radius, glow.Color, glow.Thickness, glow.Transparency = centre, radius + (filled and 2 or 0), color, thick + 5, glowA
+            on[glow] = true
+        end
+    end
+    if cfg.ring and (killed or mark.head) then
+        local k = ease.outCubic(math.min(progress * 1.4, 1))
+        local halo = slot.halo
+        halo.Position, halo.Radius, halo.Color = at, (gap + size) * (0.8 + 1.2 * k), color
+        halo.Thickness, halo.Transparency = math.max(1, (killed and 3 or 2) * (1 - k)), alpha * 0.8 * (1 - k)
+        on[halo] = true
     end
     local style = (mark.kill and cfg.skull) and "Skull" or cfg.style
     if style == "Skull" then
@@ -7613,6 +8656,13 @@ function Feedback.drawMark(slot, at, mark, progress, cfg)
             seg(corner.X * h, corner.Y * h, corner.X * (h - arm), corner.Y * h)
             seg(corner.X * h, corner.Y * h, corner.X * h, corner.Y * (h - arm))
         end
+    elseif style == "Tapered X" then
+        -- Drawing lines have no taper, so each arm is a thick inner half and a thinner outer half.
+        local mid = gap + size * 0.45
+        for _, direction in ipairs(Feedback.diagonals) do
+            seg(direction.X * gap, direction.Y * gap, direction.X * mid, direction.Y * mid, thick + 1)
+            seg(direction.X * mid, direction.Y * mid, direction.X * (gap + size), direction.Y * (gap + size), math.max(1, thick))
+        end
     else
         local reach = gap + size
         for _, direction in ipairs(style == "Rotated plus" and Feedback.axes or Feedback.diagonals) do
@@ -7629,6 +8679,7 @@ function Feedback.stepMarks(cam, center, now)
         cfg.duration = flag("hit_marker_time", 0.4)
         cfg.size, cfg.thick, cfg.gap = flag("hit_marker_size", 9), flag("hit_marker_thick", 1), flag("hit_marker_gap", 3)
         cfg.style, cfg.anim, cfg.outline = flag("hit_marker_style", "Classic X"), flag("hit_marker_anim", "Expand"), flag("hit_marker_outline", true)
+        cfg.glow, cfg.ring = flag("hit_marker_glow", true), flag("hit_marker_ring", true)
         cfg.color, cfg.opacity = flag("hit_marker_color", WHITE), Util.opacity("hit_marker_color")
         cfg.headColor, cfg.headOpacity = flag("hit_marker_head", WHITE), Util.opacity("hit_marker_head")
         cfg.kill, cfg.skull, cfg.killScale = flag("hit_marker_kill", false), flag("hit_marker_skull", false), flag("hit_marker_kill_size", 1.5)
@@ -7638,7 +8689,7 @@ function Feedback.stepMarks(cam, center, now)
             local mark = marks[index]
             local life = cfg.duration * ((mark.kill and (cfg.kill or cfg.skull)) and 1.5 or 1)
             local age = now - mark.at
-            if age >= 0 and age < life then
+            if age >= 0 and age < life and drawn < 6 then
                 local at, show = center, index == #marks
                 if world and mark.pos then
                     local point, front = Draw.project(cam, mark.pos)
@@ -7646,6 +8697,7 @@ function Feedback.stepMarks(cam, center, now)
                 end
                 if show then
                     drawn = drawn + 1
+                    cfg.lifeNow = life
                     Feedback.drawMark(Feedback.slot(drawn), at, mark, age / life, cfg)
                 end
             end
@@ -7662,13 +8714,22 @@ function Feedback.stepMarks(cam, center, now)
     end
 end
 
+-- Volt documents Text.OutlineOpacity, Potassium does not: probe once and remember.
+function Feedback.outlineFade(text, alpha)
+    if Feedback.outlineOpacity == false then return end
+    local ok = pcall(function() text.OutlineOpacity = alpha end)
+    if Feedback.outlineOpacity == nil then Feedback.outlineOpacity = ok end
+end
+
 function Feedback.step(cam, center, now)
     Feedback.stepMarks(cam, center, now)
+    local ease = Util.ease
     local life, rise, size = flag("dmg_time", 1.1), flag("dmg_rise", 60), flag("dmg_size", 16)
     local used = 0
     for index = #Feedback.numbers, 1, -1 do
         local number = Feedback.numbers[index]
-        local t = (now - number.born) / life
+        local age = now - number.born
+        local t = age / life
         if t >= 1 then
             table.remove(Feedback.numbers, index)
         else
@@ -7680,11 +8741,15 @@ function Feedback.step(cam, center, now)
                     text = Draw.text(16, 9)
                     Feedback.texts[used] = text
                 end
-                local ease = 1 - (1 - math.min(t * 1.6, 1)) ^ 3
+                local base = number.big and size * 1.4 or size
+                local lift = ease.outQuint(math.min(t * 1.4, 1))
+                local alpha = Util.envelope(t, 0.04, 0.35)
                 text.Text = number.text
-                text.Size = number.big and size * 1.5 or size
-                text.Position = Vector2.new(point.X + number.dx * ease, point.Y - rise * ease)
-                text.Color, text.Transparency, text.Visible = number.color, t > 0.6 and (1 - (t - 0.6) / 0.4) or 1, true
+                text.Size = math.floor(base * Util.punch(age, number.big and 0.7 or 0.45, 0.22) + 0.5)
+                text.Position = Vector2.new(point.X + number.dx * ease.outCubic(math.min(t * 1.2, 1)), point.Y - rise * lift)
+                text.Color = Util.lerpColor(WHITE, number.color, math.clamp(age / 0.12, 0, 1))
+                text.Transparency, text.Visible = alpha, true
+                Feedback.outlineFade(text, alpha * 0.85)
             end
         end
     end
@@ -7746,14 +8811,15 @@ function HitCham.wire(rec, slot, color, alpha)
 end
 
 function HitCham.curve(style, k)
+    local ease = Util.ease
     if style == "Pop" then
-        local eased = 1 - (1 - k) ^ 3
-        return eased, 1 + 0.3 * eased
+        -- Swells out with an overshoot, fade holds then drops.
+        return k ^ 1.6, 1 + 0.22 * ease.outBack(math.min(k * 2.5, 1))
     elseif style == "Pulse" then
         local wave = 0.5 - 0.5 * math.cos(k * math.pi * 6)
-        return k + (1 - k) * 0.65 * wave, 1 + 0.06 * wave
+        return k + (1 - k) * 0.55 * wave * (1 - k), 1 + 0.05 * wave * (1 - k)
     end
-    return k, 1
+    return ease.inOutSine(k), 1 + 0.04 * (1 - ease.outCubic(k))
 end
 
 function HitCham.paint(rec, fade, scale)
@@ -7868,6 +8934,8 @@ local HitFx = {
     legacy = { "Sparks", "Shards", "Glow burst", "Electric", "Hearts", "Smoke" },
 }
 
+if not table.find(HitFx.names, "Ripple") then table.insert(HitFx.names, (table.find(HitFx.names, "Shockring") or #HitFx.names) + 1, "Ripple") end
+
 function HitFx.emit(rec, ctx, count, props)
     local life = props.Lifetime
     if life then props.Lifetime = NumberRange.new(life.Min * ctx.time, life.Max * ctx.time) end
@@ -7887,15 +8955,6 @@ function HitFx.repeats(rec, ctx, emitter, count, times, every)
     end
 end
 
-HitFx.build.Sparks = function(rec, ctx)
-    local s = ctx.size
-    HitFx.emit(rec, ctx, 18, {
-        Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.2, 0.5), Speed = NumberRange.new(8 * s, 18 * s), Drag = 2,
-        Acceleration = Vector3.new(0, -40, 0), Size = Tracers.curve(0, 0.15 * s, 1, 0), Color = ColorSequence.new(WHITE, ctx.color),
-    })
-    return 0.6
-end
-
 HitFx.build.Shards = function(rec, ctx)
     local s = ctx.size
     HitFx.emit(rec, ctx, 10, {
@@ -7903,15 +8962,6 @@ HitFx.build.Shards = function(rec, ctx)
         RotSpeed = NumberRange.new(-300, 300), Size = Tracers.curve(0, 0.3 * s, 1, 0.1 * s), Color = ColorSequence.new(Util.lerpColor(ctx.color, WHITE, 0.4), ctx.color),
     })
     return 0.9
-end
-
-HitFx.build["Glow burst"] = function(rec, ctx)
-    local s = ctx.size
-    HitFx.emit(rec, ctx, 2, {
-        Texture = Impacts.flare, Lifetime = NumberRange.new(0.2, 0.35), Speed = NumberRange.new(0, 0),
-        Size = Tracers.curve(0, 0.5 * s, 0.3, 3 * s, 1, 0), Transparency = Tracers.curve(0, math.max(0.2, ctx.alpha), 1, 1), Color = ColorSequence.new(WHITE, ctx.color),
-    })
-    return 0.4
 end
 
 HitFx.build.Electric = function(rec, ctx)
@@ -7956,50 +9006,6 @@ HitFx.build["Blood mist"] = function(rec, ctx)
         Size = Tracers.curve(0, 0.12 * s, 1, 0.06 * s), Color = ColorSequence.new(blood),
     })
     return 1
-end
-
-HitFx.build["Crit star"] = function(rec, ctx)
-    local s = ctx.size
-    local gold = Util.lerpColor(ctx.color, Color3.fromRGB(255, 215, 80), 0.5)
-    for _, turn in ipairs({ 0, 45 }) do
-        HitFx.emit(rec, ctx, 1, {
-            Texture = Impacts.flare, Lifetime = NumberRange.new(0.3, 0.35), Speed = NumberRange.new(0, 0), Rotation = NumberRange.new(turn, turn), RotSpeed = NumberRange.new(180, 180),
-            Size = Tracers.curve(0, 0.4 * s, 0.25, 3.2 * s, 1, 0), Transparency = Tracers.curve(0, math.max(0.05, ctx.alpha), 1, 1), Color = ColorSequence.new(WHITE, gold),
-        })
-    end
-    HitFx.emit(rec, ctx, 8, {
-        Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.15, 0.3), Speed = NumberRange.new(14 * s, 22 * s), Drag = 5,
-        Size = Tracers.curve(0, 0.22 * s, 1, 0), Color = ColorSequence.new(WHITE, gold),
-    })
-    return 0.5
-end
-
-HitFx.build.Shockring = function(rec, ctx)
-    local s, a = ctx.size, ctx.alpha
-    local facing = CFrame.new()
-    local camera = ctx.camera and propGet(ctx.camera, "CFrame")
-    if typeof(camera) == "CFrame" and (camera.Position - ctx.pos).Magnitude > 1e-3 then facing = CFrame.new(Vector3.zero, camera.Position - ctx.pos) end
-    local rings = {}
-    for index = 1, 2 do
-        local ring = Impacts.adorn(rec, "CylinderHandleAdornment", {
-            Radius = 0.1, Height = 0.04, Color3 = index == 1 and ctx.color or Util.lerpColor(ctx.color, WHITE, 0.5), Transparency = 1, CFrame = facing, AlwaysOnTop = true, ZIndex = 2,
-        })
-        propSet(ring, "InnerRadius", 0.08)
-        rings[index] = ring
-    end
-    local span = 0.45 * ctx.time
-    rec.ticks[#rec.ticks + 1] = function(age)
-        for index, ring in ipairs(rings) do
-            local k = math.clamp((age - (index - 1) * span * 0.3) / span, 0, 1)
-            local radius = 0.1 + 2.2 * s * (1 - (1 - k) ^ 3)
-            ring.Radius = radius
-            propSet(ring, "InnerRadius", radius * 0.82)
-            ring.Transparency = (k <= 0 or k >= 1) and 1 or a + (1 - a) * k
-        end
-        return age >= span * 1.3
-    end
-    HitFx.emit(rec, ctx, 1, { Texture = Impacts.ring, Lifetime = NumberRange.new(0.3, 0.4), Speed = NumberRange.new(0, 0), Size = Tracers.curve(0, 0.3 * s, 1, 3 * s), Transparency = Tracers.curve(0, 0.2, 1, 1), Color = ColorSequence.new(ctx.color) })
-    return span * 1.3 + 0.1
 end
 
 HitFx.build["Pixel burst"] = function(rec, ctx)
@@ -8048,31 +9054,6 @@ HitFx.build["Confetti pop"] = function(rec, ctx)
     return 1.4
 end
 
-HitFx.build["Damage flash"] = function(rec, ctx)
-    local flashes = {}
-    for _, name in ipairs(CHAM_PARTS) do
-        local part = ctx.hash[name]
-        local frame = part and HitCham.frameOf(part)
-        if frame then
-            local size = HitCham.sizeOf(part, name)
-            local holder = Tracers.make(rec, "Part", Tracers.solid(frame, size))
-            local box = Impacts.adorn(rec, "BoxHandleAdornment", { Adornee = holder, Size = size + Vector3.new(0.05, 0.05, 0.05), Color3 = WHITE, Transparency = 0.1, AlwaysOnTop = true, ZIndex = 4 }, holder)
-            flashes[#flashes + 1] = { part = part, holder = holder, box = box }
-        end
-    end
-    local life = 0.25 * ctx.time
-    rec.ticks[#rec.ticks + 1] = function(age)
-        local k = math.clamp(age / life, 0, 1)
-        for _, flash in ipairs(flashes) do
-            local frame = HitCham.frameOf(flash.part)
-            if frame then flash.holder.CFrame = frame end
-            flash.box.Transparency = 0.1 + 0.9 * k
-        end
-        return k >= 1
-    end
-    return life
-end
-
 HitFx.build["Spark fountain"] = function(rec, ctx)
     local s = ctx.size
     local emitter = HitFx.emit(rec, ctx, 6, {
@@ -8082,6 +9063,123 @@ HitFx.build["Spark fountain"] = function(rec, ctx)
     })
     HitFx.repeats(rec, ctx, emitter, 6, 8, 0.05)
     return 1.2
+end
+
+HitFx.build.Sparks = function(rec, ctx)
+    local s = ctx.size
+    local hot = Util.lerpColor(ctx.color, WHITE, 0.55)
+    HitFx.emit(rec, ctx, 1, {
+        Texture = Impacts.flare, Lifetime = NumberRange.new(0.09, 0.12), Speed = NumberRange.new(0, 0),
+        Size = Tracers.curve(0, 0.6 * s, 0.25, 1.3 * s, 1, 0), Transparency = Tracers.curve(0, 0.1, 1, 1), Color = ColorSequence.new(WHITE, ctx.color),
+    })
+    HitFx.emit(rec, ctx, 16, {
+        Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.18, 0.42), Speed = NumberRange.new(10 * s, 22 * s), Drag = 5,
+        Acceleration = Vector3.new(0, -35, 0), Size = Tracers.curve(0, 0.12 * s, 0.2, 0.09 * s, 1, 0), Transparency = Tracers.curve(0, 0, 0.6, 0.1, 1, 1),
+        Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, WHITE), ColorSequenceKeypoint.new(0.35, hot), ColorSequenceKeypoint.new(1, ctx.color) }),
+    })
+    HitFx.emit(rec, ctx, 5, {
+        Lifetime = NumberRange.new(0.4, 0.7), Speed = NumberRange.new(2 * s, 5 * s), Drag = 3, Acceleration = Vector3.new(0, -6, 0),
+        Size = Tracers.curve(0, 0.08 * s, 1, 0), Transparency = Tracers.curve(0, 0.2, 1, 1), Color = ColorSequence.new(hot, ctx.color),
+    })
+    return 0.7
+end
+
+HitFx.build["Glow burst"] = function(rec, ctx)
+    local s = ctx.size
+    local a = math.max(0.15, ctx.alpha)
+    -- Fast white core over a slower, wider colour halo.
+    HitFx.emit(rec, ctx, 1, {
+        Texture = Impacts.flare, Lifetime = NumberRange.new(0.12, 0.14), Speed = NumberRange.new(0, 0),
+        Size = Tracers.curve(0, 0.4 * s, 0.2, 1.6 * s, 1, 0.2 * s), Transparency = Tracers.curve(0, 0, 1, 1), Color = ColorSequence.new(WHITE),
+    })
+    HitFx.emit(rec, ctx, 1, {
+        Texture = Impacts.flare, Lifetime = NumberRange.new(0.32, 0.38), Speed = NumberRange.new(0, 0), Rotation = NumberRange.new(0, 360),
+        Size = Tracers.curve(0, 0.8 * s, 0.15, 3 * s, 0.5, 3.4 * s, 1, 3.6 * s), Transparency = Tracers.curve(0, a, 0.3, a + 0.15, 1, 1),
+        Color = ColorSequence.new(Util.lerpColor(ctx.color, WHITE, 0.3), ctx.color),
+    })
+    return 0.45
+end
+
+HitFx.build["Crit star"] = function(rec, ctx)
+    local s = ctx.size
+    local gold = Util.lerpColor(ctx.color, Color3.fromRGB(255, 215, 80), 0.5)
+    for _, turn in ipairs({ 0, 45 }) do
+        HitFx.emit(rec, ctx, 1, {
+            Texture = Impacts.flare, Lifetime = NumberRange.new(0.34, 0.38), Speed = NumberRange.new(0, 0), Rotation = NumberRange.new(turn, turn), RotSpeed = NumberRange.new(120, 120),
+            Size = Tracers.curve(0, 0.3 * s, 0.12, 3.4 * s, 0.4, 2.6 * s, 1, 0), Transparency = Tracers.curve(0, math.max(0.05, ctx.alpha), 0.5, 0.3, 1, 1),
+            Color = ColorSequence.new(WHITE, gold),
+        })
+    end
+    HitFx.emit(rec, ctx, 10, {
+        Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.15, 0.32), Speed = NumberRange.new(16 * s, 26 * s), Drag = 6,
+        Size = Tracers.curve(0, 0.18 * s, 1, 0), Transparency = Tracers.curve(0, 0, 0.7, 0.2, 1, 1), Color = ColorSequence.new(WHITE, gold),
+    })
+    return 0.5
+end
+
+-- Camera-facing soft ring textures instead of hard-edged cylinder adornments.
+HitFx.build.Shockring = function(rec, ctx)
+    local s, a = ctx.size, math.max(0.05, ctx.alpha)
+    HitFx.emit(rec, ctx, 1, {
+        Texture = Impacts.ring, Lifetime = NumberRange.new(0.32, 0.36), Speed = NumberRange.new(0, 0), Rotation = NumberRange.new(0, 0),
+        Size = Tracers.curve(0, 0.3 * s, 0.25, 2.4 * s, 0.6, 3.3 * s, 1, 3.6 * s), Transparency = Tracers.curve(0, a, 0.4, a + 0.2, 1, 1), Color = ColorSequence.new(ctx.color),
+    })
+    HitFx.emit(rec, ctx, 1, {
+        Texture = Impacts.ring, Lifetime = NumberRange.new(0.22, 0.25), Speed = NumberRange.new(0, 0), Rotation = NumberRange.new(0, 0),
+        Size = Tracers.curve(0, 0.2 * s, 0.3, 1.5 * s, 1, 2 * s), Transparency = Tracers.curve(0, 0, 1, 1), Color = ColorSequence.new(Util.lerpColor(ctx.color, WHITE, 0.6)),
+    })
+    HitFx.emit(rec, ctx, 1, {
+        Texture = Impacts.flare, Lifetime = NumberRange.new(0.1, 0.12), Speed = NumberRange.new(0, 0),
+        Size = Tracers.curve(0, 0.6 * s, 1, 1.2 * s), Transparency = Tracers.curve(0, 0.2, 1, 1), Color = ColorSequence.new(WHITE, ctx.color),
+    })
+    return 0.45
+end
+
+HitFx.build.Ripple = function(rec, ctx)
+    local s, a = ctx.size, math.max(0.1, ctx.alpha)
+    local emitter = HitFx.emit(rec, ctx, 1, {
+        Texture = Impacts.ring, Lifetime = NumberRange.new(0.45, 0.5), Speed = NumberRange.new(0, 0), Rotation = NumberRange.new(0, 0),
+        Size = Tracers.curve(0, 0.2 * s, 0.5, 2.2 * s, 1, 2.8 * s), Transparency = Tracers.curve(0, a, 0.5, a + 0.25, 1, 1),
+        Color = ColorSequence.new(Util.lerpColor(ctx.color, WHITE, 0.35), ctx.color),
+    })
+    HitFx.repeats(rec, ctx, emitter, 1, 3, 0.09)
+    HitFx.emit(rec, ctx, 1, {
+        Texture = Impacts.flare, Lifetime = NumberRange.new(0.25, 0.3), Speed = NumberRange.new(0, 0),
+        Size = Tracers.curve(0, 1.4 * s, 1, 0.3 * s), Transparency = Tracers.curve(0, 0.45, 1, 1), Color = ColorSequence.new(ctx.color),
+    })
+    return 0.75
+end
+
+-- Tinted, softly growing body flash instead of an opaque white box that snaps off.
+HitFx.build["Damage flash"] = function(rec, ctx)
+    local flashes = {}
+    local tint = Util.lerpColor(ctx.color, WHITE, 0.55)
+    for _, name in ipairs(CHAM_PARTS) do
+        local part = ctx.hash[name]
+        local frame = part and HitCham.frameOf(part)
+        if frame then
+            local size = HitCham.sizeOf(part, name)
+            local holder = Tracers.make(rec, "Part", Tracers.solid(frame, size))
+            local box = Impacts.adorn(rec, "BoxHandleAdornment", { Adornee = holder, Size = size, Color3 = tint, Transparency = 0.35, AlwaysOnTop = true, ZIndex = 4 }, holder)
+            flashes[#flashes + 1] = { part = part, holder = holder, box = box, size = size }
+        end
+    end
+    local life = 0.32 * ctx.time
+    rec.ticks[#rec.ticks + 1] = function(age)
+        local k = math.clamp(age / life, 0, 1)
+        local eased = Util.ease.outCubic(k)
+        local grow = 0.04 + 0.16 * eased
+        local color = Util.lerpColor(tint, ctx.color, eased)
+        for _, flash in ipairs(flashes) do
+            local frame = HitCham.frameOf(flash.part)
+            if frame then flash.holder.CFrame = frame end
+            flash.box.Size = flash.size + Vector3.new(grow, grow, grow)
+            flash.box.Color3 = color
+            flash.box.Transparency = 0.35 + 0.65 * Util.ease.inCubic(k)
+        end
+        return k >= 1
+    end
+    return life
 end
 
 function HitFx.onHit(player, position, partName)
@@ -8443,6 +9541,18 @@ function Silent.hook()
     end)
 end
 
+-- without the send hook the newbullets packet is not patched and flaguser reports go out unfiltered.
+-- Until the core has loaded the hook is only not ready yet (L.silent stays gated on it), so only a loaded core
+-- without the hook forces the toggle off; deferred, because the library fires Changed(true) after this callback.
+function Silent.requireHook(value)
+    if not value or Game.hooked.network or not Game.ready then return end
+    task.defer(function()
+        if Game.hooked.network or not Game.ready or flag("legit_silent", false) ~= true then return end
+        if Toggles.legit_silent then Toggles.legit_silent:SetValue(false) end
+        UI.notify("Silent aim needs the NetworkClient send hook (flaguser filter) and stays off; try Reload core", 6, "warn")
+    end)
+end
+
 Silent.ring = Draw.new("Circle", { Thickness = 1, NumSides = 64, Filled = false, Visible = false, ZIndex = 5 })
 Silent.ringFill = Draw.new("Circle", { NumSides = 64, Filled = true, Visible = false, ZIndex = 4 })
 
@@ -8501,7 +9611,7 @@ function Legit.read()
     L.predColor, L.predOutline = flag("legit_pred_color", Color3.fromRGB(255, 40, 40)), flag("legit_pred_outline", true)
     L.predAlpha, L.predOutlineColor, L.predOutlineAlpha = Util.opacity("legit_pred_color"), flag("legit_pred_outline_color", BLACK), Util.opacity("legit_pred_outline_color")
     L.predSize, L.predDrop = flag("legit_pred_size", 6), flag("legit_pred_drop", true)
-    L.silent, L.silentFov, L.silentChance = flag("legit_silent", false), flag("legit_silent_fov", 90), flag("legit_silent_chance", 100)
+    L.silent, L.silentFov, L.silentChance = flag("legit_silent", false) and Game.hooked.network == true, flag("legit_silent_fov", 90), flag("legit_silent_chance", 100)
     L.silentVisible = flag("legit_silent_visible", true)
     L.silentParts = Util.set("legit_silent_parts", { Head = true, Torso = true })
     L.silentChoice = flag("legit_silent_priority", "Closest")
@@ -9534,6 +10644,944 @@ Util.onUnload(function()
     end
 end)
 
+-- Viewmodel shader chams (shaders/viewmodel.lua; HLSL strings generated from shaders/hlsl by shaders/embed.js, edit those and re-merge).
+-- The weapon and arm models each get a Highlight in a flat key colour; a Potassium Shader over the viewmodel's screen rect
+-- reads the frame behind it (t0), finds the key pixels and repaints them per layer.
+Local.Shader = { shader = nil, failed = nil, told = false, sent = {}, rect = {}, lights = {}, home = nil, shown = false,
+    -- reused every frame: step() runs per frame while a layer is on
+    cfg = { gun = {}, arm = {} }, found = { gun = {}, arm = {} }, box = {}, anchors = {}, used = {} }
+
+Local.Shader.VERTEX = [[
+// Fullscreen triangle over the shader's own rect, as in the Potassium blur example.
+// uv is 0..1 across the rect with (0,0) at the top left.
+struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+
+VSOut main(uint id : SV_VertexID)
+{
+    VSOut o;
+    o.uv  = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+]]
+
+Local.Shader.PIXEL = [[
+// Viewmodel shader chams.
+// The weapon and the arms are filled by Highlights in two flat key colours. This pass finds
+// those keys in the scene copy (t0) and repaints them; every other pixel is passed through,
+// so the output is opaque and does not depend on the overlay's blend state.
+// Modes: 0 off, 1 Gradient, 2 Hologram, 3 Energy, 4 Rim glow, 5 Chromatic, 6 Bevel.
+
+#define RING   8
+#define RIM_PX 3.0
+
+Texture2D    Scene  : register(t0);
+SamplerState Linear : register(s0);
+
+cbuffer Params : register(b0)
+{
+    float  time;
+    float2 resolution;
+    float2 mouse;
+};
+
+cbuffer User : register(b1)
+{
+    float3 gunKey;
+    float  tolerance;
+    float3 armKey;
+    float  gunSpeed;
+    float2 rectMin;
+    float2 rectSize;
+    float3 gunA;
+    int    gunMode;
+    float3 gunB;
+    float  gunShade;
+    float2 gunAnchor;
+    float  gunGlow;
+    float  armSpeed;
+    float3 armA;
+    int    armMode;
+    float3 armB;
+    float  armShade;
+    float2 armAnchor;
+    float  armGlow;
+};
+
+static const float2 DIRS[RING] =
+{
+    float2( 1.0,     0.0), float2( 0.7071,  0.7071), float2(0.0,  1.0), float2(-0.7071,  0.7071),
+    float2(-1.0,     0.0), float2(-0.7071, -0.7071), float2(0.0, -1.0), float2( 0.7071, -0.7071)
+};
+
+float keyed(float3 c, float3 key)
+{
+    float3 d = abs(c - key);
+    return 1.0 - smoothstep(tolerance * 0.5, tolerance, max(d.r, max(d.g, d.b)));
+}
+
+float2 masksAt(float2 uv)
+{
+    float3 c = Scene.SampleLevel(Linear, uv, 0).rgb;
+    return float2(gunMode > 0 ? keyed(c, gunKey) : 0.0, armMode > 0 ? keyed(c, armKey) : 0.0);
+}
+
+float hash21(float2 p)
+{
+    p = frac(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return frac(p.x * p.y);
+}
+
+float vnoise(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float fbm(float2 p)
+{
+    float sum = 0.0;
+    float amp = 0.5;
+    [unroll]
+    for (int i = 0; i < 4; i++)
+    {
+        sum += amp * vnoise(p);
+        p = p * 2.03 + 17.1;
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+// s: screen px, p: px relative to the layer's projected origin (patterns follow the gun),
+// edge: 0 deep inside the silhouette, about 0.5 on its border, n: pseudo-normal.
+float3 styleColor(int mode, float3 a, float3 b, float t, float2 s, float2 p, float edge, float3 n, float shade)
+{
+    float3 c = a;
+    if (mode == 1)
+    {
+        c = lerp(a, b, 0.5 + 0.5 * sin(dot(p, float2(0.009, 0.006)) - t * 2.0));
+    }
+    else if (mode == 2)
+    {
+        float scan  = 0.6 + 0.4 * step(0.5, frac(s.y * 0.25));
+        float band  = pow(max(0.0, sin(s.y * 0.01 - t * 3.0)), 24.0);
+        float flick = 0.88 + 0.12 * hash21(float2(floor(t * 15.0), 3.1));
+        c = lerp(a, b, saturate(edge * 2.0)) * scan * flick + b * band * 0.8;
+    }
+    else if (mode == 3)
+    {
+        float2 q  = p * 0.012;
+        float  n1 = fbm(q + float2(t * 0.35, -t * 0.25));
+        float  n2 = fbm(q * 1.7 + n1 * 1.5 - float2(t * 0.2, 0.0));
+        float  vein = pow(saturate(1.0 - abs(n2 * 2.0 - 1.0) * 3.0), 3.0);
+        c = a * (0.25 + 0.5 * n1) + b * vein * 1.5;
+    }
+    else if (mode == 4)
+    {
+        float rim = pow(saturate(edge * 2.0), 1.5);
+        c = lerp(a * 0.2, b * (1.2 + 0.25 * sin(t * 3.0)), rim);
+    }
+    else if (mode == 5)
+    {
+        c = lerp(a, b, 0.5 + 0.5 * sin(p.x * 0.01 - t * 2.0));
+    }
+    else if (mode == 6)
+    {
+        shade = 1.0;
+    }
+
+    float3 L    = normalize(float3(-0.45, -0.6, 0.65));
+    float  lit  = 0.45 + 0.75 * saturate(dot(n, L));
+    float  spec = pow(saturate(reflect(-L, n).z), 24.0);
+    return lerp(c, c * lit + b * spec * 0.6, shade);
+}
+
+// Soft halo outside the silhouette: share of keyed pixels on two rings of the glow radius.
+float haloAt(float2 uv, float2 px, float radius, int layer)
+{
+    float sum = 0.0;
+    [unroll]
+    for (int i = 0; i < RING; i++)
+    {
+        float2 far  = masksAt(uv + DIRS[i] * radius * px);
+        float2 near = masksAt(uv + DIRS[i] * radius * 0.5 * px);
+        sum += (layer == 0 ? far.x : far.y) * 0.4 + (layer == 0 ? near.x : near.y) * 0.6;
+    }
+    return pow(saturate(sum / RING), 0.7);
+}
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
+{
+    float3 scene = Scene.SampleLevel(Linear, uv, 0).rgb;
+    float2 px = 1.0 / max(rectSize, float2(1.0, 1.0));
+    float2 s  = rectMin + uv * rectSize;
+    float2 m  = float2(gunMode > 0 ? keyed(scene, gunKey) : 0.0, armMode > 0 ? keyed(scene, armKey) : 0.0);
+    float  covered = saturate(m.x + m.y);
+    float3 outC = scene;
+
+    if (covered > 0.001)
+    {
+        float2 inside = 0.0;
+        float2 gGrad  = 0.0;
+        float2 aGrad  = 0.0;
+        [unroll]
+        for (int i = 0; i < RING; i++)
+        {
+            float2 r = masksAt(uv + DIRS[i] * RIM_PX * px);
+            inside += r;
+            gGrad  += DIRS[i] * r.x;
+            aGrad  += DIRS[i] * r.y;
+        }
+        float2 edge = 1.0 - inside / RING;
+        float3 gCol = styleColor(gunMode, gunA, gunB, time * gunSpeed, s, s - gunAnchor, edge.x, normalize(float3(-gGrad * 1.2, 1.0)), gunShade);
+        float3 aCol = styleColor(armMode, armA, armB, time * armSpeed, s, s - armAnchor, edge.y, normalize(float3(-aGrad * 1.2, 1.0)), armShade);
+        float3 paint = (gCol * m.x + aCol * m.y) / max(m.x + m.y, 0.001);
+
+        // never let the key colour itself show through a partly covered channel
+        float3 under = lerp(scene, paint * 0.15, covered);
+        float3 cover = covered.xxx;
+        int mode = m.x >= m.y ? gunMode : armMode;
+        if (mode == 5)
+        {
+            float  t   = time * (m.x >= m.y ? gunSpeed : armSpeed);
+            float2 off = float2(cos(t), sin(t * 0.7)) * (2.5 + 1.5 * sin(t * 2.0)) * px;
+            float2 mr  = masksAt(uv + off);
+            float2 mb  = masksAt(uv - off);
+            cover = float3(saturate(mr.x + mr.y), covered, saturate(mb.x + mb.y));
+        }
+        outC = under * (1.0 - cover) + paint * cover;
+    }
+
+    if (covered < 0.999)
+    {
+        float3 glow = 0.0;
+        if (gunMode > 0 && gunGlow > 0.5) glow += gunA * haloAt(uv, px, gunGlow, 0);
+        if (armMode > 0 && armGlow > 0.5) glow += armA * haloAt(uv, px, armGlow, 1);
+        outC += glow * (1.0 - covered);
+    }
+
+    return float4(outC, 1.0);
+}
+]]
+
+Local.Shader.STYLES = { "Gradient", "Hologram", "Energy", "Rim glow", "Chromatic", "Bevel" }
+Local.Shader.MODE = { Gradient = 1, Hologram = 2, Energy = 3, ["Rim glow"] = 4, Chromatic = 5, Bevel = 6 }
+-- odd values so the rest of the frame almost never matches them
+Local.Shader.KEYS = { gun = Color3.fromRGB(253, 2, 251), arm = Color3.fromRGB(2, 253, 7) }
+Local.Shader.CATS = { "gun", "arm" }
+Local.Shader.FALLBACK = { gun = { "gun" }, arm = { "arm", "glove", "cloth" } }
+
+-- flag and uniform names of one layer, built once
+function Local.Shader.names(cat)
+    local base = "local_" .. cat .. "_sh"
+    return {
+        on = base, style = base .. "_style", a = base .. "_a", b = base .. "_b", speed = base .. "_speed", shade = base .. "_shade", glow = base .. "_glow",
+        Mode = cat .. "Mode", A = cat .. "A", B = cat .. "B", Speed = cat .. "Speed", Shade = cat .. "Shade", Glow = cat .. "Glow", Anchor = cat .. "Anchor",
+    }
+end
+Local.Shader.NAMES = { gun = Local.Shader.names("gun"), arm = Local.Shader.names("arm") }
+
+-- the returned table is reused by the next call for the same cat
+function Local.Shader.layer(cat)
+    local S = Local.Shader
+    local names = S.NAMES[cat]
+    if on(names.on) ~= true then return nil end
+    local cfg = S.cfg[cat]
+    cfg.mode = S.MODE[val(names.style)] or 1
+    cfg.a, cfg.b = val(names.a) or WHITE, val(names.b) or WHITE
+    cfg.speed, cfg.shade, cfg.glow = val(names.speed) or 1, val(names.shade) or 0.6, val(names.glow) or 0
+    return cfg
+end
+
+function Local.Shader.ensure()
+    local S = Local.Shader
+    if S.shader then return S.shader end
+    if S.failed then return nil end
+    if Compat.id ~= "potassium" or not Draw.hasApi then
+        S.failed = Compat.name .. " has no HLSL shader support (Potassium only)"
+        return nil
+    end
+    local ok, shader = pcall(Drawing.new, "Shader")
+    if not ok or not shader then
+        S.failed = "Drawing.new(\"Shader\") failed: " .. tostring(shader)
+        return nil
+    end
+    local built, problem = pcall(function()
+        shader.Vertex = S.VERTEX
+        shader.Pixel = S.PIXEL
+        shader:Create()
+        shader:Set("tolerance", 0.08)
+    end)
+    if not built then
+        pcall(function() shader:Remove() end)
+        S.failed = "the viewmodel shader did not compile: " .. tostring(problem)
+        return nil
+    end
+    pcall(function() shader.Visible = false end)
+    -- above the grade (1) and pulse (2): if ZIndex orders shaders, the chams win inside this rect (see SHADERS.md 6a)
+    pcall(function() shader.ZIndex = 3 end)
+    S.shader, S.shown, S.sent, S.rect = shader, false, {}, {}
+    return shader
+end
+
+function Local.Shader.light(model, key)
+    local S = Local.Shader
+    local light = S.lights[model]
+    if light and light.Parent then return light end
+    if not (S.home and S.home.Parent) then
+        local cam = Game.camera()
+        if not cam then return nil end
+        S.home = Instance.new("Folder")
+        S.home.Name = Util.randomName()
+        S.home.Parent = cam
+    end
+    light = Instance.new("Highlight")
+    light.Name = Util.randomName()
+    light.FillColor, light.FillTransparency = key, 0
+    light.OutlineTransparency = 1
+    light.DepthMode = Enum.HighlightDepthMode.Occluded
+    light.Enabled = false
+    light.Adornee = model
+    light.Parent = S.home
+    S.lights[model] = light
+    return light
+end
+
+-- Highlights are only on while the shader is visible: a bare key colour on screen is worse than no chams
+function Local.Shader.hide()
+    local S = Local.Shader
+    for _, light in pairs(S.lights) do pcall(function() light.Enabled = false end) end
+    if S.shader and S.shown then
+        S.shown = false
+        pcall(function() S.shader.Visible = false end)
+    end
+end
+
+function Local.Shader.release()
+    local S = Local.Shader
+    for _, light in pairs(S.lights) do pcall(function() light:Destroy() end) end
+    S.lights = {}
+    if S.home then pcall(function() S.home:Destroy() end) end
+    S.home = nil
+    if S.shader then pcall(function() S.shader:Remove() end) end
+    S.shader, S.shown, S.sent, S.rect = nil, false, {}, {}
+    table.clear(S.used)
+end
+
+function Local.Shader.weaponModel(weapon)
+    return weapon._weaponModel or weapon:getWeaponModel()
+end
+
+-- weapon model and both arm models; split by owner, so it survives the game's random names (CharacterObject.new renames the arms)
+function Local.Shader.models(gun, arm)
+    local found = Local.Shader.found
+    table.clear(found.gun)
+    table.clear(found.arm)
+    local interface = Game.mods.CharacterInterface
+    if not interface then return found end
+    local ok, character = pcall(interface.getCharacterObject)
+    if not (ok and type(character) == "table") then return found end
+    if arm and type(character.getArmModels) == "function" then
+        local okArms, left, right = pcall(character.getArmModels, character)
+        if okArms then
+            if typeof(left) == "Instance" then found.arm[#found.arm + 1] = left end
+            if typeof(right) == "Instance" then found.arm[#found.arm + 1] = right end
+        end
+    end
+    local weapon = gun and Game.weapon()
+    if weapon then
+        local aim = weapon._aimArmSpring
+        local aiming = type(aim) == "table" and type(aim.p) == "number" and aim.p > 0.5
+        if not (aiming and on("local_gun_sh_aim") ~= false) then
+            local okModel, model = pcall(Local.Shader.weaponModel, weapon)
+            if okModel and typeof(model) == "Instance" and model.Parent then found.gun[1] = model end
+        end
+    end
+    return found
+end
+
+-- grows `box` { minX, minY, maxX, maxY } by a model's screen rect and returns its screen centre;
+-- nil when the box cannot be read or a corner is behind the camera
+function Local.Shader.project(cam, model, box)
+    local ok, cf, size = pcall(model.GetBoundingBox, model)
+    if not ok then return nil end
+    local half = size / 2
+    for sx = -1, 1, 2 do
+        for sy = -1, 1, 2 do
+            for sz = -1, 1, 2 do
+                local point = cam:WorldToViewportPoint(cf * Vector3.new(half.X * sx, half.Y * sy, half.Z * sz))
+                if point.Z <= 0.05 then return nil end
+                box[1], box[2] = math.min(box[1], point.X), math.min(box[2], point.Y)
+                box[3], box[4] = math.max(box[3], point.X), math.max(box[4], point.Y)
+            end
+        end
+    end
+    local centre = cam:WorldToViewportPoint(cf.Position)
+    return Vector2.new(centre.X, centre.Y)
+end
+
+function Local.Shader.put(key, value)
+    local S = Local.Shader
+    if S.sent[key] == value then return end
+    S.sent[key] = value
+    local ok, problem = pcall(S.shader.Set, S.shader, key, value)
+    if not ok then Util.note("vmshader-set-" .. key, "viewmodel shader uniform " .. key .. ":", problem) end
+end
+
+function Local.Shader.step(cam)
+    local S = Local.Shader
+    local gun, arm = S.layer("gun"), S.layer("arm")
+    if not (gun or arm) then
+        if S.shader or next(S.lights) then S.release() end
+        return
+    end
+    local shader = S.ensure()
+    if not shader then
+        if not S.told then
+            S.told = true
+            local fallback = on("local_sh_fallback") ~= false
+            pcall(function() UI.notify("Shader chams: " .. tostring(S.failed) .. (fallback and "; using classic chams instead" or ""), 6) end)
+        end
+        return
+    end
+    -- third person hides the viewmodel at the first-person eye
+    if not Game.localAlive() or (Game.tp.active and flag("cam_tp_hidevm", true)) then return S.hide() end
+
+    local found = S.models(gun ~= nil, arm ~= nil)
+    local viewport = cam.ViewportSize
+    local box, full, anchors, used = S.box, false, S.anchors, S.used
+    box[1], box[2], box[3], box[4] = math.huge, math.huge, -math.huge, -math.huge
+    table.clear(anchors)
+    table.clear(used)
+    for _, cat in ipairs(S.CATS) do
+        for _, model in ipairs(found[cat]) do
+            local centre = S.project(cam, model, box)
+            if not centre then full = true end
+            anchors[cat] = anchors[cat] or centre
+            local light = S.light(model, S.KEYS[cat])
+            if light then used[light] = true end
+        end
+    end
+    if not next(used) then return S.hide() end
+
+    local pad = math.max(gun and gun.glow or 0, arm and arm.glow or 0) + 6
+    local x0, y0, x1, y1 = 0, 0, viewport.X, viewport.Y
+    if not full and box[1] <= box[3] then
+        x0, y0 = math.max(math.floor(box[1] - pad), 0), math.max(math.floor(box[2] - pad), 0)
+        x1, y1 = math.min(math.ceil(box[3] + pad), viewport.X), math.min(math.ceil(box[4] + pad), viewport.Y)
+    end
+    if x1 - x0 < 2 or y1 - y0 < 2 then return S.hide() end
+
+    local position, size = Vector2.new(x0, y0), Vector2.new(x1 - x0, y1 - y0)
+    if S.rect.position ~= position then S.rect.position = position pcall(function() shader.Position = position end) end
+    if S.rect.size ~= size then S.rect.size = size pcall(function() shader.Size = size end) end
+    S.put("rectMin", position)
+    S.put("rectSize", size)
+    S.put("tolerance", val("local_sh_tol") or 0.08)
+    S.put("gunKey", S.KEYS.gun)
+    S.put("armKey", S.KEYS.arm)
+    for _, cat in ipairs(S.CATS) do
+        local cfg, names = arm, S.NAMES[cat]
+        if cat == "gun" then cfg = gun end
+        S.put(names.Mode, cfg and #found[cat] > 0 and cfg.mode or 0)
+        if cfg then
+            S.put(names.A, cfg.a)
+            S.put(names.B, cfg.b)
+            S.put(names.Speed, cfg.speed)
+            S.put(names.Shade, cfg.shade)
+            S.put(names.Glow, cfg.glow)
+            S.put(names.Anchor, anchors[cat] or position)
+        end
+    end
+
+    for model, light in pairs(S.lights) do
+        local want = used[light] == true
+        if light.Enabled ~= want then pcall(function() light.Enabled = want end) end
+        if not model.Parent and not want then
+            pcall(function() light:Destroy() end)
+            S.lights[model] = nil
+        end
+    end
+    if not S.shown then
+        S.shown = true
+        pcall(function() shader.Visible = true end)
+    end
+end
+
+-- Without shader support, an enabled shader layer drives the classic ForceField chams in its first colour,
+-- unless that category already has its own classic chams
+function Local.Shader.fallback(state)
+    local S = Local.Shader
+    if not S.failed or on("local_sh_fallback") == false then return end
+    for cat, cats in pairs(S.FALLBACK) do
+        local cfg = S.layer(cat)
+        if cfg then
+            for _, name in ipairs(cats) do
+                if not state.specs[name] then
+                    state.specs[name] = { color = cfg.a, alpha = 0, material = Enum.Material.ForceField, texture = "", refl = 0, vertex = Vector3.new(cfg.a.R, cfg.a.G, cfg.a.B) }
+                    state.any = true
+                end
+            end
+        end
+    end
+end
+
+Local.Shader.settings = Local.Shader.settings or Local.settings
+function Local.settings()
+    local state = Local.Shader.settings()
+    Local.Shader.fallback(state)
+    return state
+end
+
+Util.onUnload(Local.Shader.release)
+
+-- Misc > Movement runtime (MOVEMENT.md). No top-level locals: everything hangs off Local.move.
+
+-- PF reads every tuning value live from CharacterConfig.casualMovementConfig[normal|stamina] at use time,
+-- so writing those fields changes stamina costs, cooldowns and slide feel with no hook at all
+Local.move = {
+    cfg = nil, orig = nil, floor = nil, sig = nil, mods = {}, s = { kinds = {} },
+    leap = nil, leapDone = -math.huge, keyWas = false, recover = false, latch = false, vaultSeen = nil, wrapped = nil,
+    keyRaw = nil, keyPF = nil, KEYS = nil, bindKey = nil, bindAt = -math.huge, bindHit = false,
+    MODES = { "normal", "stamina" },
+    KINDS = { "Slide", "Dive", "Jump", "Vault" },
+    COSTS = { standSlideStamina = true, jumpSlideStamina = true, jumpDiveStamina = true, slideStamina = true, diveStamina = true },
+    COOLDOWNS = {
+        slidePreCooldown = "Slide", slideCooldown = "Slide",
+        divePreCooldown = "Dive", diveCooldown = "Dive",
+        jumpCooldown = "Jump", maxJumpCooldown = "Jump",
+    },
+    SLIDE = { slideInitVelocity = "speed", slideDeceleration = "friction", proneSlideDeceleration = "friction" },
+    -- CharacterObject.parkour: `if Time - u203._lastVaultTime < 0.3 then return end` (a literal, not a config field)
+    VAULT = 0.3,
+    -- game actions a Leapslide key can shadow; the game's own handler is wrapped only while the keys match
+    STANCE_ACTIONS = { "Lower Stance", "Slide" },
+    MOUSE = { m1 = "MouseButton1", m2 = "MouseButton2", m3 = "MouseButton3", mb1 = "MouseButton1", mb2 = "MouseButton2", mb3 = "MouseButton3" },
+}
+
+-- Game.mods first, then the actor's shared.require read-only (the same path Game.load takes)
+function Local.move.mod(name)
+    local M = Local.move
+    if type(Game.mods[name]) == "table" then return Game.mods[name] end
+    if M.mods[name] then return M.mods[name] end
+    local ok, req = pcall(function() return getrenv().shared.require end)
+    if ok and type(req) == "function" then
+        local okMod, mod = pcall(req, name)
+        if okMod and type(mod) == "table" then M.mods[name] = mod end
+    end
+    return M.mods[name]
+end
+
+function Local.move.config()
+    local M = Local.move
+    if M.cfg then return M.cfg end
+    local cfg = M.mod("CharacterConfig")
+    if cfg and type(cfg.casualMovementConfig) == "table" then M.cfg = cfg end
+    return M.cfg
+end
+
+function Local.move.snapshot(cfg)
+    local M = Local.move
+    if M.orig then return end
+    local orig, floor = {}, {}
+    for _, mode in ipairs(M.MODES) do
+        local src = cfg.casualMovementConfig[mode]
+        orig[mode] = {}
+        for _, list in ipairs({ M.COSTS, M.COOLDOWNS, M.SLIDE }) do
+            for key in pairs(list) do
+                if type(src[key]) == "number" then orig[mode][key] = src[key] end
+            end
+        end
+    end
+    -- lowest value any shipped table uses: adrenalineMovementConfig is never read by the client, it only documents what the game allows
+    for key in pairs(M.COOLDOWNS) do
+        for _, group in ipairs({ orig, cfg.adrenalineMovementConfig or {} }) do
+            for _, mode in ipairs(M.MODES) do
+                local value = group[mode] and group[mode][key]
+                if type(value) == "number" and (floor[key] == nil or value < floor[key]) then floor[key] = value end
+            end
+        end
+    end
+    M.orig, M.floor = orig, floor
+end
+
+-- fills Local.move.s in place: step runs every frame, so nothing here builds a table
+function Local.move.settings()
+    local M = Local.move
+    local s, kinds = M.s, M.s.kinds
+    local cdOn = flag("misc_move_cd_on", false)
+    local slideOn = flag("misc_move_slide_on", false)
+    s.stamina = flag("misc_move_stamina", false)
+    s.cd = cdOn and math.clamp(flag("misc_move_cd", 50) / 100, 0, 1) or 0
+    s.safe = flag("misc_move_cd_safe", false)
+    s.speed = slideOn and flag("misc_move_slide_speed", 1) or 1
+    s.friction = slideOn and flag("misc_move_slide_friction", 1) or 1
+    for _, kind in ipairs(M.KINDS) do kinds[kind] = false end
+    local picked = cdOn and flag("misc_move_cd_kinds", M.KINDS)
+    if type(picked) == "table" then
+        for key, on in pairs(picked) do
+            if type(key) == "number" then kinds[on] = true elseif on then kinds[key] = true end
+        end
+    end
+    return s
+end
+
+-- true when anything the config writes depend on changed since the last call; M.sig keeps those values
+function Local.move.dirty(s)
+    local M = Local.move
+    local last, kinds = M.sig, s.kinds
+    if last and last.stamina == s.stamina and last.cd == s.cd and last.safe == s.safe and last.speed == s.speed
+        and last.friction == s.friction and last.Slide == kinds.Slide and last.Dive == kinds.Dive and last.Jump == kinds.Jump then
+        return false
+    end
+    last = last or {}
+    last.stamina, last.cd, last.safe, last.speed, last.friction = s.stamina, s.cd, s.safe, s.speed, s.friction
+    last.Slide, last.Dive, last.Jump = kinds.Slide, kinds.Dive, kinds.Jump
+    M.sig = last
+    return true
+end
+
+function Local.move.want(key, value, s)
+    local M = Local.move
+    if M.COSTS[key] and s.stamina then return 0 end
+    local kind = M.COOLDOWNS[key]
+    if kind then
+        if s.cd <= 0 or not s.kinds[kind] then return value end
+        local cut = value * (1 - s.cd)
+        if s.safe then cut = math.min(value, math.max(cut, M.floor[key] or value)) end
+        return cut
+    end
+    local slide = M.SLIDE[key]
+    if slide == "speed" then return value * s.speed end
+    if slide == "friction" then return value * s.friction end
+    return value
+end
+
+function Local.move.write(s)
+    local M = Local.move
+    local casual = M.cfg.casualMovementConfig
+    for _, mode in ipairs(M.MODES) do
+        local target = casual[mode]
+        for key, value in pairs(M.orig[mode]) do
+            local want = s and M.want(key, value, s) or value
+            if target[key] ~= want then pcall(function() target[key] = want end) end
+        end
+    end
+end
+
+function Local.move.restore()
+    local M = Local.move
+    if M.cfg and M.orig then M.write(nil) end
+end
+
+-- value the game would read right now (honours the player's "Toggle Stamina Movement" setting)
+function Local.move.value(key, default)
+    local cfg = Local.move.config()
+    if not cfg then return default end
+    local settings, stamina = Game.mods.PlayerSettingsInterface, false
+    if settings and type(settings.getValue) == "function" then
+        local ok, on = pcall(settings.getValue, "togglestaminamovement")
+        stamina = ok and on == true
+    end
+    local value = cfg.casualMovementConfig[stamina and "stamina" or "normal"][key]
+    if type(value) ~= "number" then return default end
+    return value
+end
+
+function Local.move.character()
+    local interface = Game.mods.CharacterInterface
+    if not (interface and Game.localAlive()) then return nil end
+    local ok, character = pcall(interface.getCharacterObject)
+    if ok and type(character) == "table" then return character end
+    return nil
+end
+
+-- runs the game's own handler, past our wrapper: the chain's own Slide must not be swallowed as a Leapslide key press
+function Local.move.act(c, name, ...)
+    local actions = rawget(c, "_onKeyDownActions")
+    local fn = type(actions) == "table" and actions[name]
+    if type(fn) ~= "function" then return nil end
+    for _, entry in ipairs(Local.move.wrapped and Local.move.wrapped.list or {}) do
+        if entry.tbl == actions and entry.name == name and entry.wrapper == fn then fn = entry.original end
+    end
+    return fn(...)
+end
+
+function Local.move.forward(c)
+    local ok, dir = pcall(c.getInputDirection, c)
+    return ok and typeof(dir) == "Vector3" and dir.Z < -0.5
+end
+
+-- Leapslide key in PF's naming (exact KeyCode.Name / "MouseButtonN"), or nil when unbound. The library stores keys
+-- lowercased ("c", "leftcontrol", "m2") and isInputAction compares exactly, so map back to the enum's own spelling
+function Local.move.keyName()
+    local M = Local.move
+    local option = Options.misc_move_leap_key
+    local value = option and option.Value
+    if value == M.keyRaw then return M.keyPF end
+    local name = typeof(value) == "EnumItem" and value.Name or value
+    if type(name) ~= "string" or name == "" or string.lower(name) == "none" then
+        name = nil
+    else
+        if not M.KEYS then
+            M.KEYS = {}
+            for _, item in ipairs(Enum.KeyCode:GetEnumItems()) do M.KEYS[string.lower(item.Name)] = item.Name end
+        end
+        local lower = string.lower(name)
+        name = M.MOUSE[lower] or M.KEYS[lower] or name
+    end
+    M.keyRaw, M.keyPF = value, name
+    return name
+end
+
+-- is this key bound to a stance action (or the given one) in the player's own binds? ActionBindInterface reads PlayerData keyboardBinds
+function Local.move.bound(key, only)
+    local binds = key and Local.move.mod("ActionBindInterface")
+    if not (binds and type(binds.isInputAction) == "function") then return false end
+    for _, action in ipairs(Local.move.STANCE_ACTIONS) do
+        if only == nil or only == action then
+            local ok, hit = pcall(binds.isInputAction, key, action)
+            if ok and hit then return true end
+        end
+    end
+    return false
+end
+
+-- bound(key) for the per-frame path: binds only change from PF's settings menu, so re-ask on a key change or every 0.5 s
+function Local.move.boundCached(key, now)
+    local M = Local.move
+    if key ~= M.bindKey or now - M.bindAt >= 0.5 then
+        M.bindKey, M.bindAt, M.bindHit = key, now, M.bound(key)
+    end
+    return M.bindHit
+end
+
+-- the Dive handler's body (CharacterObject.lua:523-550) for when step 1 already dropped the sprint flag
+function Local.move.diveDirect(c)
+    c.dived = true
+    -- the dive branch of setMovementMode reads _sprinting (CharacterObject.lua:1290); the stance drop just cleared it
+    c._sprinting = true
+    c:setMovementMode("prone", true)
+    task.delay(Local.move.value("divePreCooldown", 0.6), function()
+        c.sprintDisabled = false
+        if c:isSprinting() then c:setSprint(true) end
+        task.wait(Local.move.value("diveCooldown", 1.1))
+        c.dived = false
+    end)
+end
+
+-- the Slide handler's body without its getSlideCondition gate (CharacterObject.lua:475-502)
+function Local.move.slideDirect(c)
+    c.dived = true
+    c:setMovementMode("crouch", true)
+    task.delay(Local.move.value("slidePreCooldown", 0.2), function()
+        c.sprintDisabled = false
+        task.wait(Local.move.value("slideCooldown", 0.9))
+        c.dived = false
+    end)
+end
+
+-- Leapslide: lower stance -> dive -> slide. Each step returns "ok" (next), "wait" (retry next frame until
+-- gap + window runs out) or "fail" (abort). `gap` is the ms flag measured from the previous step; `default` its value.
+Local.move.LEAP = {
+    { id = "lower", optional = "misc_move_leap_lower", run = function(c, st)
+        st.lowered = true
+        c:setMovementMode("crouch")
+        return "ok"
+    end },
+    { id = "dive", gap = "misc_move_leap_gap1", default = 50, run = function(c, st)
+        if c.dived then return "wait" end
+        -- the dive impulse only fires while Velocity.y > -5 (CharacterObject.lua:1290)
+        if c._rootPart.Velocity.Y <= -5 then return "fail" end
+        if st.lowered then Local.move.diveDirect(c) else Local.move.act(c, "Dive", Game.time()) end
+        return c.dived and c:getMovementMode() == "prone" and "ok" or "fail"
+    end },
+    { id = "slide", gap = "misc_move_leap_gap2", default = 0, run = function(c)
+        -- airborne with no jump in the last jumpSlideSlideWindow, setMovementMode would only crouch (CharacterObject.lua:1388-1424)
+        if c._humanoid:GetState() == Enum.HumanoidStateType.Freefall then return "wait" end
+        local ready = c:getSlideCondition()
+        if not ready and not flag("misc_move_leap_force", true) then return "wait" end
+        -- the dive's own lockout (divePre + dive cooldown) would block this slide; the chain needs it now
+        c.dived = false
+        if ready then Local.move.act(c, "Slide", Game.time()) else Local.move.slideDirect(c) end
+        return c._sliding == true and "ok" or "fail"
+    end },
+}
+
+function Local.move.canLeap(c)
+    return not Local.move.leap and c:isSprinting() and not c.dived
+end
+
+function Local.move.startLeap(now)
+    Local.move.leap = { i = 1, since = now }
+    Local.move.recover, Local.move.latch = false, false
+end
+
+function Local.move.stepLeap(c, now)
+    local M = Local.move
+    local st = M.leap
+    if not st then return end
+    local window = flag("misc_move_leap_window", 800) / 1000
+    while st.i <= #M.LEAP do
+        local step = M.LEAP[st.i]
+        if step.optional and not flag(step.optional, true) then
+            st.i = st.i + 1
+        else
+            local gap = step.gap and flag(step.gap, step.default) / 1000 or 0
+            if now - st.since < gap then return end
+            local result = step.run(c, st, now)
+            if result == "ok" then
+                st.i, st.since = st.i + 1, now
+            elseif result == "fail" or now - st.since > gap + window then
+                M.leap, M.leapDone = nil, now
+                return
+            else
+                return
+            end
+        end
+    end
+    M.leap, M.leapDone, M.recover = nil, now, true
+end
+
+-- quick recover: a sprint press while holding forward right after a leapslide stands up at once and keeps sprinting
+function Local.move.recoverNow(c)
+    local M = Local.move
+    if not (M.recover and flag("misc_move_leap_recover", true) and M.forward(c)) then return end
+    if not c:isSprinting() then c:setSprint(true) end
+    if not c:isSprinting() then return end
+    -- setSprint already sets stand; these springs are what make it feel slow (s = 8)
+    for _, name in ipairs({ "_headheightspring", "_crouchspring", "_pronespring" }) do
+        local spring = c[name]
+        if type(spring) == "table" and type(spring.t) == "number" then spring.p, spring.v = spring.t, 0 end
+    end
+    M.recover, M.latch = false, true
+end
+
+function Local.move.wrapOne(c, list, name, build)
+    local tbl = rawget(c, list)
+    local original = type(tbl) == "table" and tbl[name]
+    if type(original) ~= "function" then return end
+    local wrapper = build(original)
+    tbl[name] = wrapper
+    table.insert(Local.move.wrapped.list, { tbl = tbl, name = name, original = original, wrapper = wrapper })
+end
+
+-- wraps the character's own key-action closures (the table InputEvents.onKeyDown dispatches through), per character
+function Local.move.wrap(c)
+    local M = Local.move
+    if M.wrapped and M.wrapped.char == c then return end
+    M.unwrap()
+    M.wrapped = { char = c, list = {} }
+    for _, action in ipairs(M.STANCE_ACTIONS) do
+        M.wrapOne(c, "_onKeyDownActions", action, function(original)
+            return function(...)
+                local key = M.keyName()
+                -- mid-leap the stance drop has cleared sprint, so a press that is not sprinting is the player's own crouch
+                if flag("misc_move_leap", false) and (M.canLeap(c) or (M.leap and c:isSprinting())) and M.bound(key, action) then
+                    if not M.leap then M.startLeap(os.clock()) end
+                    return nil
+                end
+                return original(...)
+            end
+        end)
+    end
+    M.wrapOne(c, "_onKeyDownActions", "Sprint Hold", function(original)
+        return function(...)
+            local a, b = original(...)
+            Util.guard("quick recover", M.recoverNow, c)
+            return a, b
+        end
+    end)
+    M.wrapOne(c, "_onKeyUpActions", "Sprint Hold", function(original)
+        return function(...)
+            if M.latch and M.forward(c) then return nil end
+            M.latch = false
+            return original(...)
+        end
+    end)
+end
+
+function Local.move.unwrap()
+    local M = Local.move
+    if not M.wrapped then return end
+    for _, entry in ipairs(M.wrapped.list) do
+        if entry.tbl[entry.name] == entry.wrapper then entry.tbl[entry.name] = entry.original end
+    end
+    M.wrapped, M.latch, M.recover = nil, false, false
+end
+
+function Local.move.stepKeys(c, now)
+    local M = Local.move
+    local key = M.keyName()
+    local held = key ~= nil and not Util.typing() and not Util.menuOpen() and Util.keyActive("misc_move_leap_key")
+    local pressed = held and not M.keyWas
+    M.keyWas = held
+    -- a key the game binds to a stance action is handled inside the wrapped handler instead
+    if M.wrapped and M.boundCached(key, now) then pressed = false end
+    local again = held and flag("misc_move_leap_repeat", false) and now - M.leapDone >= flag("misc_move_leap_rest", 0) / 1000
+    if (pressed or again) and M.canLeap(c) then M.startLeap(now) end
+    if M.latch and not M.forward(c) then
+        M.latch = false
+        local binds = M.mod("ActionBindInterface")
+        local ok, down = pcall(function() return binds.isInputActionDown("Sprint Hold") end)
+        if not (ok and down) then c:setSprint(false) end
+    end
+    if M.recover and c:getMovementMode() == "stand" then M.recover = false end
+end
+
+function Local.move.step(now)
+    local M = Local.move
+    local s = M.settings()
+    local active = s.stamina or s.cd > 0 or s.speed ~= 1 or s.friction ~= 1
+    -- only the config writes need CharacterConfig; with nothing written yet there is nothing to restore either
+    local cfg = (active or M.orig) and M.config()
+    if cfg and M.dirty(s) then
+        if active then
+            M.snapshot(cfg)
+            M.write(s)
+        else
+            M.restore()
+        end
+    end
+    if not (active or M.wrapped or M.leap or flag("misc_move_leap", false)) then return end
+
+    local c = M.character()
+    if not c then
+        M.leap, M.vaultSeen = nil, nil
+        M.unwrap()
+        return
+    end
+    if s.stamina and type(c._stamina0) == "number" and c._stamina0 < 1 then c._stamina0 = 1 end
+    if s.cd > 0 and s.kinds.Vault and not s.safe then
+        local at = c._lastVaultTime
+        if type(at) == "number" and at > 0 and at ~= M.vaultSeen then
+            M.vaultSeen = at - M.VAULT * s.cd
+            c._lastVaultTime = M.vaultSeen
+        end
+    end
+    if flag("misc_move_leap", false) then
+        M.wrap(c)
+        M.stepKeys(c, now)
+        M.stepLeap(c, now)
+    else
+        M.leap = nil
+        M.unwrap()
+    end
+end
+
+Util.onUnload(function()
+    Local.move.leap = nil
+    Local.move.unwrap()
+    Local.move.restore()
+end)
+
 local Skins = {
     store = { weapons = {}, presets = {} }, file = "Aster/PhantomForces/skins.json", slots = { "Slot1", "Slot2" },
     list = {}, classOf = {}, slot = "Slot1", syncing = false, dirty = false, keepView = false, buildAt = 0, hintAt = -math.huge, ready = false, sigs = {},
@@ -10436,6 +12484,317 @@ Util.onUnload(function()
     Skins.shown = nil
 end)
 
+-- Weapon mods: one global profile for every firearm.
+-- compileWeaponData can hand back the shared base table (no attachments), so each weapon built by FirearmObject.new
+-- gets a shallow copy and every managed key is rewritten from the original whenever a setting changes.
+Game.wmods = {
+    live = setmetatable({}, { __mode = "k" }), pristine = setmetatable({}, { __mode = "k" }), aim = setmetatable({}, { __mode = "k" }),
+    building = false, sig = nil, stepAt = 0,
+    KEYS = { "hipfirespread", "choke", "xbias", "ybias", "equipspeed", "unequipspeed", "equiptime", "unequiptime", "unaimspeed", "unmagnifyspeed",
+        "restrictedads", "proneonly", "swingmod", "aimswingmod", "nomuzzleeffects", "crossexpansion", "straightpull", "firemodes", "firecap", "burstfirerate", "animations" },
+    -- FirearmStats copies these from the data at construction, so they are modded on the aim stat objects instead
+    AIM_KEYS = { "aimspeed", "unaimspeed", "magnifyspeed", "unmagnifyspeed", "firerate", "aimedfirerate" },
+    -- applied only after the aim stats exist, otherwise the copy above would carry the scaled value into them
+    LATE = { unaimspeed = true, unmagnifyspeed = true },
+}
+
+do
+    local W = Game.wmods
+
+    function W.factors()
+        local beh, risky = flag("wmod_beh", false), flag("wmod_risky", false)
+        return {
+            spread = beh and math.clamp(flag("wmod_spread", 100), 0, 100) / 100 or 1,
+            equip = beh and math.clamp(flag("wmod_equip", 100), 100, 200) / 100 or 1,
+            aim = beh and math.clamp(flag("wmod_aim", 100), 100, 300) / 100 or 1,
+            noads = beh and flag("wmod_noadsrestrict", false),
+            noswing = flag("wmod_noswing", false),
+            noflash = flag("wmod_noflash", false),
+            bloom = math.clamp(flag("wmod_crossbloom", 100), 0, 100) / 100,
+            straight = flag("wmod_straightpull", false),
+            auto = risky and flag("wmod_auto", false),
+            fire = risky and math.clamp(flag("wmod_firerate", 100), 100, 115) / 100 or 1,
+            reload = risky and math.clamp(flag("wmod_reload", 100), 100, 130) / 100 or 1,
+        }
+    end
+
+    function W.signature(f)
+        return string.format("%.3f|%.3f|%.3f|%s|%s|%s|%.3f|%s|%s|%.3f|%.3f", f.spread, f.equip, f.aim, tostring(f.noads), tostring(f.noswing),
+            tostring(f.noflash), f.bloom, tostring(f.straight), tostring(f.auto), f.fire, f.reload)
+    end
+
+    -- idempotent: every managed key starts again from the original, so a weapon whose `choke` was nil goes back to nil
+    function W.apply(copy, f, late)
+        local orig = W.pristine[copy]
+        if not orig then return end
+        for _, key in ipairs(W.KEYS) do
+            if late or not W.LATE[key] then copy[key] = orig[key] end
+        end
+        local function scale(key, k)
+            if k ~= 1 and (late or not W.LATE[key]) and type(orig[key]) == "number" then copy[key] = orig[key] * k end
+        end
+        scale("hipfirespread", f.spread)
+        if f.spread ~= 1 then
+            -- one knob for the pellet/cone spread whichever base formula the weapon uses (crosssize also sizes the HUD, so it is left alone)
+            copy.choke = true
+            copy.xbias = (tonumber(orig.xbias) or 1) * f.spread
+            copy.ybias = (tonumber(orig.ybias) or 1) * f.spread
+        end
+        scale("equipspeed", f.equip)
+        scale("unequipspeed", f.equip)
+        scale("equiptime", 1 / f.equip)
+        scale("unequiptime", 1 / f.equip)
+        scale("unaimspeed", f.aim)
+        scale("unmagnifyspeed", f.aim)
+        if f.noads then
+            if orig.restrictedads then copy.restrictedads = false end
+            if orig.proneonly then copy.proneonly = false end
+        end
+        if f.noswing then copy.swingmod, copy.aimswingmod = 0, 0 end
+        if f.noflash then copy.nomuzzleeffects = true end
+        scale("crossexpansion", f.bloom)
+        if f.straight then copy.straightpull = true end
+        if f.auto and type(orig.firemodes) == "table" and not table.find(orig.firemodes, true) then
+            local modes = table.clone(orig.firemodes)
+            modes[#modes + 1] = true
+            copy.firemodes = modes
+        end
+        scale("firecap", f.fire)
+        scale("burstfirerate", f.fire)
+        if (f.fire ~= 1 or f.reload ~= 1) and type(orig.animations) == "table" then
+            -- lower timescale = shorter animation; onfire also caps the fire rate (_effectiveAnimationFirerate, read at build)
+            local anims = table.clone(orig.animations)
+            for name, entry in pairs(orig.animations) do
+                local k = 1
+                if type(name) == "string" and string.find(string.lower(name), "reload", 1, true) then
+                    k = f.reload
+                elseif name == orig.onfireanim or name == orig.onfireaimedanim then
+                    k = f.fire
+                end
+                if k ~= 1 and type(entry) == "table" then
+                    local scaled = table.clone(entry)
+                    scaled.timescale = (tonumber(entry.timescale) or 0.5) / k
+                    anims[name] = scaled
+                end
+            end
+            copy.animations = anims
+        end
+    end
+
+    function W.applyAim(object, f)
+        local modes = object._weaponData and object._weaponData.firemodes
+        for _, stat in ipairs(type(object._activeAimStats) == "table" and object._activeAimStats or {}) do
+            local saved = W.aim[stat]
+            if not saved then
+                saved = {}
+                for _, key in ipairs(W.AIM_KEYS) do saved[key] = stat[key] end
+                W.aim[stat] = saved
+            end
+            for _, key in ipairs(W.AIM_KEYS) do stat[key] = saved[key] end
+            for _, key in ipairs({ "aimspeed", "unaimspeed", "magnifyspeed", "unmagnifyspeed" }) do
+                if f.aim ~= 1 and type(saved[key]) == "number" then stat[key] = saved[key] * f.aim end
+            end
+            if f.fire ~= 1 and type(saved.aimedfirerate) == "number" then stat.aimedfirerate = saved.aimedfirerate * f.fire end
+            local rates = saved.firerate
+            if type(rates) == "number" then
+                if f.fire ~= 1 then stat.firerate = rates * f.fire end
+            elseif type(rates) == "table" then
+                -- variable fire rate is indexed by fire mode, so a forced auto mode needs an entry too
+                local out, top = {}, 0
+                for index, rate in pairs(rates) do
+                    out[index] = type(rate) == "number" and rate * f.fire or rate
+                    if type(rate) == "number" then top = math.max(top, rate * f.fire) end
+                end
+                if type(modes) == "table" then
+                    for index = 1, #modes do
+                        if out[index] == nil and top > 0 then out[index] = top end
+                    end
+                end
+                stat.firerate = out
+            end
+        end
+        if type(modes) == "table" and modes[object._firemodeIndex] == nil then
+            object._firemodeIndex = 1
+            pcall(object.updateFiremodeStability, object)
+        end
+    end
+
+    function W.adopt(object)
+        local copy = type(object) == "table" and object._weaponData
+        if not (copy and W.pristine[copy]) then return end
+        W.live[object] = copy
+        local f = W.factors()
+        W.apply(copy, f, true)
+        W.applyAim(object, f)
+    end
+
+    function W.refresh(f)
+        for object, copy in pairs(W.live) do
+            pcall(W.apply, copy, f, true)
+            pcall(W.applyAim, object, f)
+        end
+    end
+
+    function W.recoil(original)
+        return function(self, ...)
+            if not flag("wmod_recoil", false) then return original(self, ...) end
+            local all = math.clamp(flag("wmod_recoil_all", 100), 0, 100) / 100
+            local swapped = {}
+            -- a scaled applyImpulse on each receiver for this one call only: the loadout menu's RecoilSprings stay untouched
+            local function scale(target, k, camera)
+                if type(target) ~= "table" or k == 1 or rawget(target, "applyImpulse") ~= nil then return end
+                local base = target.applyImpulse
+                if type(base) ~= "function" then return end
+                if camera then
+                    rawset(target, "applyImpulse", function(object, m, ...) return base(object, (m or 1) * k, ...) end)
+                else
+                    rawset(target, "applyImpulse", function(object, cf, m, ...) return base(object, cf, (m or 1) * k, ...) end)
+                end
+                swapped[#swapped + 1] = target
+            end
+            scale(self._translationSprings, all * math.clamp(flag("wmod_recoil_disp", 100), 0, 100) / 100)
+            scale(self._rotationSprings, all * math.clamp(flag("wmod_recoil_rot", 100), 0, 100) / 100)
+            scale(Game.gameCamera(), all * math.clamp(flag("wmod_recoil_cam", 100), 0, 100) / 100, true)
+            local result = table.pack(pcall(original, self, ...))
+            for _, target in ipairs(swapped) do rawset(target, "applyImpulse", nil) end
+            if not result[1] then error(result[2], 0) end
+            return table.unpack(result, 2, result.n)
+        end
+    end
+
+    local STYLES = {
+        ["In-And-Out"] = function(phase, amp) return CFrame.new(0, 0, amp * math.sin(phase)) * CFrame.Angles(amp * 0.15 * math.sin(phase), 0, 0) end,
+        ["Side-To-Side"] = function(phase, amp) return CFrame.new(amp * math.sin(phase / 2), 0, 0) * CFrame.Angles(0, 0, -amp * 0.1 * math.sin(phase / 2)) end,
+        ["Figure-8"] = function(phase, amp) return CFrame.new(amp * math.sin(phase / 2), amp * 0.5 * math.sin(phase), 0) end,
+        ["Bounce"] = function(phase, amp) return CFrame.new(0, -amp * 0.6 * math.abs(math.sin(phase)), 0) end,
+    }
+
+    function W.customSway(object)
+        local character = object._characterObject
+        local distance, speed = character:getWalkValues()
+        local rate = math.clamp(flag("wmod_cws_speed", 100), 25, 300) / 100
+        local amp = math.clamp(flag("wmod_cws_amount", 0.1), 0, 1)
+        local phase
+        if flag("wmod_cws_vel", true) then
+            -- one cycle per ~5 studs walked, amplitude follows how fast you move
+            phase = (tonumber(distance) or 0) * 2 * math.pi / 5 * rate
+            local walk = type(character._baseWalkSpeed) == "number" and character._baseWalkSpeed > 0 and character._baseWalkSpeed or 14
+            amp = amp * math.clamp((tonumber(speed) or 0) / walk, 0, 1)
+        else
+            phase = os.clock() * 2 * math.pi * 1.6 * rate
+        end
+        if flag("wmod_cws_aimfade", true) then amp = amp * (1 - Game.aimProgress(object)) end
+        local style = STYLES[flag("wmod_cws_style", "In-And-Out")] or STYLES["In-And-Out"]
+        return style(phase, amp)
+    end
+
+    function W.hook()
+        local mods, hooked = Game.mods, Game.hooked
+        local fire = mods.FirearmObject
+        if type(mods.ContentUtils) == "table" and not hooked.wmodCompile then
+            hooked.wmodCompile = Util.hook(mods.ContentUtils, "compileWeaponData", function(original)
+                return function(...)
+                    local data = original(...)
+                    -- only the compile inside our own FirearmObject.new: skin previews and the third-person bodies get the original
+                    if W.building ~= true or type(data) ~= "table" then return data end
+                    W.building = "done"
+                    local copy = table.clone(data)
+                    W.pristine[copy] = data
+                    pcall(W.apply, copy, W.factors(), false)
+                    return copy
+                end
+            end)
+        end
+        if type(fire) ~= "table" then return end
+        if not hooked.wmodNew then
+            hooked.wmodNew = Util.hook(fire, "new", function(original)
+                return function(...)
+                    W.building = true
+                    local result = table.pack(pcall(original, ...))
+                    W.building = false
+                    if not result[1] then error(result[2], 0) end
+                    pcall(W.adopt, result[2])
+                    return table.unpack(result, 2, result.n)
+                end
+            end)
+        end
+        if not hooked.wmodRecoil then hooked.wmodRecoil = Util.hook(fire, "impulseSprings", W.recoil) end
+        if not hooked.wmodWalk then
+            hooked.wmodWalk = Util.hook(fire, "computeWalkSway", function(original)
+                return function(self, ...)
+                    if flag("wmod_nowalksway", false) then return CFrame.identity end
+                    if flag("wmod_cws", false) then
+                        local ok, frame = pcall(W.customSway, self)
+                        if ok and typeof(frame) == "CFrame" then return frame end
+                    end
+                    return original(self, ...)
+                end
+            end)
+        end
+        if not hooked.wmodGun then
+            hooked.wmodGun = Util.hook(fire, "computeGunSway", function(original)
+                return function(self, ...)
+                    if flag("wmod_nogunsway", false) then return CFrame.identity end
+                    return original(self, ...)
+                end
+            end)
+        end
+        for _, spec in ipairs({ { "MeleeObject", "walkSway", "wmod_nowalksway" }, { "MeleeObject", "meleeSway", "wmod_nogunsway" },
+            { "GrenadeObject", "walkSway", "wmod_nowalksway" }, { "GrenadeObject", "modelSway", "wmod_nogunsway" } }) do
+            local owner, key = mods[spec[1]], "wmod" .. spec[1] .. spec[2]
+            if type(owner) == "table" and not hooked[key] then
+                hooked[key] = Util.hook(owner, spec[2], function(original)
+                    return function(self, ...)
+                        if flag("wmod_sway_all", false) and flag(spec[3], false) then return CFrame.identity end
+                        return original(self, ...)
+                    end
+                end)
+            end
+        end
+    end
+
+    function W.step(now)
+        if now < W.stepAt then return end
+        W.stepAt = now + 0.25
+        local f = W.factors()
+        local sig = W.signature(f)
+        if sig ~= W.sig then
+            W.sig = sig
+            W.refresh(f)
+        end
+        if W.label then
+            local weapon = Game.weapon()
+            local text = "Weapon: none"
+            if weapon and Game.isFirearm(weapon) then
+                text = "Weapon: " .. tostring(weapon.weaponName) .. (W.live[weapon] and " (modded)" or " (built before load, respawn)")
+            end
+            if W.labelText ~= text then W.labelText = text; W.label:SetText(text) end
+        end
+    end
+
+    Util.onUnload(function()
+        for object, copy in pairs(W.live) do
+            local orig = W.pristine[copy]
+            if orig then
+                pcall(function()
+                    object._weaponData, object.weaponData = orig, orig
+                    for _, stat in ipairs(object._activeAimStats or {}) do
+                        local saved = W.aim[stat]
+                        if saved then
+                            for _, key in ipairs(W.AIM_KEYS) do stat[key] = saved[key] end
+                        end
+                    end
+                    if type(orig.firemodes) == "table" and orig.firemodes[object._firemodeIndex] == nil then
+                        object._firemodeIndex = 1
+                        pcall(object.updateFiremodeStability, object)
+                    end
+                end)
+            end
+            W.live[object] = nil
+        end
+    end)
+end
+
 local Watch = {
     log = {}, seen = {}, skip = {}, conns = {}, cap = 200, shown = 8, period = 5, nilEvery = 3, gen = 0, on = false, notifyAt = -math.huge, file = "Aster/PhantomForces/watch_log.txt",
     scripts = { ModuleScript = true, LocalScript = true, Script = true },
@@ -10987,33 +13346,83 @@ KillFx.fx.Dissolve = {
     end,
 }
 
+KillFx.emitted = setmetatable({}, { __mode = "k" })
+
+function KillFx.burst(emitter, count)
+    if not emitter or not (count > 0) then return end
+    if pcall(emitter.Emit, emitter, math.max(1, math.floor(count + 0.5))) then KillFx.emitted[emitter] = os.clock() end
+end
+
+if not table.find(KillFx.names, "Halo") then table.insert(KillFx.names, (table.find(KillFx.names, "Pillar") or #KillFx.names) + 1, "Halo") end
+
+-- World-sized emitters: KillFx.emitter scales Size by camera distance, which is right for
+-- sparks but would blow a 60 stud ground ring up to the particle size cap.
+function KillFx.worldEmitter(ev, parent, props)
+    local scale = ev.sizeScale
+    ev.sizeScale = 1
+    local emitter = KillFx.emitter(ev, parent, props)
+    ev.sizeScale = scale
+    return emitter
+end
+
+-- Ring texture lying flat on the anchor's XZ plane.
+function KillFx.groundRing(ev, holder, props)
+    props.Texture = props.Texture or Impacts.ring
+    props.EmissionDirection, props.SpreadAngle, props.LockedToPart = Enum.NormalId.Top, Vector2.new(0, 0), true
+    props.Orientation, props.Speed, props.Rotation = Enum.ParticleOrientation.VelocityPerpendicular, NumberRange.new(0.01, 0.01), NumberRange.new(0, 360)
+    return KillFx.worldEmitter(ev, holder, props)
+end
+
+function KillFx.fadeLight(ev, holder, color, brightness, range, length)
+    local light = KillFx.make(ev, "PointLight", { Color = color, Brightness = brightness, Range = range, Shadows = false }, holder)
+    ev.ticks[#ev.ticks + 1] = function(t)
+        local k = math.clamp(t / length, 0, 1)
+        light.Brightness = brightness * (1 - Util.ease.outCubic(k))
+        return k >= 1
+    end
+end
+
+-- Two soft ground rings, a quick upward flare and a dust kick; no hard polygon or neon ball.
 KillFx.fx.Shockwave = {
     start = function(ev, corpse, pos, opts)
         local ground = KillFx.ground(pos)
-        local holder = KillFx.anchor(ev, ground)
-        local count, points, beams = 24, {}, {}
-        for index = 1, count do points[index] = KillFx.make(ev, "Attachment", {}, holder) end
-        for index = 1, count do
-            beams[index] = KillFx.beam(ev, holder, points[index], points[index % count + 1], opts.color, 1, 1)
-        end
-        local shell = KillFx.make(ev, "Part", {
-            Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false, Shape = Enum.PartType.Ball,
-            Material = Enum.Material.Neon, Color = opts.color2, Transparency = 0.45, Size = Vector3.new(2, 2, 2), Position = pos,
+        local holder = KillFx.anchor(ev, ground + Vector3.new(0, 0.15, 0), Vector3.new(0.2, 0.2, 0.2))
+        local reach = 2 * 26 * (0.7 + 0.3 * opts.int)
+        local hot = Util.lerpColor(opts.color, WHITE, 0.45)
+        local wave = KillFx.groundRing(ev, holder, {
+            Lifetime = NumberRange.new(0.85, 0.85), Size = Tracers.curve(0, 2, 0.3, reach * 0.62, 0.6, reach * 0.88, 1, reach),
+            Transparency = Tracers.curve(0, 0, 0.45, 0.35, 1, 1), Color = ColorSequence.new(hot, opts.color),
         })
-        local reach = 30 * (0.7 + 0.3 * opts.int)
+        local inner = KillFx.groundRing(ev, holder, {
+            Lifetime = NumberRange.new(0.55, 0.55), Size = Tracers.curve(0, 1, 0.4, reach * 0.38, 1, reach * 0.5),
+            Transparency = Tracers.curve(0, 0.15, 1, 1), Color = ColorSequence.new(WHITE, opts.color2),
+        })
+        local glow = KillFx.groundRing(ev, holder, {
+            Texture = Impacts.flare, Lifetime = NumberRange.new(0.5, 0.5), Size = Tracers.curve(0, 4, 0.25, reach * 0.35, 1, reach * 0.4),
+            Transparency = Tracers.curve(0, 0.3, 1, 1), Color = ColorSequence.new(opts.color),
+        })
+        local flare = KillFx.emitter(ev, holder, {
+            Texture = Impacts.flare, Lifetime = NumberRange.new(0.25, 0.25), Speed = NumberRange.new(0, 0),
+            Size = Tracers.curve(0, 2, 0.2, 7 * math.sqrt(opts.int), 1, 0), Transparency = Tracers.curve(0, 0, 1, 1), Color = ColorSequence.new(WHITE, opts.color),
+        })
+        local dust = KillFx.worldEmitter(ev, holder, {
+            Texture = SMOKE, LightEmission = 0.2, LightInfluence = 0.8, EmissionDirection = Enum.NormalId.Top, SpreadAngle = Vector2.new(85, 85),
+            Lifetime = NumberRange.new(0.6, 1.1), Speed = NumberRange.new(14, 24), Drag = 5, Size = Tracers.curve(0, 1, 1, 4),
+            Transparency = Tracers.curve(0, 0.55, 1, 1), Color = ColorSequence.new(Util.lerpColor(opts.color, Color3.fromRGB(180, 175, 165), 0.6)),
+        })
+        KillFx.burst(wave, 1)
+        KillFx.burst(inner, 1)
+        KillFx.burst(glow, 1)
+        KillFx.burst(flare, 1)
+        KillFx.burst(dust, 14 * opts.int)
+        KillFx.fadeLight(ev, holder, opts.color, 4 * opts.int, 24, 0.5)
+        local echoed = false
         ev.ticks[#ev.ticks + 1] = function(t)
-            local progress = math.clamp(t / 0.9, 0, 1)
-            local radius = Util.lerp(2, reach, 1 - (1 - progress) ^ 2)
-            local width = 0.2 + 1.4 * opts.int * (1 - progress)
-            local fade = NumberSequence.new(progress)
-            for index = 1, count do
-                local angle = (index - 1) / count * math.pi * 2
-                points[index].WorldPosition = ground + Vector3.new(math.cos(angle) * radius, 0.4, math.sin(angle) * radius)
-                beams[index].Width0, beams[index].Width1, beams[index].Transparency = width, width, fade
+            if not echoed and t >= 0.12 then
+                echoed = true
+                KillFx.burst(wave, 1)
             end
-            local across = Util.lerp(2, 18, progress)
-            shell.Size, shell.Transparency = Vector3.new(across, across, across), Util.lerp(0.45, 1, progress)
-            return progress >= 1
+            return t >= 1
         end
     end,
 }
@@ -11021,50 +13430,76 @@ KillFx.fx.Shockwave = {
 KillFx.fx.Sparks = {
     start = function(ev, corpse, pos, opts)
         local holder = KillFx.anchor(ev, pos)
-        local emitter = KillFx.emitter(ev, holder, {
-            Speed = NumberRange.new(25, 55), SpreadAngle = Vector2.new(180, 180), Lifetime = NumberRange.new(0.4, 1),
-            Acceleration = Vector3.new(0, -70, 0), Size = KillFx.shrink(0.5), Color = ColorSequence.new(opts.color, opts.color2),
-            Orientation = Enum.ParticleOrientation.VelocityParallel,
+        local hot = Util.lerpColor(opts.color, WHITE, 0.5)
+        local flash = KillFx.emitter(ev, holder, {
+            Texture = Impacts.flare, Lifetime = NumberRange.new(0.15, 0.15), Speed = NumberRange.new(0, 0),
+            Size = Tracers.curve(0, 2, 0.2, 6, 1, 0), Transparency = Tracers.curve(0, 0, 1, 1), Color = ColorSequence.new(WHITE, opts.color),
         })
-        local count = math.floor(40 * opts.int)
-        local burst = pcall(function() emitter:Emit(count) end)
-        if burst then KillFx.emitted[emitter] = os.clock() end
-        if not burst then
-            propSet(emitter, "Rate", count * 8)
-            propSet(emitter, "Enabled", true)
-        end
-        ev.ticks[#ev.ticks + 1] = function(t)
-            if t > 0.12 and not burst then propSet(emitter, "Enabled", false) end
-            return t >= 1.2
-        end
+        local streaks = KillFx.emitter(ev, holder, {
+            Speed = NumberRange.new(28, 60), SpreadAngle = Vector2.new(180, 180), Lifetime = NumberRange.new(0.35, 0.9), Drag = 3,
+            Acceleration = Vector3.new(0, -60, 0), Orientation = Enum.ParticleOrientation.VelocityParallel,
+            Size = Tracers.curve(0, 0.32, 0.3, 0.24, 1, 0), Transparency = Tracers.curve(0, 0, 0.7, 0.15, 1, 1),
+            Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, WHITE), ColorSequenceKeypoint.new(0.25, hot), ColorSequenceKeypoint.new(0.7, opts.color), ColorSequenceKeypoint.new(1, opts.color2) }),
+        })
+        local embers = KillFx.emitter(ev, holder, {
+            Speed = NumberRange.new(4, 10), SpreadAngle = Vector2.new(180, 180), Lifetime = NumberRange.new(0.9, 1.6), Drag = 2,
+            Acceleration = Vector3.new(0, 3, 0), Size = Tracers.curve(0, 0.22, 1, 0), Transparency = Tracers.curve(0, 0.1, 0.6, 0.3, 1, 1),
+            Color = ColorSequence.new(hot, opts.color2),
+        })
+        KillFx.burst(flash, 1)
+        KillFx.burst(streaks, 40 * opts.int)
+        KillFx.burst(embers, 14 * opts.int)
+        KillFx.fadeLight(ev, holder, opts.color, 5 * opts.int, 16, 0.3)
+        ev.ticks[#ev.ticks + 1] = function(t) return t >= 1.6 end
     end,
 }
 
+-- Light column from Beams: bright core and soft halo that shoot up, then thin out and fade
+-- top-down, replacing the opaque 120 stud neon cylinder.
 KillFx.fx.Pillar = {
     start = function(ev, corpse, pos, opts)
-        local width = 3.5 * math.sqrt(opts.int)
-        local column = KillFx.make(ev, "Part", {
-            Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false, Shape = Enum.PartType.Cylinder,
-            Material = Enum.Material.Neon, Color = opts.color, Transparency = 0.2, Size = Vector3.new(1, width, width), Position = pos,
+        local ground = KillFx.ground(pos)
+        local holder = KillFx.anchor(ev, ground, Vector3.new(0.2, 0.2, 0.2))
+        local bottom = KillFx.make(ev, "Attachment", {}, holder)
+        local top = KillFx.make(ev, "Attachment", {}, holder)
+        local width = 3 * math.sqrt(opts.int)
+        local core = KillFx.beam(ev, holder, bottom, top, WHITE, width * 0.35, width * 0.2)
+        local halo = KillFx.beam(ev, holder, bottom, top, opts.color, width * 1.6, width * 1.1)
+        halo.Color = ColorSequence.new(opts.color, opts.color2)
+        propSet(halo, "Texture", Impacts.flare)
+        propSet(halo, "TextureMode", Enum.TextureMode.Stretch)
+        propSet(core, "Brightness", 3)
+        local base = KillFx.groundRing(ev, holder, {
+            Lifetime = NumberRange.new(0.7, 0.7), Size = Tracers.curve(0, 1, 0.3, width * 4, 1, width * 5),
+            Transparency = Tracers.curve(0, 0.1, 1, 1), Color = ColorSequence.new(WHITE, opts.color),
         })
-        local base = KillFx.anchor(ev, pos, Vector3.new(3, 0.2, 3))
-        local emitter = KillFx.emitter(ev, base, {
-            Rate = math.floor(18 * opts.int), Enabled = true, Lifetime = NumberRange.new(1, 2), Speed = NumberRange.new(10, 20),
-            EmissionDirection = Enum.NormalId.Top, SpreadAngle = Vector2.new(10, 10), Size = KillFx.shrink(0.5),
-            Color = ColorSequence.new(opts.color2, opts.color),
+        KillFx.burst(base, 1)
+        local motes = KillFx.emitter(ev, holder, {
+            Rate = math.floor(22 * opts.int), Enabled = true, Lifetime = NumberRange.new(0.9, 1.8), Speed = NumberRange.new(8, 18),
+            EmissionDirection = Enum.NormalId.Top, SpreadAngle = Vector2.new(12, 12), Drag = 0.5,
+            Size = Tracers.curve(0, 0.3, 1, 0), Transparency = Tracers.curve(0, 0.1, 1, 1), Color = ColorSequence.new(WHITE, opts.color),
         })
+        KillFx.fadeLight(ev, holder, opts.color, 6 * opts.int, 30, opts.dur)
+        local height = 90
         ev.ticks[#ev.ticks + 1] = function(t)
-            local height = 120 * math.min(1, t / 0.2)
-            local girth = width * (1 + 0.12 * math.sin(t * 16))
-            column.Size = Vector3.new(height, girth, girth)
-            column.CFrame = CFrame.new(pos.X, pos.Y + height / 2 - 2, pos.Z) * CFrame.Angles(0, 0, math.pi / 2)
-            column.Transparency = 0.2 + 0.8 * math.clamp(t / opts.dur, 0, 1) ^ 1.3
-            if t > opts.dur * 0.7 then propSet(emitter, "Enabled", false) end
-            return t >= opts.dur
+            local k = math.clamp(t / opts.dur, 0, 1)
+            local rise = Util.ease.outExpo(math.min(t / 0.25, 1))
+            local thin = 1 - 0.75 * Util.ease.inCubic(k)
+            top.WorldPosition = ground + Vector3.new(0, height * rise, 0)
+            core.Width0, core.Width1 = width * 0.35 * thin, width * 0.2 * thin
+            halo.Width0, halo.Width1 = width * 1.6 * thin, width * 1.1 * thin
+            -- Top fades first, so the column appears to drain back into the ground.
+            local f = Util.ease.inOutSine(k)
+            core.Transparency = Tracers.curve(0, f, 0.6, math.min(1, f + 0.3), 1, 1)
+            halo.Transparency = Tracers.curve(0, 0.35 + 0.65 * f, 0.5, math.min(1, 0.55 + 0.65 * f), 1, 1)
+            if k > 0.7 then propSet(motes, "Enabled", false) end
+            return k >= 1
         end
     end,
 }
 
+-- Edge-weighted tint (two UIGradients) with a hot attack and eased fall-off instead of a flat
+-- full-screen wash that dims the crosshair.
 KillFx.fx["Screen flash"] = {
     start = function(ev, corpse, pos, opts)
         local camera = ev.root
@@ -11072,24 +13507,57 @@ KillFx.fx["Screen flash"] = {
         if eye and (eye.Position - pos).Magnitude > opts.flashDist then return end
         local gui = Chams.getContainer()
         if not gui then return end
-        local frame = KillFx.make(ev, "Frame", {
-            Size = UDim2.fromScale(1, 1), BackgroundColor3 = Util.lerpColor(opts.color, WHITE, 0.6), BackgroundTransparency = 0.6,
-            BorderSizePixel = 0, ZIndex = 1000,
-        }, gui)
+        local tint = Util.lerpColor(opts.color, WHITE, 0.35)
+        local edges = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.28, 0.85), NumberSequenceKeypoint.new(0.72, 0.85), NumberSequenceKeypoint.new(1, 0) })
+        local frames = {}
+        for _, turn in ipairs({ 0, 90 }) do
+            local frame = KillFx.make(ev, "Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = tint, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 1000 }, gui)
+            KillFx.make(ev, "UIGradient", { Rotation = turn, Transparency = edges }, frame)
+            frames[#frames + 1] = frame
+        end
+        local length = 0.45
         ev.ticks[#ev.ticks + 1] = function(t)
-            local progress = math.clamp(t / 0.25, 0, 1)
-            frame.BackgroundTransparency = 0.6 + 0.4 * progress
-            return progress >= 1
+            local k = math.clamp(t / length, 0, 1)
+            local level = math.min(t / 0.04, 1) * (1 - Util.ease.outCubic(k))
+            local color = Util.lerpColor(WHITE, tint, math.min(t / 0.1, 1))
+            for _, frame in ipairs(frames) do
+                frame.BackgroundTransparency = 1 - 0.55 * level
+                frame.BackgroundColor3 = color
+            end
+            return k >= 1
         end
     end,
 }
 
-KillFx.emitted = setmetatable({}, { __mode = "k" })
-
-function KillFx.burst(emitter, count)
-    if not emitter or not (count > 0) then return end
-    if pcall(emitter.Emit, emitter, math.max(1, math.floor(count + 0.5))) then KillFx.emitted[emitter] = os.clock() end
-end
+-- New: a halo ring rises off the body and opens up, with drifting motes and a soft glow.
+KillFx.fx.Halo = {
+    start = function(ev, corpse, pos, opts)
+        local holder = KillFx.anchor(ev, pos + Vector3.new(0, 1.5, 0), Vector3.new(0.2, 0.2, 0.2))
+        local ring = KillFx.groundRing(ev, holder, {
+            Lifetime = NumberRange.new(1.4, 1.4), Size = Tracers.curve(0, 1, 0.25, 3, 1, 5.5),
+            Transparency = Tracers.curve(0, 1, 0.1, 0.05, 0.6, 0.3, 1, 1), Color = ColorSequence.new(WHITE, opts.color),
+        })
+        local glow = KillFx.emitter(ev, holder, {
+            Texture = Impacts.flare, Lifetime = NumberRange.new(1, 1), Speed = NumberRange.new(0, 0), LockedToPart = true,
+            Size = Tracers.curve(0, 1, 0.3, 4, 1, 2), Transparency = Tracers.curve(0, 0.5, 1, 1), Color = ColorSequence.new(opts.color),
+        })
+        local motes = KillFx.emitter(ev, holder, {
+            Speed = NumberRange.new(1, 3), SpreadAngle = Vector2.new(180, 180), Lifetime = NumberRange.new(1, 1.8), Drag = 1,
+            Acceleration = Vector3.new(0, 5, 0), Size = Tracers.curve(0, 0.25, 1, 0), Transparency = Tracers.curve(0, 0.2, 1, 1),
+            Color = ColorSequence.new(WHITE, opts.color2),
+        })
+        KillFx.burst(ring, 1)
+        KillFx.burst(glow, 1)
+        KillFx.burst(motes, 18 * opts.int)
+        KillFx.fadeLight(ev, holder, opts.color, 3 * opts.int, 14, 1.4)
+        local from = holder.Position
+        ev.ticks[#ev.ticks + 1] = function(t)
+            local k = math.clamp(t / 1.4, 0, 1)
+            holder.Position = from + Vector3.new(0, 3.5 * Util.ease.outCubic(k), 0)
+            return k >= 1
+        end
+    end,
+}
 
 function KillFx.modifier(object)
     local value = propGet(object, "LocalTransparencyModifier")
@@ -12672,16 +15140,15 @@ end
 
 Util.onUnload(KillFx.clear)
 
-local Pages = {
-    Legit = UI.page("Legit", "crosshair"),
-    Rage = UI.page("Rage", "swords"),
-    ESP = UI.page("ESP", "eye"),
-    World = UI.page("World", "globe"),
-    FX = UI.page("FX", "sparkles"),
-    Misc = UI.page("Misc", "shapes"),
-}
+local Pages = {}
+Pages.Legit = UI.page("Combat", "combat")
+Pages.Rage = UI.pageIn(Pages.Legit, "Rage")
+Pages.Weapons = UI.page("Weapons", "rifles")
+Pages.ESP = UI.page("Visuals", "visuals")
+Pages.World = UI.page("World", "atmosphere")
+Pages.FX = UI.page("Effects", "hit")
+Pages.Misc = UI.page("Misc", "misc")
 local Status = {}
-local ESPSubs = Pages.ESP:SubTabs({ { "Enemies", "swords" }, { "Teammates", "shield" }, { "Items & grenades", "package" }, { "Viewmodel", "user" } })
 
 do
     local Subs = Pages.Legit:SubTabs({ { "Aim Assist", "crosshair" }, { "Silent Aim", "scan" }, { "Trigger & Recoil", "zap" } })
@@ -12760,17 +15227,20 @@ do
     Status.target = Info:Label({ Name = "Target: none" })
     Status.recoil = Info:Label({ Name = "Recoil: 0.0 / 0.0" })
     Info:Button({ Name = "Reload core", Callback = function()
+        Game.scanAt, Game.scanGap = nil, nil
         Game.load()
         Game.hookNetwork()
+        Game.checkNetwork()
         Feedback.hook()
         Nades.hook()
+        Silent.requireHook(flag("legit_silent", false))
         Status.core:SetText("Core: " .. tostring(Game.summary))
-        pcall(function() Library:Notify("Core " .. tostring(Game.summary), 4) end)
+        pcall(function() UI.notify("Core " .. tostring(Game.summary), 4) end)
     end })
 
     local Sil = Subs["Silent Aim"]
     local SilBox = Sil:Section({ Name = "Silent aim", Column = 1, Icon = "crosshair" })
-    SilBox:Toggle({ Name = "Enabled", Flag = "legit_silent", Tooltip = "Redirects your own bullets (client bullet and the newbullets packet) at the target without moving the camera or weapon. Risk: the server sees shots that do not match your view direction" })
+    SilBox:Toggle({ Name = "Enabled", Flag = "legit_silent", Callback = Silent.requireHook, Tooltip = "Redirects your own bullets (client bullet and the newbullets packet) at the target without moving the camera or weapon. Risk: the server sees shots that do not match your view direction" })
     SilBox:Slider({ Name = "Hit chance", Flag = "legit_silent_chance", Min = 1, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Chance that a shot is redirected" })
     SilBox:Toggle({ Name = "Team check", Flag = "legit_silent_team", Default = true, Tooltip = "Only enemies are targeted" })
     SilBox:Toggle({ Name = "Visible check", Flag = "legit_silent_visible", Default = true, Tooltip = "Only redirects to points with a clear line from the barrel, or walls the weapon can shoot through when wallbang is on" })
@@ -12821,26 +15291,84 @@ do
 end
 
 do
+    local Sub = Pages.Weapons:SubTabs({ { "Weapons", "crosshair" } }).Weapons
+    local note = "Applies to every firearm; weapons built before Aster loaded change after a respawn"
+
+    local Recoil = Sub:Section({ Name = "Recoil", Column = 1, Icon = "target" })
+    Recoil:Toggle({ Name = "Enabled", Flag = "wmod_recoil", Tooltip = "Scales each shot's recoil kick. Stacks with Combat > Recoil control, which then only cancels what is left of the camera recoil. A perfectly flat spray is easy to spot" })
+    Recoil:Slider({ Name = "Overall", Flag = "wmod_recoil_all", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%" })
+    Recoil:Slider({ Name = "Camera", Flag = "wmod_recoil_cam", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How far the view kicks" })
+    Recoil:Slider({ Name = "Rotation", Flag = "wmod_recoil_rot", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How far the gun tilts; this moves where bullets go" })
+    Recoil:Slider({ Name = "Displacement", Flag = "wmod_recoil_disp", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How far the gun is pushed back and up" })
+
+    local Beh = Sub:Section({ Name = "Behaviors", Column = 1, Icon = "zap" })
+    Beh:Toggle({ Name = "Enabled", Flag = "wmod_beh", Tooltip = note })
+    Beh:Slider({ Name = "Spread amount", Flag = "wmod_spread", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Hipfire bloom and the pellet cone. Shotguns near 0% fire like slugs, which spectators can notice" })
+    Beh:Slider({ Name = "Equip speed", Flag = "wmod_equip", Min = 100, Max = 200, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Faster draw and holster. The server sees when you equip and may time it against your first shot" })
+    Beh:Slider({ Name = "Aim speed", Flag = "wmod_aim", Min = 100, Max = 300, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Faster aim in and out, for every sight" })
+    Beh:Toggle({ Name = "No ADS restrictions", Flag = "wmod_noadsrestrict", Tooltip = "Aim weapons that normally need you crouched, prone or braced from any stance" })
+
+    local Move = Sub:Section({ Name = "Movement", Column = 2, Icon = "refresh-cw" })
+    Move:Toggle({ Name = "Disable walk sway", Flag = "wmod_nowalksway", Tooltip = "The gun stops bobbing while you walk" })
+    Move:Toggle({ Name = "Disable gun sway", Flag = "wmod_nogunsway", Tooltip = "The gun stops drifting while you stand still" })
+    Move:Toggle({ Name = "Disable gun swing", Flag = "wmod_noswing", Tooltip = "The gun stops lagging behind when you turn" })
+    Move:Toggle({ Name = "Also melee & grenades", Flag = "wmod_sway_all", Tooltip = "Walk sway and gun sway above also apply to knives and grenades" })
+    Move:Depends({ { "wmod_nowalksway", false } }, function(box)
+        local Cws = box:Toggle({ Name = "Custom walk sway", Flag = "wmod_cws", Tooltip = "Replaces the gun's walking motion with one of these styles" }):Settings("Custom walk sway", 230)
+        Cws:Dropdown({ Name = "Style", Flag = "wmod_cws_style", Items = { "In-And-Out", "Side-To-Side", "Figure-8", "Bounce" }, Default = "In-And-Out" })
+        Cws:Toggle({ Name = "Velocity based", Flag = "wmod_cws_vel", Default = true, Tooltip = "Follows your steps and speed; off sways on a timer even when standing" })
+        Cws:Slider({ Name = "Sway speed", Flag = "wmod_cws_speed", Min = 25, Max = 300, Default = 100, Decimals = 1, Suffix = "%" })
+        Cws:Slider({ Name = "Sway amount", Flag = "wmod_cws_amount", Min = 0, Max = 1, Default = 0.1, Decimals = 0.01, Suffix = " studs" })
+        Cws:Toggle({ Name = "Fade when aiming", Flag = "wmod_cws_aimfade", Default = true })
+    end)
+
+    local Extra = Sub:Section({ Name = "Bullets & extras", Column = 3, Icon = "zap" })
+    Extra:Toggle({ Name = "No muzzle flash", Flag = "wmod_noflash", Tooltip = "Removes your own muzzle flash and light" })
+    Extra:Slider({ Name = "Crosshair bloom", Flag = "wmod_crossbloom", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How much the game's crosshair opens while firing; display only" })
+    Extra:Toggle({ Name = "No unscope on bolt", Flag = "wmod_straightpull", Tooltip = "Bolt and pump weapons stay aimed while cycling" })
+    local Risky = Extra:Toggle({ Name = "Risky mods", Flag = "wmod_risky", Tooltip = "The server knows these weapons' real fire rate and reload time and can compare your shots and reloads against them. Test on an alt account" }):Settings("Risky mods", 230)
+    Risky:Slider({ Name = "Fire rate", Flag = "wmod_firerate", Min = 100, Max = 115, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Capped at 115%. Every shot carries a server timestamp, so a higher rate is the most likely thing to be checked" })
+    Risky:Slider({ Name = "Reload speed", Flag = "wmod_reload", Min = 100, Max = 130, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Capped at 130%. Speeds up the reload animation only; the server still tracks your ammo and when the reload is sent" })
+    Risky:Toggle({ Name = "Force full auto", Flag = "wmod_auto", Tooltip = "Adds an auto fire mode to weapons without one; switch to it with the fire mode key. The server sees your fire mode and shot spacing, so full auto on a semi-only weapon is visible to it. Each shot still uses the weapon's own fire rate" })
+
+    local Info = Sub:Section({ Name = "Status", Column = 3, Icon = "info" })
+    Game.wmods.label = Info:Label({ Name = "Weapon: none" })
+    Info:Label({ Name = "Changes apply live, except the fire-rate cap set by the firing animation, which updates on the next spawn" })
+end
+
+-- built after Combat: the window opens on the first page created
+local ESPSubs = Pages.ESP:SubTabs({ { "Enemies", "swords" }, { "Teammates", "shield" }, { "Items & grenades", "package" }, { "Viewmodel", "user" } })
+
+do
     Pages.Rage:Section({ Name = "Rage", Column = 1, Icon = "swords" }):Label({ Name = "Coming soon" })
     local MiscSubs = Pages.Misc:SubTabs({ { "General", "shapes" }, { "Skin changer", "palette" } })
     local General = MiscSubs.General
-    local Fun = General:Section({ Name = "Fun", Column = 1, Icon = "shapes" })
-    local Pc = Fun:Toggle({ Name = "PhantomCam", Flag = "misc_phantomcam", Tooltip = "Body cam: the view follows where the weapon's barrel points" })
-        :Keybind({ Name = "PhantomCam key", Flag = "misc_phantomcam_key", Default = "None", Mode = "Toggle", Sync = true })
-        :Settings("PhantomCam", 230)
-    Pc:Slider({ Name = "Strength", Flag = "misc_phantomcam_strength", Min = 0, Max = 5, Default = 2.5, Decimals = 0.01, Tooltip = "Barrel: 0 leaves the view alone, 1 points it where the barrel points, above 1 exaggerates it. World character: scales the head motion" })
-    Pc:Slider({ Name = "Sway", Flag = "misc_phantomcam_sway", Min = 0, Max = 5, Default = 1, Decimals = 0.01, Tooltip = "Tilts the view with the viewmodel's motion (walking, sprinting, reloading, recoil)" })
-    Pc:Slider({ Name = "Smoothing", Flag = "misc_phantomcam_smooth", Min = 0, Max = 1, Default = 0, Decimals = 0.01 })
-    Pc:Slider({ Name = "Position follow", Flag = "misc_phantomcam_position", Min = 0, Max = 1, Default = 0, Decimals = 0.01, Tooltip = "Moves the camera toward the weapon's barrel" })
-    Pc:Toggle({ Name = "Roll", Flag = "misc_phantomcam_roll", Tooltip = "Also follows the barrel's roll" })
-    Pc:Toggle({ Name = "Only while aiming", Flag = "misc_phantomcam_aiming" })
-    Pc:Toggle({ Name = "Disable while scoped", Flag = "misc_phantomcam_noscope" })
-    Pc:Dropdown({ Name = "Mode", Flag = "misc_phantomcam_mode", Items = { "Barrel", "World character" }, Default = "Barrel", Tooltip = "Barrel follows the weapon's aim; World character puts the camera at your character's head" })
-    Pc:Toggle({ Name = "Hide viewmodel", Flag = "misc_phantomcam_viewmodel", Default = true, Tooltip = "World character mode: hides the first-person arms and weapon" })
-    Pc:Toggle({ Name = "Hide hat/head", Flag = "misc_phantomcam_hat", Default = true, Tooltip = "World character mode: hides your character's head and hat so they do not block the view" })
-    Pc:Slider({ Name = "Forward offset", Flag = "misc_phantomcam_forward", Min = 0, Max = 2, Default = 0.5, Decimals = 0.01, Suffix = " studs" })
-    Pc:Slider({ Name = "Camera FOV", Flag = "misc_phantomcam_fov", Min = 0, Max = 120, Default = 0, Decimals = 1, Tooltip = "0 keeps the game's FOV" })
-    Pc:Toggle({ Name = "Debug", Flag = "misc_phantomcam_debug", Tooltip = "Prints a PhantomCam status line to the console once per second" })
+    local Camera = General:Section({ Name = "Camera", Column = 1, Icon = "camera" })
+    Camera:Toggle({ Name = "Remove camera bob", Flag = "cam_nobob", Tooltip = "Removes the walking head bob from the view and the viewmodel; aim and recoil are unchanged" })
+    Camera:Toggle({ Name = "Remove scope sway", Flag = "cam_noscopesway", Tooltip = "Removes the sniper breathing sway from the view" })
+    Camera:Toggle({ Name = "Remove screen shake", Flag = "cam_noshake", Tooltip = "Removes the suppression and hit flinch shake" })
+    Camera:Toggle({ Name = "Remove acceleration tilt", Flag = "cam_notilt", Tooltip = "Removes the view tilt when you start, stop or turn while moving" })
+    Camera:Toggle({ Name = "Remove scope overlay", Flag = "cam_noscope", Tooltip = "Hides the black scope frame of sniper scopes. Also keeps the camera out of the game's direct look mode while scoped" })
+    local Tp = Camera:Toggle({ Name = "Third person", Flag = "cam_tp", Tooltip = "Pulls the view back behind your character. Aim, visibility and the server's camera position still use your first-person eye" })
+        :Keybind({ Name = "Third person key", Flag = "cam_tp_key", Default = "None", Mode = "Toggle", Sync = true })
+        :Settings("Third person", 230)
+    Tp:Slider({ Name = "Distance", Flag = "cam_tp_dist", Min = 2, Max = 20, Default = 8, Decimals = 0.1, Suffix = " studs" })
+    Tp:Slider({ Name = "Height offset", Flag = "cam_tp_up", Min = -2, Max = 4, Default = 0.5, Decimals = 0.05, Suffix = " studs" })
+    Tp:Slider({ Name = "Side offset", Flag = "cam_tp_side", Min = -4, Max = 4, Default = 0, Decimals = 0.05, Suffix = " studs" })
+    Tp:Toggle({ Name = "Wall collision", Flag = "cam_tp_collide", Default = true, Tooltip = "Pulls the camera in front of walls; parts you can walk through or cannot see are ignored" })
+    Tp:Slider({ Name = "Minimum distance", Flag = "cam_tp_min", Min = 0, Max = 8, Default = 3, Decimals = 0.1, Suffix = " studs", Tooltip = "When a wall leaves less room than this, the view stays first person" })
+    Tp:Toggle({ Name = "Keep while aiming", Flag = "cam_tp_ads", Tooltip = "Off: aiming down sights returns to first person. On: stays third person and hides the scope overlay" })
+    Tp:Toggle({ Name = "Show body", Flag = "cam_tp_body", Default = true, Tooltip = "Builds a local copy of your character with your loadout weapon. Only you see it" })
+    Tp:Toggle({ Name = "Hide viewmodel", Flag = "cam_tp_hidevm", Default = true })
+    local FovSet = Camera:Toggle({ Name = "Field of view", Flag = "world_fov", Tooltip = "Sets the game camera's base FOV; aiming zoom stays relative to it" }):Settings("Field of view", 230)
+    FovSet:Slider({ Name = "FOV", Flag = "world_fov_v", Min = 60, Max = 120, Default = 90, Decimals = 1, Suffix = " deg" })
+    FovSet:Toggle({ Name = "Dynamic scope FOV", Flag = "world_fov_dyn", Tooltip = "Blends smoothly from the FOV above to the scoped FOV below while you aim" })
+    FovSet:Slider({ Name = "Scoped FOV", Flag = "world_fov_ads", Min = 20, Max = 120, Default = 60, Decimals = 1, Suffix = " deg" })
+    FovSet:Slider({ Name = "Blend speed", Flag = "world_fov_speed", Min = 2, Max = 30, Default = 10, Decimals = 0.1 })
+    FovSet:Slider({ Name = "Scope zoom multiplier", Flag = "world_fov_mult", Min = 0.5, Max = 3, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Scales the game's own scope zoom; 1 leaves it unchanged" })
+    local StretchSet = Camera:Toggle({ Name = "Stretch resolution", Flag = "world_stretch", Tooltip = "Scales the rendered image sideways or vertically; aim maths keep using the real camera" }):Settings("Stretch resolution", 230)
+    StretchSet:Slider({ Name = "Stretch X", Flag = "world_stretch_x", Min = 0.3, Max = 1.27, Default = 0.75, Decimals = 0.01, Suffix = "x", Tooltip = "Below 1 gives the classic 4:3 stretched look" })
+    StretchSet:Slider({ Name = "Stretch Y", Flag = "world_stretch_y", Min = 0.3, Max = 1.2, Default = 1, Decimals = 0.01, Suffix = "x" })
 
     local Kn = General:Section({ Name = "Knife unlock", Column = 2, Icon = "swords" })
     Kn:Toggle({ Name = "Use selected knife", Flag = "misc_knife_on", Tooltip = "Spawns you with the knife and skin below. Client side only: the server still has your real knife, no loadout packet is sent", Callback = function() Skins.syncWeapons() end })
@@ -12861,6 +15389,28 @@ do
     Watch.label = Wt:Label({ Name = Watch.offText })
     Watch.render()
 
+    -- Misc > General > Movement (MOVEMENT.md)
+    local Mv = General:Section({ Name = "Movement", Column = 1, Icon = "zap" })
+    Mv:Toggle({ Name = "Infinite stamina", Flag = "misc_move_stamina", Tooltip = "Slides, dives and jump-slides cost no stamina and the bar stays full. Only matters with Toggle Stamina Movement on in the game's settings; turn that on to get its shorter slide cooldown and bigger stand-slide boost with no limit" })
+    Mv:Toggle({ Name = "Reduce cooldowns", Flag = "misc_move_cd_on", Tooltip = "Shortens the lockouts between slides, dives and jumps (and the vault limit) so movement can be chained" })
+    Mv:Slider({ Name = "Cooldown reduction", Flag = "misc_move_cd", Min = 0, Max = 100, Default = 50, Decimals = 1, Suffix = "%", Tooltip = "100% removes the cooldown entirely (vault included) unless Stay within game limits is on. Above about 65% the chain is faster than anything the game ships" })
+    Mv:Dropdown({ Name = "Cooldowns", Flag = "misc_move_cd_kinds", Items = { "Slide", "Dive", "Jump", "Vault" }, Multi = true, Default = { "Slide", "Dive", "Jump", "Vault" } })
+    Mv:Toggle({ Name = "Stay within game limits", Flag = "misc_move_cd_safe", Tooltip = "Never goes below the shortest cooldown the game itself uses in any movement mode (adrenaline) and leaves vault alone. Off is riskier: dives under 1.4 s apart or slides under ~0.5 s apart cannot happen in the real game, and the replay the server can request from you records them for review" })
+    Mv:Toggle({ Name = "Slide tuning", Flag = "misc_move_slide_on", Tooltip = "Changes the game's own slide numbers. The game caps slide speed at 70 studs/s" })
+    Mv:Slider({ Name = "Slide speed", Flag = "misc_move_slide_speed", Min = 1, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Initial slide speed. The game's fastest mode uses about 1.09x; higher is more likely to be pulled back by the server" })
+    Mv:Slider({ Name = "Slide friction", Flag = "misc_move_slide_friction", Min = 0.25, Max = 1.5, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Lower slides longer, higher stops sooner" })
+    local Leap = Mv:Toggle({ Name = "Leapslide", Flag = "misc_move_leap", Tooltip = "While sprinting, the key drops your stance, dives, then slides on landing. If the key is the one the game uses for crouch or slide, it does only Leapslide while you sprint and the game's crouch otherwise" })
+        :Keybind({ Name = "Leapslide key", Flag = "misc_move_leap_key", Default = "C", Mode = "Hold" })
+        :Settings("Leapslide", 230)
+    Leap:Toggle({ Name = "Lower stance first", Flag = "misc_move_leap_lower", Default = true, Tooltip = "Crouches before the dive. Off: dives straight from the sprint" })
+    Leap:Slider({ Name = "Stance to dive", Flag = "misc_move_leap_gap1", Min = 0, Max = 300, Default = 50, Decimals = 1, Suffix = " ms" })
+    Leap:Slider({ Name = "Dive to slide", Flag = "misc_move_leap_gap2", Min = 0, Max = 600, Default = 0, Decimals = 1, Suffix = " ms", Tooltip = "Extra wait after the dive. The slide always waits for landing, because the game will not slide in mid-air" })
+    Leap:Slider({ Name = "Step window", Flag = "misc_move_leap_window", Min = 100, Max = 1500, Default = 800, Decimals = 1, Suffix = " ms", Tooltip = "How long a step may wait (dive cooldown, landing) before the sequence gives up" })
+    Leap:Toggle({ Name = "Force slide", Flag = "misc_move_leap_force", Default = true, Tooltip = "By landing, your speed is usually below what the game needs to start a slide; this starts it anyway" })
+    Leap:Toggle({ Name = "Quick recover", Flag = "misc_move_leap_recover", Default = true, Tooltip = "After a leapslide, one press of sprint while holding forward stands you up at once and keeps you sprinting until you let go of forward" })
+    Leap:Toggle({ Name = "Repeat while held", Flag = "misc_move_leap_repeat", Tooltip = "Runs again whenever you are sprinting and the cooldown allows it" })
+    Leap:Slider({ Name = "Repeat delay", Flag = "misc_move_leap_rest", Min = 0, Max = 1000, Default = 0, Decimals = 1, Suffix = " ms" })
+
     local SkinSub = MiscSubs["Skin changer"]
     local Pick = SkinSub:Section({ Name = "Weapon", Column = 1, Icon = "swords" })
     Skins.scan()
@@ -12872,7 +15422,7 @@ do
     local weapons = Skins.weaponItems()
     Pick:Dropdown({ Name = "Weapon", Flag = "skin_weapon", Items = weapons, Default = weapons[1], Searchable = true, Tooltip = "Weapons you own, plus knives from Knife unlock", Callback = function(value) Skins.select(value) end })
     Skins.viewport = Pick:Viewport({ Flag = "skin_view", Height = 210, Clone = false, FOV = 40, AutoRotate = true, Hint = "Drag to rotate, wheel to zoom", EmptyText = Skins.emptyText })
-    if not Skins.viewport then Pick:Label({ Name = "Update Library.lua for the 3D preview" }) end
+    if not Skins.viewport then Pick:Label({ Name = "3D weapon preview is not available in this UI" }) end
     Pick:Dropdown({ Name = "Slot", Flag = "skin_slot", Items = { "Slot 1", "Slot 2" }, Default = "Slot 1", Callback = function(value) Skins.setSlot(value) end })
     Pick:Button({ Name = "Reset weapon", Callback = function() Skins.resetWeapon() end })
     Pick:Button({ Name = "Refresh weapons and skins", Callback = function()
@@ -12921,7 +15471,7 @@ do
     Skins.gallery = Cases:Gallery({ Flag = "skin_cases", Height = 430, TileSize = 64, Search = true, Placeholder = "Search cases / skins...", Title = "Cases", Items = Skins.galleryItems(),
         Callback = function(item, _, selected) Skins.setSkin(item.Id, selected) end })
     if not Skins.gallery then
-        Cases:Label({ Name = "Update Library.lua for the case gallery" })
+        Cases:Label({ Name = "Case gallery is not available in this UI; use the lists below" })
         Cases:Dropdown({ Name = "Case", Flag = "skin_case", Items = { "None" }, Default = "None", Searchable = true, Callback = function() Skins.syncCaseSkins() end })
         Cases:Dropdown({ Name = "Skin", Flag = "skin_pick", Items = { "None" }, Default = "None", Searchable = true, Callback = function(value)
             if Skins.syncing then return end
@@ -12959,6 +15509,24 @@ do
     chams("Clothes chams", "cloth", "First-person sleeves", Color3.fromRGB(170, 120, 255))
     chams("Gun chams", "gun", "The weapon in your hands: every part of the viewmodel weapon", Color3.fromRGB(120, 255, 170))
     Chams:Dropdown({ Name = "Cham style", Flag = "local_cham_style", Items = ChamStyle.viewNames, Default = "Classic", Tooltip = "Animates the viewmodel chams above; uses Style colour 2 and Style speed from the player chams settings" })
+    do
+        local Shade = LocalSub:Section({ Name = "Shader chams", Column = 1, Icon = "sparkles" })
+        local function layer(label, cat, tooltip, style, a, b)
+            local base = "local_" .. cat .. "_sh"
+            local popup = Shade:Toggle({ Name = label, Flag = base, Tooltip = tooltip }):Settings(label, 240)
+            popup:Dropdown({ Name = "Style", Flag = base .. "_style", Items = Local.Shader.STYLES, Default = style })
+            pickColor(popup, "Colour", base .. "_a", a)
+            pickColor(popup, "Colour 2", base .. "_b", b)
+            popup:Slider({ Name = "Speed", Flag = base .. "_speed", Min = 0, Max = 5, Default = 1, Decimals = 0.05 })
+            popup:Slider({ Name = "Shading", Flag = base .. "_shade", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01, Tooltip = "Fake lighting from the silhouette's edges; Bevel always uses full shading" })
+            popup:Slider({ Name = "Glow", Flag = base .. "_glow", Min = 0, Max = 24, Default = 8, Decimals = 1, Suffix = " px", Tooltip = "Halo outside the silhouette in Colour; 0 turns it off" })
+            if cat == "gun" then popup:Toggle({ Name = "Hide while aiming", Flag = "local_gun_sh_aim", Default = true, Tooltip = "The mask would also cover the scope lens" }) end
+        end
+        layer("Gun shader", "gun", "Screen-space shader on the weapon in your hands (Potassium only)", "Hologram", Color3.fromRGB(120, 255, 170), Color3.fromRGB(40, 140, 255))
+        layer("Arm shader", "arm", "Screen-space shader on your first-person arms, gloves and sleeves (Potassium only)", "Energy", Color3.fromRGB(255, 120, 160), Color3.fromRGB(255, 220, 120))
+        Shade:Slider({ Name = "Key tolerance", Flag = "local_sh_tol", Min = 0.02, Max = 0.4, Default = 0.08, Decimals = 0.01, Tooltip = "Raise it if colour correction or bloom leaves bare magenta or green pixels on the viewmodel; lower it if other things on screen get painted" })
+        Shade:Toggle({ Name = "Classic fallback", Flag = "local_sh_fallback", Default = true, Tooltip = "Without shader support, an enabled shader layer uses ForceField chams in its first colour instead" })
+    end
 
     local Remove = LocalSub:Section({ Name = "Remove parts", Column = 2, Icon = "eye" })
     Remove:Toggle({ Name = "Remove left arm", Flag = "local_rm_larm", Tooltip = "Hides the left arm's skin; sleeve and glove stay" })
@@ -13059,6 +15627,7 @@ do
         pickColor(Hp, "Number", key("hp_num_color"), WHITE)
         if shared then
             Hp:Dropdown({ Name = "Health bar side", Flag = "esp_hp_side", Items = { "Left", "Right" }, Default = "Left" })
+            Hp:Toggle({ Name = "Smooth health bar", Flag = "esp_hp_smooth", Default = true })
             pickColor(Hp, "Mid health", "esp_hp_mid", Color3.fromRGB(255, 210, 60))
         end
 
@@ -13191,7 +15760,7 @@ do
 end
 
 do
-    local Subs = Pages.World:SubTabs({ { "Environment", "sun" }, { "Sky", "moon" }, { "Weather", "cloud" }, { "Post-processing", "palette" }, { "Camera", "camera" } })
+    local Subs = Pages.World:SubTabs({ { "Environment", "sun" }, { "Sky", "moon" }, { "Weather", "cloud" }, { "Post-processing", "palette" }, { "Crosshair", "crosshair" } })
 
     local Env = Subs.Environment
     local function pickColor(popup, label, flagName, default, alpha)
@@ -13353,24 +15922,52 @@ do
     Dof:Slider({ Name = "Near blur", Flag = "world_dof_near", Min = 0, Max = 1, Default = 0.5, Decimals = 0.01 })
     Dof:Slider({ Name = "Far blur", Flag = "world_dof_far", Min = 0, Max = 1, Default = 0.5, Decimals = 0.01 })
     Blur:Toggle({ Name = "Screen blur", Flag = "world_blur" }):Settings("Screen blur", 200):Slider({ Name = "Blur size", Flag = "world_blur_size", Min = 0, Max = 56, Default = 8, Decimals = 0.1 })
+    do
+        local Grading = Fx:Section({ Name = "Colour grading", Column = 1, Icon = "sparkles" })
+        local gradeOpts = Grading:Toggle({ Name = "Enabled", Flag = "world_grade", Tooltip = "Full-screen HLSL grade on Potassium; elsewhere it falls back to Roblox colour correction or does nothing" }):Settings("Colour grading", 240)
+        gradeOpts:Toggle({ Name = "Roblox fallback", Flag = "world_grade_fallback", Default = true, Tooltip = "Without shader support, approximates exposure, contrast, saturation and white balance with a ColorCorrectionEffect" })
+        gradeOpts:Toggle({ Name = "Hide while menu is open", Flag = "world_grade_menu", Tooltip = "The shader also grades Roblox GUI, this menu included" })
+        Grading:Dropdown({ Name = "Preset", Flag = "world_grade_preset", Items = World.Grade.ORDER, Default = "Cinematic" })
+        Grading:Slider({ Name = "Intensity", Flag = "world_grade_amount", Min = 0, Max = 1, Default = 1, Decimals = 0.01 })
+
+        local Tone = Grading:Toggle({ Name = "Tone", Flag = "world_grade_tone", Tooltip = "Offsets on top of the preset; 0 keeps the preset as it is" }):Settings("Tone", 240)
+        Tone:Slider({ Name = "Exposure", Flag = "world_grade_exposure", Min = -2, Max = 2, Default = 0, Decimals = 0.05, Suffix = " EV" })
+        Tone:Slider({ Name = "Contrast", Flag = "world_grade_contrast", Min = -0.5, Max = 0.5, Default = 0, Decimals = 0.01 })
+        Tone:Slider({ Name = "Saturation", Flag = "world_grade_saturation", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
+        Tone:Slider({ Name = "Vibrance", Flag = "world_grade_vibrance", Min = -1, Max = 1, Default = 0, Decimals = 0.01, Tooltip = "Saturation that favours dull colours and spares skin and already vivid ones" })
+        Tone:Slider({ Name = "Temperature", Flag = "world_grade_temperature", Min = -1, Max = 1, Default = 0, Decimals = 0.01, Tooltip = "Negative is cooler, positive is warmer" })
+        Tone:Slider({ Name = "Tint", Flag = "world_grade_tint", Min = -1, Max = 1, Default = 0, Decimals = 0.01, Tooltip = "Negative is green, positive is magenta" })
+        Tone:Slider({ Name = "Filmic curve", Flag = "world_grade_filmic", Min = -1, Max = 1, Default = 0, Decimals = 0.01, Tooltip = "Soft highlight roll-off and S-curve" })
+
+        local Lens = Grading:Toggle({ Name = "Lens", Flag = "world_grade_lens", Tooltip = "Offsets on top of the preset; shader only" }):Settings("Lens", 230)
+        Lens:Slider({ Name = "Vignette", Flag = "world_grade_vignette", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
+        Lens:Slider({ Name = "Film grain", Flag = "world_grade_grain", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
+        Lens:Slider({ Name = "Sharpen", Flag = "world_grade_sharpen", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
+        Lens:Slider({ Name = "Chromatic aberration", Flag = "world_grade_chroma", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
+
+        local Wheels = Grading:Toggle({ Name = "Lift / gamma / gain", Flag = "world_grade_lgg", Tooltip = "Shadows, midtones and highlights; a colour pushes that range towards it, white is neutral. Shader only, except gain" }):Settings("Lift / gamma / gain", 240)
+        Wheels:Slider({ Name = "Lift", Flag = "world_grade_lift", Min = -0.2, Max = 0.2, Default = 0, Decimals = 0.005 })
+        pickColor(Wheels, "Lift colour", "world_grade_lift_c", WHITE)
+        Wheels:Slider({ Name = "Gamma", Flag = "world_grade_gamma", Min = 0.5, Max = 2, Default = 1, Decimals = 0.01 })
+        pickColor(Wheels, "Gamma colour", "world_grade_gamma_c", WHITE)
+        Wheels:Slider({ Name = "Gain", Flag = "world_grade_gain", Min = 0.5, Max = 1.5, Default = 1, Decimals = 0.01 })
+        pickColor(Wheels, "Gain colour", "world_grade_gain_c", WHITE)
+
+        local Split = Grading:Toggle({ Name = "Custom split tone", Flag = "world_grade_split", Tooltip = "Replaces the preset's shadow and highlight colours; shader only" }):Settings("Split tone", 240)
+        pickColor(Split, "Shadows", "world_grade_split_sc", Color3.fromRGB(0, 140, 155))
+        Split:Slider({ Name = "Shadow strength", Flag = "world_grade_split_s", Min = 0, Max = 1, Default = 0.25, Decimals = 0.01 })
+        pickColor(Split, "Highlights", "world_grade_split_hc", Color3.fromRGB(255, 155, 75))
+        Split:Slider({ Name = "Highlight strength", Flag = "world_grade_split_h", Min = 0, Max = 1, Default = 0.2, Decimals = 0.01 })
+        Split:Slider({ Name = "Balance", Flag = "world_grade_split_bal", Min = -0.5, Max = 0.5, Default = 0, Decimals = 0.01, Tooltip = "Negative gives the shadow colour more of the image" })
+    end
     local Rainbow = Env:Section({ Name = "Colour cycle", Column = 2, Icon = "palette" })
     local Rb = Rainbow:Toggle({ Name = "Rainbow", Flag = "world_rainbow", Tooltip = "Cycles the chosen colours through the rainbow" }):Settings("Rainbow", 230)
     Rb:Dropdown({ Name = "Applies to", Flag = "world_rainbow_targets", Items = { "Ambient", "Fog", "Colour shift", "Atmosphere" }, Multi = true, Default = { "Ambient" } })
     Rb:Slider({ Name = "Speed", Flag = "world_rainbow_speed", Min = 0.01, Max = 1, Default = 0.1, Decimals = 0.01 })
     Rb:Slider({ Name = "Saturation", Flag = "world_rainbow_sat", Min = 0, Max = 1, Default = 0.7, Decimals = 0.01 })
 
-    local Cam = Subs.Camera
-    local Fov = Cam:Section({ Name = "Camera", Column = 1, Icon = "camera" })
-    local FovSet = Fov:Toggle({ Name = "Field of view", Flag = "world_fov", Tooltip = "Sets the game camera's base FOV; aiming zoom stays relative to it" }):Settings("Field of view", 230)
-    FovSet:Slider({ Name = "FOV", Flag = "world_fov_v", Min = 60, Max = 120, Default = 90, Decimals = 1, Suffix = " deg" })
-    FovSet:Toggle({ Name = "Dynamic scope FOV", Flag = "world_fov_dyn", Tooltip = "Blends smoothly from the FOV above to the scoped FOV below while you aim" })
-    FovSet:Slider({ Name = "Scoped FOV", Flag = "world_fov_ads", Min = 20, Max = 120, Default = 60, Decimals = 1, Suffix = " deg" })
-    FovSet:Slider({ Name = "Blend speed", Flag = "world_fov_speed", Min = 2, Max = 30, Default = 10, Decimals = 0.1 })
-    FovSet:Slider({ Name = "Scope zoom multiplier", Flag = "world_fov_mult", Min = 0.5, Max = 3, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Scales the game's own scope zoom; 1 leaves it unchanged" })
-    local StretchSet = Fov:Toggle({ Name = "Stretch resolution", Flag = "world_stretch", Tooltip = "Scales the rendered image sideways or vertically; aim maths keep using the real camera" }):Settings("Stretch resolution", 230)
-    StretchSet:Slider({ Name = "Stretch X", Flag = "world_stretch_x", Min = 0.3, Max = 1.27, Default = 0.75, Decimals = 0.01, Suffix = "x", Tooltip = "Below 1 gives the classic 4:3 stretched look" })
-    StretchSet:Slider({ Name = "Stretch Y", Flag = "world_stretch_y", Min = 0.3, Max = 1.2, Default = 1, Decimals = 0.01, Suffix = "x" })
-    local Cross = Cam:Section({ Name = "Crosshair", Column = 2, Icon = "crosshair" })
+    local Cam = Subs.Crosshair
+    local Cross = Cam:Section({ Name = "Crosshair", Column = 1, Icon = "crosshair" })
     local Ch = Cross:Toggle({ Name = "Custom crosshair", Flag = "cross_on" }):Settings("Crosshair", 230)
     pickColor(Ch, "Crosshair", "cross_color", Color3.fromRGB(120, 255, 170))
     Ch:Toggle({ Name = "Hide game crosshair", Flag = "cross_hide_game", Tooltip = "Hides Phantom Forces' own hipfire crosshair while Custom crosshair is on; it comes back when either is turned off" })
@@ -13428,6 +16025,8 @@ do
     MarkerMore:Slider({ Name = "Thickness", Flag = "hit_marker_thick", Min = 1, Max = 5, Default = 1, Decimals = 1, Suffix = " px" })
     MarkerMore:Slider({ Name = "Gap", Flag = "hit_marker_gap", Min = 0, Max = 20, Default = 3, Decimals = 1, Suffix = " px" })
     MarkerMore:Toggle({ Name = "Outline", Flag = "hit_marker_outline", Default = true })
+    MarkerMore:Toggle({ Name = "Glow", Flag = "hit_marker_glow", Default = true, Tooltip = "Soft wide pass under each stroke" })
+    MarkerMore:Toggle({ Name = "Headshot and kill ring", Flag = "hit_marker_ring", Default = true })
     MarkerMore:Depends({ { "hit_marker_kill", true } }, function(box)
         box:Slider({ Name = "Kill marker size", Flag = "hit_marker_kill_size", Min = 1, Max = 3, Default = 1.5, Decimals = 0.05, Suffix = "x" })
     end)
@@ -13536,6 +16135,19 @@ do
     Notice:Toggle({ Name = "Killcam notice", Flag = "killcam_notify", Default = true, Tooltip = "Estimate: the player you kill watches you on their killcam for up to 5 s, but they may skip it after 0.5 s and the game does not tell us. Closes early when they respawn, you die, they leave or the round ends" })
     Notice:Toggle({ Name = "Notice sound", Flag = "killcam_sound" })
     Notice:Toggle({ Name = "Debug kill events", Flag = "misc_debug_kills", Tooltip = "Prints one line per death event to the console (F9): victim, attacker, forced, the game thread identity and which kill features fired" })
+    do
+        local Pulse = Kills:Section({ Name = "Screen pulse", Column = 3, Icon = "zap" })
+        local function pulse(label, kind, tooltip, color, strength, time, chroma)
+            local base = "fx_pulse_" .. kind
+            local popup = Pulse:Toggle({ Name = label, Flag = base, Tooltip = tooltip }):Settings(label, 230)
+            pickColor(popup, "Edge colour", base .. "_color", color)
+            popup:Slider({ Name = "Strength", Flag = base .. "_str", Min = 0.05, Max = 1, Default = strength, Decimals = 0.01 })
+            popup:Slider({ Name = "Duration", Flag = base .. "_time", Min = 0.05, Max = 1.5, Default = time, Decimals = 0.05, Suffix = " s" })
+            popup:Slider({ Name = "Colour split", Flag = base .. "_chroma", Min = 0, Max = 24, Default = chroma, Decimals = 1, Suffix = " px", Tooltip = "Chromatic aberration at the screen edge" })
+        end
+        pulse("Kill pulse", "kill", "Colour split and edge flash on your kills (Potassium only)", Color3.fromRGB(255, 60, 60), 0.7, 0.45, 10)
+        pulse("Hit pulse", "hit", "A smaller pulse on every hit (Potassium only)", WHITE, 0.25, 0.15, 3)
+    end
 
     local Bullets = Subs.Bullets
     local Trace = Bullets:Section({ Name = "Bullet tracers", Column = 1, Icon = "zap" })
@@ -13548,6 +16160,9 @@ do
     Trace:Slider({ Name = "Tracer lifetime", Flag = "trace_time", Min = 0.5, Max = 10, Default = 4, Decimals = 0.1, Suffix = " s" })
     Trace:Slider({ Name = "Tracer width", Flag = "trace_width", Min = 0.2, Max = 3, Default = 1, Decimals = 0.1, Suffix = "x" })
     Trace:Toggle({ Name = "Hide the game's beam", Flag = "trace_hide_beam", Default = true, Tooltip = "Turns off the game's own tracer beam on bullets that get a custom tracer" })
+    Trace:Toggle({ Name = "Travel animation", Flag = "trace_travel", Default = true, Tooltip = "Draws the tracer out at bullet speed" })
+    Trace:Slider({ Name = "Taper", Flag = "trace_taper", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01, Tooltip = "Thinner and fainter toward the muzzle" })
+    Trace:Slider({ Name = "Fade time", Flag = "trace_fade_time", Min = 0.1, Max = 2, Default = 0.6, Decimals = 0.05, Suffix = " s" })
     local Style = Bullets:Section({ Name = "Tracer style", Column = 2, Icon = "sparkles" })
     local Glow = Style:Toggle({ Name = "Tracer glow", Flag = "trace_glow", Tooltip = "Full-bright beam plus a wider additive halo behind it" }):Settings("Tracer glow", 230)
     Glow:Slider({ Name = "Glow strength", Flag = "trace_glow_strength", Min = 0, Max = 10, Default = 4, Decimals = 0.1 })
@@ -13577,979 +16192,91 @@ do
 end
 
 do
-    local FOLDER = "Aster/PhantomForces"
-    pcall(function()
-        if makefolder and isfolder then
-            if not isfolder("Aster") then makefolder("Aster") end
-            if not isfolder(FOLDER) then makefolder(FOLDER) end
-        end
-    end)
-    local Tab = LibWindow:AddTab("Settings", "settings")
-    local native = type(Tab.AddSubTab) == "function"
-    local MenuSub = native and Tab:AddSubTab("Menu", "keyboard") or Tab
-    local ThemeSub = native and Tab:AddSubTab("Theme", "palette") or Tab
-    local ConfigSub = native and Tab:AddSubTab("Config", "save") or Tab
-
-    local Menu = MenuSub:AddLeftGroupbox("Menu", "keyboard")
-    Menu:AddLabel("Menu key"):AddKeyPicker("MenuKeybind", { Default = "Delete", Mode = "Toggle", Text = "Menu key", NoUI = true })
-    Library.ToggleKeybind = Options.MenuKeybind
-    escapeUnbinds("MenuKeybind", "Delete")
-    Menu:AddToggle("menu_hide_cursor", { Text = "Hide game cursor", Default = true })
-    Toggles.menu_hide_cursor:OnChanged(function() pcall(function() Library:SetHideGameCursor(Toggles.menu_hide_cursor.Value) end) end)
-    Menu:AddToggle("menu_watermark", { Text = "Watermark", Default = true })
-    Menu:AddToggle("menu_keybinds", { Text = "Keybind list", Default = false })
-    Toggles.menu_watermark:OnChanged(function() pcall(function() Library:SetWatermarkVisibility(Toggles.menu_watermark.Value) end) end)
-    Toggles.menu_keybinds:OnChanged(function() pcall(function() Library:SetKeybindListVisibility(Toggles.menu_keybinds.Value) end) end)
-    if type(Library.SetNotifyCorner) == "function" then
-        Menu:AddDropdown("menu_notify_corner", {
-            Text = "Notification corner",
-            Values = { "Top Left", "Top Center", "Top Right", "Bottom Left", "Bottom Center", "Bottom Right" },
-            Default = 1,
-        })
-        Options.menu_notify_corner:OnChanged(function() pcall(function() Library:SetNotifyCorner(Options.menu_notify_corner.Value) end) end)
-    end
-    Menu:AddButton("Test notification", function() Library:Notify("Aster notification test", 3) end)
-    Menu:AddButton({ Text = "Unload Aster", Func = function() Library:Unload() end, DoubleClick = true, Tooltip = "Double click to unload" })
-
-    ThemeManager:SetLibrary(Library)
-    SaveManager:SetLibrary(Library)
-    ThemeManager:SetFolder(FOLDER)
-    SaveManager:SetFolder(FOLDER)
-    ThemeManager.HudToggles = false
-    if native and ThemeManager.CreateColors then
-        ThemeManager:CreateColors(ThemeSub:AddLeftGroupbox("Colors", "palette"))
-        ThemeManager:CreatePresets(addBox(ThemeSub, 2, "Presets", "folder"))
-        ThemeManager:CreateAppearance(addBox(ThemeSub, 3, "Appearance", "monitor"))
-        ThemeManager:Finalize()
-    elseif ThemeManager.ApplyToTab then
-        ThemeManager:ApplyToTab(ThemeSub)
-    else
-        Library:Notify("Outdated ThemeManager: upload addons/ThemeManager.lua from the latest release", 10)
-    end
+    stage("building settings", 0.85)
     SaveManager:IgnoreThemeSettings()
-    SaveManager:SetIgnoreIndexes({ "MenuKeybind", "menu_notify_corner", "ui_view_Legit", "ui_view_ESP", "ui_view_World", "ui_view_FX", "ui_view_Misc" })
     local skinIndexes = { "skin_class", "skin_search", "skin_weapon", "skin_slot", "skin_tex_color", "skin_brick_color", "skin_material",
         "skin_preset_src", "skin_preset", "skin_preset_name", "skin_preset_search", "skin_preset_weapon", "skin_case", "skin_pick", "skin_view", "skin_cases" }
     for _, spec in ipairs(Skins.sliders) do skinIndexes[#skinIndexes + 1] = spec.flag end
     SaveManager:SetIgnoreIndexes(skinIndexes)
-    SaveManager:BuildConfigSection(ConfigSub)
-
-    if type(Library.GetLayout) == "function" and type(Library.SetLayout) == "function" then
-        local Http = game:GetService("HttpService")
-        local function withConfig(manager, name, apply)
-            local path = tostring(manager.Folder) .. "/settings/" .. tostring(name) .. ".json"
-            local data = Http:JSONDecode(readfile(path))
-            if type(data) == "table" then apply(data, path) end
-        end
-        local function watch(key, run)
-            local real, used = Library[key], false
-            Library[key] = function(...) used = true return real(...) end
-            local ran, ok, problem = pcall(run)
-            Library[key] = real
-            if not ran then error(ok, 0) end
-            return used, ok, problem
-        end
-        Util.hook(SaveManager, "Save", function(original)
-            return function(self, name)
-                local native, ok, problem = watch("GetLayout", function() return original(self, name) end)
-                if ok and not native then
-                    Util.guard("layout-save", withConfig, self, name, function(data, path)
-                        local layout = Library:GetLayout()
-                        if type(layout) == "table" then
-                            data.layout = layout
-                            writefile(path, Http:JSONEncode(data))
-                        end
-                    end)
-                end
-                return ok, problem
+    local settings = LibWindow:Builtins({})
+    -- phantom.lua had no panic key; the built-in one would only announce "everything disabled"
+    pcall(function() settings.PanicKey:Destroy() end)
+    local menu = settings.Cards and settings.Cards.menu
+    if menu then
+        menu:Toggle({ name = "Hide game cursor", flag = "menu_hide_cursor", default = true, tip = "Hides the game's mouse icon while the menu and its cursor are shown" })
+        local armed
+        menu:Button({ name = "Unload Aster", tip = "Double click to unload", callback = function(button)
+            local now = os.clock()
+            if armed and now - armed <= 0.5 then
+                armed = nil
+                Library:Unload()
+                return
             end
-        end)
-        Util.hook(SaveManager, "Load", function(original)
-            return function(self, name)
-                local native, ok, problem = watch("SetLayout", function() return original(self, name) end)
-                if ok and not native then
-                    Util.guard("layout-load", withConfig, self, name, function(data)
-                        if type(data.layout) == "table" then Library:SetLayout(data.layout) end
-                    end)
+            armed = now
+            button:SetText("Are you sure?")
+            task.delay(0.5, function()
+                if armed == now then
+                    armed = nil
+                    pcall(button.SetText, button, "Unload Aster")
                 end
-                return ok, problem
-            end
-        end)
+            end)
+        end })
     end
+    pcall(function() ThemeManager:ApplyToTab(settings.Tab) end)
+    pcall(function() SaveManager:BuildConfigSection(settings.Tab) end)
 end
 
-local PHANTOMCAM_SOURCE = [==[
-local SOURCE_URL = "https://raw.githubusercontent.com/SoSpoof/Phantom-cam/main/phantomcam.lua"
-
-local HOST = getgenv().PhantomCamHost == true
-getgenv().PhantomCamHost = nil
-
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local Workspace = game:GetService("Workspace")
-
-local MAX_TURN = 0.6
-local MAX_PITCH = 1.5
-local MAX_SHIFT = 1.5
-local MAX_BODY = 2.5
-local REST_RATE = 0.5
-local SWAY_MOVE = 0.35
-local STALE = 0.05
-local EYE = Vector3.new(0, 0.125, 0)
-
-for _, name in ipairs({ "PhantomCamApi", "PhantomCam" }) do
-    local previous = getgenv()[name]
-    if type(previous) == "table" and type(previous.Destroy) == "function" then pcall(previous.Destroy) end
-    getgenv()[name] = nil
-end
-
-local HookChain = {}
-
-function HookChain.add(object, id, priority, fn)
-    local chain = rawget(object, "__hookchain")
-    if not chain then
-        chain = { list = {}, orig = rawget(object, "postStep") }
-        chain.wrapper = function(self, dt)
-            local orig = chain.orig
-            local a, b = nil, nil
-            if orig then a, b = orig(self, dt) end
-            local snapshot = table.move(chain.list, 1, #chain.list, 1, {})
-            for _, entry in ipairs(snapshot) do pcall(entry.fn, self, dt) end
-            return a, b
-        end
-        local set, problem = pcall(function() object.postStep = chain.wrapper end)
-        if not set then return false, problem end
-        rawset(object, "__hookchain", chain)
-    end
-    for index, entry in ipairs(chain.list) do
-        if entry.id == id then table.remove(chain.list, index) break end
-    end
-    table.insert(chain.list, { id = id, priority = priority, fn = fn })
-    table.sort(chain.list, function(a, b) return a.priority < b.priority end)
-    return true
-end
-
-function HookChain.has(object, id)
-    local chain = rawget(object, "__hookchain")
-    if not chain then return false end
-    for _, entry in ipairs(chain.list) do
-        if entry.id == id then return true end
-    end
-    return false
-end
-
-function HookChain.remove(object, id)
-    local chain = rawget(object, "__hookchain")
-    if not chain then return end
-    for index, entry in ipairs(chain.list) do
-        if entry.id == id then table.remove(chain.list, index) break end
-    end
-    if #chain.list == 0 and rawget(object, "postStep") == chain.wrapper then
-        pcall(function() object.postStep = chain.orig end)
-        rawset(object, "__hookchain", nil)
-    end
-end
-
-local Cam = {
-    settings = {
-        strength = 2.5, smoothing = 0, position = 0, roll = false, onlyAiming = false, noScope = false,
-        mode = "Barrel", hideViewmodel = true, hideHat = true, forward = 0.5, fov = 0, sway = 1, debug = false,
-    },
-    mods = {},
-    fails = {},
-    why = {},
-    hidden = { view = {}, hat = {} },
-    scanAt = { view = 0, hat = 0 },
-    passes = { hook = 0, bind = 0, rs = 0 },
-    amount = 0,
-    running = false,
-    warned = {},
-    bindName = "pc" .. tostring(math.random(100000, 999999)),
-    retryAt = 0,
-    attachAt = 0,
-    bodyAt = 0,
-    debugAt = 0,
-    token = 0,
-    kept = 0,
-    lost = 0,
-    frameDt = 1 / 60,
-    info = {},
-    keys = {},
-}
-
-local function note(key, ...)
-    if Cam.warned[key] then return end
-    Cam.warned[key] = true
-    warn("[PhantomCam]", ...)
-end
-
-local function wrap(angle)
-    return (angle + math.pi) % (math.pi * 2) - math.pi
-end
-
-local function same(a, b)
-    return a.Position == b.Position and a.LookVector == b.LookVector and a.UpVector == b.UpVector
-end
-
-local function limit(vector, max)
-    local size = vector.Magnitude
-    if size > max then return vector * (max / size) end
-    return vector
-end
-
-local function vec(v)
-    return string.format("(%.1f,%.1f,%.1f)", v.X, v.Y, v.Z)
-end
-
-local function bind(name, priority, fn)
-    local ok = pcall(function() RunService:BindToRenderStep(name, priority, fn) end)
-    if ok then
-        return function() pcall(function() RunService:UnbindFromRenderStep(name) end) end, true
-    end
-    local connection = RunService.RenderStepped:Connect(fn)
-    return function() connection:Disconnect() end, false
-end
-
-local function lastPriority()
-    local ok, value = pcall(function() return Enum.RenderPriority.Last.Value end)
-    return ok and type(value) == "number" and value or 2000
-end
-
-local function debugOn()
-    return Cam.settings.debug == true or getgenv().PhantomCamDebug == true
-end
-
-function Cam.req(name)
-    local requireFn
-    pcall(function() requireFn = getrenv().shared.require end)
-    local why = "getrenv().shared.require missing (not inside the game's actor?)"
-    if type(requireFn) == "function" then
-        local ok, module = pcall(requireFn, name)
-        if ok and type(module) == "table" then return module end
-        why = ok and ("shared.require returned " .. type(module)) or tostring(module)
-    end
-    if type(getloadedmodules) == "function" then
-        local found
-        pcall(function()
-            for _, loaded in ipairs(getloadedmodules()) do
-                if loaded.Name == name then
-                    local okRequire, result = pcall(require, loaded)
-                    if okRequire and type(result) == "table" then found = result return end
-                end
-            end
-        end)
-        if found then return found end
-    end
-    return nil, why
-end
-
-function Cam.load()
-    if Cam.mods.CharacterInterface and Cam.mods.CameraInterface then return end
-    local now = os.clock()
-    if now < Cam.retryAt then return end
-    Cam.retryAt = now + 3
-    for _, name in ipairs({ "CharacterInterface", "CameraInterface" }) do
-        if not Cam.mods[name] then
-            local module, why = Cam.req(name)
-            if module then
-                Cam.mods[name] = module
-            else
-                Cam.fails[name] = (Cam.fails[name] or 0) + 1
-                Cam.why[name] = why
-                if Cam.fails[name] >= 2 then
-                    note("load" .. name, "cannot load " .. name .. ": " .. tostring(why) .. (name == "CameraInterface" and " - no camera hook, render-step fallback only" or " - no weapon/barrel data"))
-                end
-            end
-        end
-    end
-end
-
-function Cam.weapon()
-    local interface = Cam.mods.CharacterInterface
-    if not interface then return nil, "no CharacterInterface" end
-    local why
-    local ok, weapon = pcall(function()
-        if not interface.isAlive() then why = "dead" return nil end
-        local character = interface.getCharacterObject()
-        if not character then why = "no character object" return nil end
-        local controller = character:getWeaponController()
-        if not controller then why = "no weapon controller" return nil end
-        local active = controller:getActiveWeapon()
-        if not active then why = "no active weapon" end
-        return active
-    end)
-    if not ok then return nil, "error: " .. tostring(weapon) end
-    if type(weapon) == "table" then return weapon end
-    return nil, why
-end
-
-function Cam.barrel(weapon)
-    if type(weapon.getBarrelCFrame) ~= "function" then return nil, "weapon has no getBarrelCFrame" end
-    local ok, frame = pcall(weapon.getBarrelCFrame, weapon)
-    if not ok then return nil, "getBarrelCFrame error: " .. tostring(frame) end
-    if typeof(frame) ~= "CFrame" then return nil, "getBarrelCFrame returned " .. typeof(frame) end
-    local position, look = frame.Position, frame.LookVector
-    if position ~= position or look ~= look then return nil, "barrel is NaN" end
-    return frame
-end
-
-function Cam.aiming(weapon)
-    if type(weapon.isAiming) ~= "function" then return false end
-    local ok, state = pcall(weapon.isAiming, weapon)
-    return ok and state == true
-end
-
-function Cam.zoom(weapon)
-    if type(weapon.getActiveAimStats) ~= "function" then return 1 end
-    local ok, stats = pcall(weapon.getActiveAimStats, weapon)
-    if not ok or type(stats) ~= "table" then return 1 end
-    local total = 1
-    for _, stat in ipairs(stats) do
-        local magnify = type(stat.sightmagspring) == "table" and stat.sightmagspring.p
-        local zoom = stat.zoom
-        if type(zoom) == "number" and zoom > 0 and type(magnify) == "number" then
-            total = total * zoom ^ math.clamp(magnify, 0, 1)
-        end
-    end
-    return total
-end
-
-function Cam.head()
-    local ok, position = pcall(function()
-        local character = game:GetService("Players").LocalPlayer.Character
-        local head = character and character:FindFirstChild("Head")
-        if head and head.Parent then return head.Position end
-        local interface = Cam.mods.CharacterInterface
-        local object = interface and interface.getCharacterObject()
-        local root = object and object:getRealRootPart()
-        if root then return root.Position + Vector3.new(0, 1.5, 0) end
-        return nil
-    end)
-    if ok and typeof(position) == "Vector3" and position == position then return position end
-    return nil
-end
-
-function Cam.isAlive()
-    local interface = Cam.mods.CharacterInterface
-    if interface then
-        local ok, alive = pcall(interface.isAlive)
-        if ok then return alive == true end
-    end
-    return Cam.head() ~= nil
-end
-
-function Cam.detach()
-    local object = Cam.hooked
-    Cam.hooked = nil
-    if object then HookChain.remove(object, "phantomcam") end
-end
-
-function Cam.attach(now)
-    if now < Cam.attachAt then return end
-    Cam.attachAt = now + 0.25
-    local interface = Cam.mods.CameraInterface
-    if not interface or type(interface.getActiveCamera) ~= "function" then return end
-    local ok, object = pcall(interface.getActiveCamera, "MainCamera", true)
-    if not (ok and type(object) == "table") then
-        Cam.hookWhy = ok and "no MainCamera active (menu/spectate)" or tostring(object)
-        return
-    end
-    if Cam.hooked == object and HookChain.has(object, "phantomcam") then
-        if Cam.passes.hook == 0 and now - Cam.hookedAt > 3 and Cam.isAlive() then
-            note("hookdead", "camera hook installed but the game never called it - relying on render-step passes")
-        end
-        return
-    end
-    Cam.detach()
-    local token = Cam.token
-    local function hook(self, dt)
-        if Cam.running and Cam.token == token then Cam.run("hook", type(dt) == "number" and dt or nil) end
-    end
-    local set, problem = HookChain.add(object, "phantomcam", 10, hook)
-    if not set then
-        Cam.hookWhy = "cannot set postStep: " .. tostring(problem)
-        note("hookset", Cam.hookWhy)
-        return
-    end
-    Cam.hooked, Cam.hookedAt, Cam.hookWhy = object, now, nil
-end
-
-function Cam.bodyDestroy()
-    local body = Cam.body
-    Cam.body, Cam.bodyPos, Cam.bodyVel, Cam.bodyAccel, Cam.bodyStance, Cam.bodySprint, Cam.bodyRest = nil, nil, nil, nil, nil, nil, nil
-    if not body then return end
-    pcall(function() body:unqueueWelds() end)
-    pcall(function() body:Destroy() end)
-end
-
-function Cam.bodyBuild(now)
-    if Cam.body or now < Cam.bodyAt then return end
-    Cam.bodyAt = now + 3
-    local class, why = Cam.req("ThirdPersonObject")
-    if not (class and type(class.new) == "function") then
-        Cam.bodyWhy = "ThirdPersonObject unavailable: " .. tostring(why)
-        note("bodyclass", Cam.bodyWhy .. " - using synthesized head motion")
-        return
-    end
-    local weapons = {}
-    local stub = {
-        getActiveWeaponIndex = function() return 1 end,
-        getWeaponObjects = function() return weapons end,
-        getWeaponObject = function() return nil end,
-        isEnemy = function() return false end,
-        _posspring = { p = Vector3.zero },
-    }
-    local player = game:GetService("Players").LocalPlayer
-    local ok, body = pcall(class.new, player, Vector3.zero, stub)
-    if not (ok and type(body) == "table") then
-        Cam.bodyWhy = "ThirdPersonObject.new failed: " .. tostring(body)
-        note("bodynew", Cam.bodyWhy .. " - using synthesized head motion")
-        return
-    end
-    pcall(function() body._rootPart.Parent = nil end)
+-- the library never frees the mouse and PF locks it to the centre: port the old library's modal button and cursor
+do
+    local BIND = "AsterMenuMouse"
+    local saved, open = {}, false
+    local modal = Instance.new("TextButton")
+    modal.Name, modal.Text, modal.AutoButtonColor, modal.BackgroundTransparency, modal.Size = "Modal", "", false, 1, UDim2.fromOffset(0, 0)
+    modal.Modal = true
+    pcall(function() modal.Parent = LibWindow.Frame end)
+    local arrows = {}
     pcall(function()
-        body._leftFoot.makesound = false
-        body._rightFoot.makesound = false
-        body._equipSpring.p, body._equipSpring.t = 1, 1
-    end)
-    Cam.body, Cam.bodyWhy = body, nil
-end
-
-function Cam.bodyHead(frame, dt, now)
-    local interface = Cam.mods.CharacterInterface
-    if not interface then return nil end
-    Cam.bodyBuild(now)
-    local body = Cam.body
-    if not body then return nil end
-    local ok, head = pcall(function()
-        local object = interface.getCharacterObject()
-        local position = object:getRealRootPart().Position
-        local velocity = Vector3.zero
-        local accel = Vector3.zero
-        if Cam.bodyPos then
-            local alpha = 1 - math.exp(-dt * 20)
-            local rawVelocity = limit((position - Cam.bodyPos) / dt, 60)
-            velocity = Cam.bodyVel + (rawVelocity - Cam.bodyVel) * alpha
-            accel = Cam.bodyAccel + (limit((velocity - Cam.bodyVel) / dt, 200) - Cam.bodyAccel) * (1 - math.exp(-dt * 10))
-        end
-        Cam.bodyPos, Cam.bodyVel, Cam.bodyAccel = position, velocity, accel
-        local mode = object:getMovementMode()
-        if mode ~= Cam.bodyStance then Cam.bodyStance = mode body:setStance(mode) end
-        local sprint = object:isSprinting() == true
-        if sprint ~= Cam.bodySprint then Cam.bodySprint = sprint body:setSprint(sprint) end
-        local pitch, yaw = frame:ToOrientation()
-        local camera = Cam.hooked
-        local angles = camera and camera:getAngles()
-        if typeof(angles) ~= "Vector3" then angles = Vector3.new(pitch, yaw, 0) end
-        local root = CFrame.new(position) * CFrame.Angles(0, body:getBaseAngle(), 0)
-        body:step(true, root, velocity, angles, angles, accel, dt)
-        local cframe = body._neckWeld:getCFrame()
-        if typeof(cframe) ~= "CFrame" then cframe = body._head.CFrame end
-        return cframe
-    end)
-    if ok and typeof(head) == "CFrame" and head.Position == head.Position then return head end
-    Cam.bodyWhy = "body step failed: " .. tostring(head)
-    note("bodystep", Cam.bodyWhy .. " - using synthesized head motion")
-    Cam.bodyDestroy()
-    Cam.bodyAt = now + 10
-    return nil
-end
-
-function Cam.collectView(camera)
-    local list = {}
-    local ok, children = pcall(camera.GetChildren, camera)
-    if not (ok and type(children) == "table") then return list end
-    for _, child in ipairs(children) do
-        if child.ClassName == "Model" then
-            local okDescendants, descendants = pcall(child.GetDescendants, child)
-            for _, part in ipairs(okDescendants and descendants or {}) do
-                if part:IsA("BasePart") then list[#list + 1] = part end
-            end
-        end
-    end
-    return list
-end
-
-function Cam.collectHat()
-    local list = {}
-    pcall(function()
-        local character = game:GetService("Players").LocalPlayer.Character
-        if not character then return end
-        local head = character:FindFirstChild("Head")
-        if head then list[#list + 1] = head end
-        for _, child in ipairs(character:GetChildren()) do
-            if child.ClassName == "Accessory" or child.ClassName == "Hat" then
-                for _, part in ipairs(child:GetDescendants()) do
-                    if part:IsA("BasePart") then list[#list + 1] = part end
-                end
-            end
+        for index, size in ipairs({ 19, 17 }) do
+            local arrow = Instance.new("ImageLabel")
+            arrow.Name, arrow.Image, arrow.BackgroundTransparency, arrow.Rotation = "Cursor", "http://www.roblox.com/asset/?id=4292970642", 1, -45
+            arrow.Size, arrow.ZIndex, arrow.ImageColor3, arrow.Visible = UDim2.fromOffset(size, size), 99 + index, BLACK, false
+            arrow.Parent = Library.Gui.Toast
+            arrows[index] = arrow
         end
     end)
-    return list
-end
-
-function Cam.restoreHidden(kind)
-    for part, original in pairs(Cam.hidden[kind]) do
-        pcall(function() part.LocalTransparencyModifier = original end)
-    end
-    Cam.hidden[kind] = {}
-    Cam.scanAt[kind] = 0
-end
-
-function Cam.syncHidden(kind, want, collect, now)
-    if not want then
-        if next(Cam.hidden[kind]) then Cam.restoreHidden(kind) end
-        return
-    end
-    if now < Cam.scanAt[kind] then return end
-    Cam.scanAt[kind] = now + 0.25
-    local store = Cam.hidden[kind]
-    for _, part in ipairs(collect()) do
-        if store[part] == nil then
-            local ok, original = pcall(function() return part.LocalTransparencyModifier end)
-            store[part] = ok and type(original) == "number" and original or 0
-        end
-        pcall(function() part.LocalTransparencyModifier = 1 end)
-    end
-end
-
-function Cam.applyFov(camera, value)
-    if camera.FieldOfView ~= Cam.fovWritten then Cam.fovGame = camera.FieldOfView end
-    if value >= 20 then
-        camera.FieldOfView = value
-        Cam.fovWritten = value
-    elseif Cam.fovWritten then
-        if camera.FieldOfView == Cam.fovWritten then camera.FieldOfView = Cam.fovGame end
-        Cam.fovWritten = nil
-    end
-end
-
-function Cam.reset()
-    Cam.amount, Cam.smoothed, Cam.written, Cam.rest, Cam.swayRest, Cam.pending = 0, nil, nil, nil, nil, false
-end
-
-function Cam.clear()
-    Cam.smoothed, Cam.written, Cam.rest, Cam.swayRest, Cam.pending = nil, nil, nil, nil, false
-end
-
-function Cam.report(now)
-    if not debugOn() or now < Cam.debugAt then return end
-    Cam.debugAt = now + 1
-    local i = Cam.info
-    local hook
-    if Cam.hooked then
-        hook = "hooked calls=" .. Cam.passes.hook
-    elseif Cam.mods.CameraInterface then
-        hook = "none (" .. tostring(Cam.hookWhy or "pending") .. ")"
-    else
-        hook = "no CameraInterface (" .. tostring(Cam.why.CameraInterface) .. ")"
-    end
-    local body = i.world and (Cam.body and "thirdperson" or ("synth (" .. tostring(Cam.bodyWhy or "pending") .. ")")) or "n/a"
-    local readback = Cam.lost == 0 and "ok" or ("OVERWRITTEN " .. tostring(Cam.lostBy))
-    local camera = Workspace.CurrentCamera
-    warn("[PhantomCam]", string.format(
-        "mode=%s active=%s src=%s hook=[%s] passes h/b/r=%d/%d/%d prio=%s weapon=%s barrel=%s body=%s amount=%.2f offset=%.1fdeg/%.2fst game=%s final=%s readback=%s kept/lost=%d/%d fov=%.1f gamecam=%s",
-        i.world and "World" or "Barrel", tostring(Cam.running), tostring(i.source), hook,
-        Cam.passes.hook, Cam.passes.bind, Cam.passes.rs, tostring(Cam.prio),
-        i.weapon and "yes" or ("no: " .. tostring(i.weaponWhy)),
-        i.barrel and "yes" or ("no: " .. tostring(i.barrelWhy)),
-        body, Cam.amount, i.deg or 0, i.studs or 0,
-        i.game and vec(i.game.Position) or "-", i.final and vec(i.final.Position) or "-",
-        readback, Cam.kept, Cam.lost, camera and camera.FieldOfView or 0, tostring(i.gamecam or "-")))
-end
-
-function Cam.step(source, dt)
-    local camera = Workspace.CurrentCamera
-    if not camera then return end
-    local now = os.clock()
-    Cam.passes[source] = (Cam.passes[source] or 0) + 1
-    local current = camera.CFrame
-    local frame = current
-    if source ~= "hook" then Cam.attach(now) end
-    if Cam.written then
-        local untouched = same(current, Cam.written)
-        if Cam.pending and Cam.pendingSource ~= source and now - Cam.writtenAt < math.min(0.012, Cam.frameDt * 0.5) then
-            Cam.pending = false
-            if untouched then
-                Cam.kept = Cam.kept + 1
-            else
-                Cam.lost = Cam.lost + 1
-                Cam.lostBy = Cam.pendingSource .. " then " .. source
-                if Cam.lost >= 10 and Cam.lost > Cam.kept then
-                    note("lost", "the game overwrites the camera after PhantomCam writes it (" .. Cam.lost .. " of " .. (Cam.lost + Cam.kept) .. " frames, " .. Cam.lostBy .. ")")
-                end
-            end
-        end
-        if untouched then
-            frame = Cam.gameCFrame or current
-            if now - Cam.writtenAt < STALE then return end
+    local function step()
+        UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+        UserInputService.MouseIconEnabled = not flag("menu_hide_cursor", true) and saved.icon or false
+        local pos = UserInputService:GetMouseLocation()
+        local at = UDim2.fromOffset(pos.X, pos.Y - 1)
+        if arrows[2] then
+            arrows[2].ImageColor3 = Library.Theme:Get("accent")
+            arrows[2].Position, arrows[1].Position = at, at - UDim2.fromOffset(1, 1)
         end
     end
-    Cam.gameCFrame = frame
-    local elapsed = math.clamp(now - (Cam.clock or now), 1 / 240, 0.1)
-    dt = math.clamp(dt or elapsed, 1 / 240, 0.1)
-    Cam.clock = now
-    Cam.frameDt = Cam.frameDt + (elapsed - Cam.frameDt) * 0.1
-
-    Cam.load()
-    local s = Cam.settings
-    local world = s.mode == "World character"
-    local info = Cam.info
-    info.world, info.source, info.game = world, source, frame
-    local object = Cam.hooked
-    if source == "hook" and object and type(object.getCFrame) == "function" then
-        local okFrame, own = pcall(object.getCFrame, object)
-        if okFrame and typeof(own) == "CFrame" then info.gamecam = same(own, current) and "match" or "differs" end
-    end
-    local function hiding(active)
-        Cam.syncHidden("view", active and s.hideViewmodel, function() return Cam.collectView(camera) end, now)
-        Cam.syncHidden("hat", active and s.hideHat, Cam.collectHat, now)
-    end
-    Cam.applyFov(camera, s.fov)
-    local weapon, weaponWhy = Cam.weapon()
-    local barrel, barrelWhy
-    if weapon then barrel, barrelWhy = Cam.barrel(weapon) else barrelWhy = weaponWhy end
-    info.weapon, info.weaponWhy, info.barrel, info.barrelWhy = weapon ~= nil, weaponWhy, barrel ~= nil, barrelWhy
-    local alive = world and Cam.isAlive()
-    if not world and Cam.body then Cam.bodyDestroy() end
-    if not barrel and not alive then
-        if Cam.body then Cam.bodyDestroy() end
-        hiding(false)
-        Cam.reset()
-        info.final, info.deg, info.studs = nil, 0, 0
-        return
-    end
-    local target = 1
-    local aiming = weapon and Cam.aiming(weapon)
-    if s.onlyAiming and not aiming then target = 0 end
-    if s.noScope and aiming and Cam.zoom(weapon) > 1.2 then target = 0 end
-    Cam.amount = Cam.amount + (target - Cam.amount) * (1 - math.exp(-dt * 12))
-    hiding(world and Cam.amount > 0.05)
-    local idle = not world and s.strength <= 0 and s.position <= 0 and s.sway <= 0
-    if Cam.amount < 0.002 or idle then
-        Cam.clear()
-        info.final, info.deg, info.studs = nil, 0, 0
-        return
-    end
-    local head = world and Cam.bodyHead(frame, dt, now) or nil
-    if world and not barrel and not head then note("world", "world character: no weapon/viewmodel or body motion source, view stays on the game camera") end
-    local ref = barrel or frame
-
-    local gx, gy, gz = frame:ToOrientation()
-    local bx, by, bz = ref:ToOrientation()
-    local dx, dy, dz = bx - gx, wrap(by - gy), wrap(bz - gz)
-    local size = math.sqrt(dx * dx + dy * dy)
-    local rawTurn = Vector3.new(dx, dy, (s.roll or world) and dz or 0)
-    if size > MAX_TURN then rawTurn = Vector3.new(dx * MAX_TURN / size, dy * MAX_TURN / size, rawTurn.Z) end
-    local cur = Vector3.new(dx, dy, dz)
-    local rel = frame:PointToObjectSpace(ref.Position)
-    local restAlpha = 1 - math.exp(-dt * REST_RATE)
-    Cam.rest = Cam.rest or rel
-    Cam.swayRest = Cam.swayRest or cur
-    local motion = Vector3.zero
-    local rawSway = Vector3.zero
-    if not aiming then
-        motion = limit(rel - Cam.rest, MAX_SHIFT)
-        local dev = cur - Cam.swayRest
-        rawSway = Vector3.new(wrap(dev.X), wrap(dev.Y), wrap(dev.Z))
-        rawSway = rawSway + Vector3.new(motion.Y * SWAY_MOVE, -motion.X * SWAY_MOVE, -motion.X * SWAY_MOVE * 0.6)
-        Cam.rest = Cam.rest + (rel - Cam.rest) * restAlpha
-        Cam.swayRest = Cam.swayRest + Vector3.new(wrap(cur.X - Cam.swayRest.X), wrap(cur.Y - Cam.swayRest.Y), wrap(cur.Z - Cam.swayRest.Z)) * restAlpha
-    end
-    local rawPos = Vector3.zero
-    if world then
-        if head then
-            if not aiming then
-                local delta = frame:VectorToObjectSpace(head.Position + EYE - frame.Position)
-                Cam.bodyRest = Cam.bodyRest or delta
-                rawPos = limit(delta * math.min(s.strength, 1) + (delta - Cam.bodyRest) * math.max(s.strength - 1, 0), MAX_BODY)
-                Cam.bodyRest = Cam.bodyRest + (delta - Cam.bodyRest) * restAlpha
-            end
+    local function sync(visible)
+        visible = visible == true and not Library.Unloaded
+        if visible == open then return end
+        open = visible
+        if visible then
+            saved.behavior, saved.icon = UserInputService.MouseBehavior, UserInputService.MouseIconEnabled
+            pcall(function() RunService:BindToRenderStep(BIND, Enum.RenderPriority.Last.Value + 1, function() pcall(step) end) end)
         else
-            rawPos = motion * s.strength
+            pcall(function() RunService:UnbindFromRenderStep(BIND) end)
+            pcall(function()
+                UserInputService.MouseIconEnabled = saved.icon
+                UserInputService.MouseBehavior = saved.behavior
+            end)
         end
-    elseif s.position > 0 then
-        rawPos = rel * s.position
+        for _, arrow in ipairs(arrows) do pcall(function() arrow.Visible = visible end) end
     end
-
-    if Cam.smoothed and s.smoothing > 0 then
-        local rate = 1 + 59 * (1 - math.clamp(s.smoothing, 0, 1)) ^ 2
-        local alpha = 1 - math.exp(-dt * rate)
-        local old = Cam.smoothed
-        Cam.smoothed = { turn = old.turn + (rawTurn - old.turn) * alpha, pos = old.pos + (rawPos - old.pos) * alpha, sway = old.sway + (rawSway - old.sway) * alpha }
-    else
-        Cam.smoothed = { turn = rawTurn, pos = rawPos, sway = rawSway }
-    end
-
-    local gain = (world and math.min(s.strength, 1) or s.strength) * Cam.amount
-    local swayGain = s.sway * Cam.amount
-    local turn, sway = Cam.smoothed.turn, Cam.smoothed.sway
-    local devX, devY = turn.X * gain + sway.X * swayGain, turn.Y * gain + sway.Y * swayGain
-    local devSize = math.sqrt(devX * devX + devY * devY)
-    if devSize > MAX_TURN then devX, devY = devX * MAX_TURN / devSize, devY * MAX_TURN / devSize end
-    local pitch = math.clamp(gx + devX, -MAX_PITCH, MAX_PITCH)
-    local rotation = CFrame.fromOrientation(pitch, gy + devY, gz + turn.Z * gain + sway.Z * swayGain)
-    local origin = frame:PointToWorldSpace(Cam.smoothed.pos * Cam.amount)
-    if world then origin = origin + rotation.LookVector * (s.forward * Cam.amount) end
-    camera.CFrame = CFrame.new(origin) * rotation
-    Cam.written = camera.CFrame
-    Cam.writtenAt, Cam.pending, Cam.pendingSource = now, true, source
-    info.final = Cam.written
-    info.studs = (Cam.written.Position - frame.Position).Magnitude
-    info.deg = math.deg(math.acos(math.clamp(frame.LookVector:Dot(Cam.written.LookVector), -1, 1)))
-end
-
-function Cam.run(source, dt)
-    if not Cam.running then return end
-    local ok, problem = pcall(Cam.step, source, dt)
-    if not ok then note("step" .. tostring(problem), "step error:", problem) end
-    if debugOn() then pcall(Cam.report, os.clock()) end
-end
-
-local API = {}
-
-function API.Start()
-    if Cam.running then return true end
-    Cam.reset()
-    Cam.token = Cam.token + 1
-    Cam.prio = lastPriority()
-    Cam.passes = { hook = 0, bind = 0, rs = 0 }
-    Cam.kept, Cam.lost, Cam.lostBy = 0, 0, nil
-    Cam.running = true
-    Cam.load()
-    Cam.attachAt = 0
-    Cam.attach(os.clock())
-    local unbind, native = bind(Cam.bindName, Cam.prio, function(dt) Cam.run("bind", dt) end)
-    Cam.unbind = unbind
-    if not native then note("bind", "BindToRenderStep failed, using RenderStepped only") end
-    local okSignal, connection = pcall(function()
-        return RunService.RenderStepped:Connect(function(dt) Cam.run("rs", dt) end)
+    Util.track(LibWindow.Toggled:Connect(sync))
+    Util.onUnload(function()
+        sync(false)
+        pcall(function() modal:Destroy() end)
+        for _, arrow in ipairs(arrows) do pcall(function() arrow:Destroy() end) end
     end)
-    Cam.rsConn = okSignal and connection or nil
-    return true
-end
-
-function API.Stop()
-    if not Cam.running then return end
-    Cam.running = false
-    Cam.token = Cam.token + 1
-    if Cam.unbind then pcall(Cam.unbind) end
-    Cam.unbind = nil
-    if Cam.rsConn then pcall(function() Cam.rsConn:Disconnect() end) end
-    Cam.rsConn = nil
-    Cam.detach()
-    Cam.bodyDestroy()
-    local camera = Workspace.CurrentCamera
-    if camera and Cam.written and Cam.gameCFrame then
-        local ok, untouched = pcall(same, camera.CFrame, Cam.written)
-        if ok and untouched then pcall(function() camera.CFrame = Cam.gameCFrame end) end
-    end
-    Cam.gameCFrame = nil
-    if camera then pcall(Cam.applyFov, camera, 0) end
-    Cam.restoreHidden("view")
-    Cam.restoreHidden("hat")
-    Cam.reset()
-end
-
-local LIMITS = { strength = 5, sway = 5, forward = 2, fov = 120 }
-
-function API.Set(key, value)
-    local s = Cam.settings
-    if s[key] == nil then return end
-    if type(s[key]) == "number" then
-        value = tonumber(value)
-        if not value then return end
-        value = math.clamp(value, 0, LIMITS[key] or 1)
-    elseif type(s[key]) == "string" then
-        if value ~= "Barrel" and value ~= "World character" then return end
-    else
-        value = value == true
-    end
-    s[key] = value
-end
-
-function API.Sync(read)
-    API.Set("strength", read("strength", 2.5))
-    API.Set("smoothing", read("smooth", 0))
-    API.Set("position", read("position", 0))
-    API.Set("roll", read("roll", false))
-    API.Set("onlyAiming", read("aiming", false))
-    API.Set("noScope", read("noscope", false))
-    API.Set("mode", read("mode", "Barrel"))
-    API.Set("hideViewmodel", read("viewmodel", true))
-    API.Set("hideHat", read("hat", true))
-    API.Set("forward", read("forward", 0.5))
-    API.Set("fov", read("fov", 0))
-    API.Set("sway", read("sway", 1))
-    API.Set("debug", read("debug", false))
-    local on = read("on", false) == true
-    if on and not Cam.running then API.Start() elseif not on and Cam.running then API.Stop() end
-end
-
-function API.GameCFrame()
-    if not Cam.running then return nil end
-    local camera = Workspace.CurrentCamera
-    if camera and Cam.written then
-        local current = camera.CFrame
-        if not same(current, Cam.written) then return current end
-    end
-    return Cam.gameCFrame
-end
-
-function API.Active()
-    return Cam.running
-end
-
-function API.Destroy()
-    API.Stop()
-    for _, connection in ipairs(Cam.keys) do pcall(function() connection:Disconnect() end) end
-    Cam.keys = {}
-    if getgenv().PhantomCamApi == API then getgenv().PhantomCamApi = nil end
-    if getgenv().PhantomCam == API then getgenv().PhantomCam = nil end
-end
-
-getgenv().PhantomCamApi = API
-
-if HOST then return API end
-
-
-local function standalone()
-    do
-        local function inGameVm()
-            local ok, request = pcall(function() return getrenv().shared.require end)
-            return ok and type(request) == "function"
-        end
-        local inActor = getgenv().PC_INACTOR
-        getgenv().PC_INACTOR = nil
-        if not inActor and not inGameVm() then
-            local source = getgenv().PC_SOURCE
-            if (type(source) ~= "string" or #source < 500) and SOURCE_URL ~= "" then
-                local okGet, body = pcall(game.HttpGet, game, SOURCE_URL)
-                if okGet and type(body) == "string" then source = body end
-            end
-            local run, list
-            if type(getactorthreads) == "function" and type(run_on_thread) == "function" then
-                run, list = run_on_thread, getactorthreads
-            elseif type(getactors) == "function" and type(run_on_actor) == "function" then
-                run, list = run_on_actor, getactors
-            elseif type(getdeletedactors) == "function" and type(run_on_actor) == "function" then
-                run, list = run_on_actor, getdeletedactors
-            end
-            if type(source) ~= "string" or #source < 500 then
-                warn("[PhantomCam] Not inside the game's actor and no source to relaunch with. Set getgenv().PC_SOURCE")
-            elseif not run or type(create_comm_channel) ~= "function" or type(get_comm_channel) ~= "function" then
-                warn("[PhantomCam] This executor cannot run code inside actors")
-            else
-                local probe = [=[
-                    local Channel = get_comm_channel(...)
-                    local ok, request = pcall(function() return getrenv().shared.require end)
-                    if ok and type(request) == "function" then Channel:Fire() end
-                ]=]
-                local okList, actors = pcall(list)
-                local found = false
-                if okList and type(actors) == "table" then
-                    for _, actor in ipairs(actors) do
-                        if found then break end
-                        local okChannel, index, channel = pcall(create_comm_channel)
-                        if okChannel and channel then
-                            local function onReply()
-                                if found then return end
-                                found = true
-                                getgenv().PC_INACTOR = true
-                                pcall(run, actor, "getgenv().PC_INACTOR = true\n" .. source)
-                            end
-                            if not pcall(function() channel.Event:Connect(onReply) end) then
-                                pcall(function() channel:connect(onReply) end)
-                            end
-                            pcall(run, actor, probe, index)
-                        end
-                    end
-                    local started = os.clock()
-                    while not found and os.clock() - started < 5 do task.wait(0.1) end
-                end
-                if found then return end
-                warn("[PhantomCam] No actor with the game's modules was found")
-            end
-        end
-    end
-
-    local config = type(getgenv().PhantomCamConfig) == "table" and getgenv().PhantomCamConfig or {}
-    local fields = {
-        Mode = "mode", Strength = "strength", Smooth = "smoothing", Position = "position", Roll = "roll",
-        Viewmodel = "hideViewmodel", Hat = "hideHat", Forward = "forward", FOV = "fov",
-        OnlyAiming = "onlyAiming", NoScope = "noScope", Sway = "sway", Debug = "debug",
-    }
-    API.Set("mode", "World character")
-    API.Set("smoothing", 0.25)
-    for field, key in pairs(fields) do
-        if config[field] ~= nil then API.Set(key, config[field]) end
-    end
-
-    local function keyOf(value, default)
-        if typeof(value) == "EnumItem" then return value end
-        if type(value) == "string" then
-            local ok, item = pcall(function() return Enum.KeyCode[value] end)
-            if ok and item then return item end
-        end
-        return default
-    end
-    local toggleKey = keyOf(config.ToggleKey, Enum.KeyCode.P)
-    local unloadKey = keyOf(config.UnloadKey, Enum.KeyCode.End)
-
-    table.insert(Cam.keys, UserInputService.InputBegan:Connect(function(input, processed)
-        if processed or UserInputService:GetFocusedTextBox() then return end
-        if input.KeyCode == unloadKey then
-            API.Destroy()
-        elseif input.KeyCode == toggleKey then
-            if Cam.running then API.Stop() else API.Start() end
-        end
-    end))
-
-    getgenv().PhantomCam = API
-    API.Start()
-end
-
-local ok, problem = xpcall(standalone, debug.traceback)
-if not ok then warn("[PhantomCam] FAILED:\n" .. tostring(problem)) end
-
-return API
-]==]
-
-function PhantomCam.load()
-    local function valid(api) return type(api) == "table" and type(api.Sync) == "function" end
-    local api
-    getgenv().PhantomCamHost = true
-    local chunk = loadstring(PHANTOMCAM_SOURCE)
-    if chunk then
-        local okRun, result = pcall(chunk)
-        if okRun and valid(result) then api = result end
-    end
-    if not api then
-        local okRemote, result = pcall(loadRemote, "phantomcam.lua")
-        if okRemote and valid(result) then api = result end
-    end
-    getgenv().PhantomCamHost = nil
-    if not api then return false end
-    PhantomCam.api = api
-    Util.onUnload(api.Destroy)
-    return true
-end
-
-function PhantomCam.read(name, default)
-    return flag(name == "on" and "misc_phantomcam" or "misc_phantomcam_" .. name, default)
-end
-
-function PhantomCam.sync(now)
-    if not PhantomCam.api then
-        if not flag("misc_phantomcam", false) or now < PhantomCam.retryAt then return end
-        PhantomCam.retryAt = now + 10
-        if not PhantomCam.load() then
-            pcall(function() Library:Notify("PhantomCam could not be loaded from the repo", 5) end)
-            pcall(function() Toggles.misc_phantomcam:SetValue(false) end)
-            return
-        end
-    end
-    PhantomCam.api.Sync(PhantomCam.read)
+    sync(Util.menuOpen())
 end
 
 local Loop = { last = os.clock(), labelAt = 0, retryAt = 0, retryDelay = 3, hookAt = 0, frames = 0, fpsAt = os.clock(), fps = 60 }
@@ -14567,7 +16294,6 @@ function Loop.step()
 
     local cam = Game.camera()
     if not cam then return end
-    Util.guard("phantomcam", PhantomCam.sync, now)
     Visible.refresh(now)
     local center = cam.ViewportSize / 2
 
@@ -14583,9 +16309,12 @@ function Loop.step()
             Loop.retryDelay = math.min(Loop.retryDelay * 2, 30)
             Game.load()
             Game.hookNetwork()
+            Game.checkNetwork()
             if Game.ready then
+                -- a config autoloaded before the core gets its silent aim check now
+                Silent.requireHook(flag("legit_silent", false))
                 if Status.core then Status.core:SetText("Core: " .. tostring(Game.summary)) end
-                pcall(function() Library:Notify("Core " .. tostring(Game.summary), 4) end)
+                pcall(function() UI.notify("Core " .. tostring(Game.summary), 4) end)
             end
         end
         Legit.circle.Visible, Legit.circleFill.Visible = false, false
@@ -14611,6 +16340,9 @@ function Loop.step()
         Util.guard("knifehook", Knife.hook)
         Util.guard("localhook", Local.hook)
         Util.guard("skinhook", Skins.hook)
+        Util.guard("wmodhook", Game.wmods.hook)
+        Util.guard("camhook", Game.hookCamera)
+        Util.guard("scopehook", Game.tp.hookScope)
     end
     Util.guard("pf-events", Feedback.drain)
 
@@ -14635,11 +16367,16 @@ function Loop.step()
     Util.guard("hitfx", HitFx.step, now)
     Util.guard("nades", Nades.step, cam, now)
     Util.guard("localvis", Local.step, now)
+    Util.guard("thirdperson", Game.tp.step, now, dt)
+    Util.guard("movement", Local.move.step, now)
+    Util.guard("vmshader", Local.Shader.step, cam)
+    Util.guard("pulse", Feedback.Pulse.step, now)
     Util.guard("corpse", Corpse.step, now)
     Util.guard("killfx", KillFx.step, now)
     Util.guard("killcam", Killcam.step, now)
     Util.guard("streak", Streak.step, now)
     Util.guard("skins", Skins.step, now)
+    Util.guard("wmods", Game.wmods.step, now)
 
     if now - Loop.labelAt > 0.2 then
         Loop.labelAt = now
@@ -14661,7 +16398,11 @@ end
 Nades.hook()
 
 local function loopFrame()
-    Stretch.apply(Game.camera())
+    local cam = Game.camera()
+    -- third person goes on the game's frame, stretch on top of it
+    Stretch.restore(cam)
+    Util.guard("thirdperson", Game.tp.pass, cam)
+    Stretch.apply(cam)
     local ok, problem = pcall(Loop.step)
     if not ok then Util.note("loop" .. tostring(problem), "frame:", problem) end
     Stretch.restore(Game.camera())
@@ -14677,19 +16418,21 @@ function HookChain.add(object, id, priority, fn)
             local orig = chain.orig
             local a, b = nil, nil
             if orig then a, b = orig(self, dt) end
-            local snapshot = table.move(chain.list, 1, #chain.list, 1, {})
-            for _, entry in ipairs(snapshot) do pcall(entry.fn, self, dt) end
+            -- add/remove replace chain.list rather than mutate it, so this iterates a stable list without copying
+            for _, entry in ipairs(chain.list) do pcall(entry.fn, self, dt) end
             return a, b
         end
         local set, problem = pcall(function() object.postStep = chain.wrapper end)
         if not set then return false, problem end
         rawset(object, "__hookchain", chain)
     end
-    for index, entry in ipairs(chain.list) do
-        if entry.id == id then table.remove(chain.list, index) break end
+    local list = table.clone(chain.list)
+    for index, entry in ipairs(list) do
+        if entry.id == id then table.remove(list, index) break end
     end
-    table.insert(chain.list, { id = id, priority = priority, fn = fn })
-    table.sort(chain.list, function(a, b) return a.priority < b.priority end)
+    table.insert(list, { id = id, priority = priority, fn = fn })
+    table.sort(list, function(a, b) return a.priority < b.priority end)
+    chain.list = list
     return true
 end
 
@@ -14705,10 +16448,12 @@ end
 function HookChain.remove(object, id)
     local chain = rawget(object, "__hookchain")
     if not chain then return end
-    for index, entry in ipairs(chain.list) do
-        if entry.id == id then table.remove(chain.list, index) break end
+    local list = table.clone(chain.list)
+    for index, entry in ipairs(list) do
+        if entry.id == id then table.remove(list, index) break end
     end
-    if #chain.list == 0 and rawget(object, "postStep") == chain.wrapper then
+    chain.list = list
+    if #list == 0 and rawget(object, "postStep") == chain.wrapper then
         pcall(function() object.postStep = chain.orig end)
         rawset(object, "__hookchain", nil)
     end
@@ -14717,12 +16462,11 @@ end
 local LateCam = { object = nil, gen = 0, calls = 0, hookedAt = 0, fovWritten = nil, fovGame = nil, sigCam = nil, sigConn = nil, writing = false }
 
 function LateCam.wanted()
-    return World.fov.final ~= nil or flag("world_stretch", false)
+    return World.fov.final ~= nil or flag("world_stretch", false) or flag("cam_tp", false)
 end
 
 function LateCam.fovTarget()
     local want = World.fov.final
-    if want and flag("misc_phantomcam", false) and PhantomCam.read("fov", 0) >= 20 then return nil end
     return want
 end
 
@@ -14769,6 +16513,7 @@ function LateCam.pass()
         LateCam.fovWritten = nil
     end
     if Stretch.written and Stretch.base and flag("world_stretch", false) and sameFrame(cam.CFrame, Stretch.written) then return end
+    Util.guard("thirdperson", Game.tp.pass, cam)
     Stretch.apply(cam)
 end
 
@@ -14815,6 +16560,266 @@ function LateCam.fallback()
     Util.guard("latecam", LateCam.pass)
 end
 
+-- Third person: a translation-only pull-back of the game's first-person frame, written in the camera post pass before
+-- stretch. Game.eye keeps the first-person frame, so aim, visibility and nade maths never see the offset.
+do
+    local tp = Game.tp
+    tp.hidden = setmetatable({}, { __mode = "k" })
+
+    local function clipSkip(part)
+        local ok, skip = pcall(function() return part.CanCollide == false or part.Transparency >= 1 end)
+        return ok and skip == true
+    end
+
+    function tp.wanted()
+        if not (flag("cam_tp", false) and Game.localAlive() and Game.gameCamera()) then return false end
+        return flag("cam_tp_ads", false) or not Game.aiming(Game.weapon())
+    end
+
+    function tp.pass(cam)
+        if not cam then return end
+        if tp.written and sameFrame(cam.CFrame, tp.written) then return end
+        tp.written, tp.eye, tp.active = nil, nil, false
+        if not tp.wanted() then return end
+        local eye = cam.CFrame
+        local offset = Vector3.new(flag("cam_tp_side", 0), flag("cam_tp_up", 0.5), math.clamp(flag("cam_tp_dist", 8), 2, 20))
+        local length = offset.Magnitude
+        local free = length
+        if flag("cam_tp_collide", true) then
+            local hit = Game.cast(eye.Position, eye:VectorToWorldSpace(offset), Visible.espParams, clipSkip)
+            if hit then free = math.max((hit.Position - eye.Position).Magnitude - 0.4, 0) end
+        end
+        -- too close to a wall: stay first person this frame (viewmodel, scope and body follow tp.active)
+        -- a 0 minimum would otherwise give "third person" with no offset, hiding the viewmodel at the eye
+        if free < 0.5 or (free < length and free <= flag("cam_tp_min", 3)) then return end
+        cam.CFrame = eye * CFrame.new(offset * (free / length))
+        tp.eye, tp.written, tp.active = eye, cam.CFrame, true
+    end
+
+    function tp.restore(cam)
+        local eye, written = tp.eye, tp.written
+        tp.written = nil
+        if cam and eye and written then
+            pcall(function() if sameFrame(cam.CFrame, written) then cam.CFrame = eye end end)
+        end
+    end
+
+    function tp.unhide()
+        for part, original in pairs(tp.hidden) do
+            pcall(function() part.LocalTransparencyModifier = original end)
+        end
+        tp.hidden = setmetatable({}, { __mode = "k" })
+        tp.scanAt = 0
+    end
+
+    -- LocalTransparencyModifier, not hideModel(): that writes Transparency and fights the scope logic and viewmodel chams
+    function tp.hideView(now)
+        if not (tp.active and flag("cam_tp_hidevm", true)) then
+            if next(tp.hidden) then tp.unhide() end
+            return
+        end
+        -- a newly equipped gun is rescanned every frame for a moment so it never shows for a whole scan period
+        local weapon = Game.weapon()
+        if weapon ~= tp.scanWeapon then tp.scanWeapon, tp.burstUntil = weapon, now + 0.3 end
+        if now < tp.scanAt and now >= (tp.burstUntil or 0) then return end
+        tp.scanAt = now + 0.25
+        local cam = Game.camera()
+        local ok, children = pcall(function() return cam:GetChildren() end)
+        for _, child in ipairs(ok and children or {}) do
+            if child.ClassName == "Model" then
+                for _, part in ipairs(child:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        if tp.hidden[part] == nil then
+                            local okRead, original = pcall(function() return part.LocalTransparencyModifier end)
+                            tp.hidden[part] = okRead and type(original) == "number" and original or 0
+                        end
+                        pcall(function() part.LocalTransparencyModifier = 1 end)
+                    end
+                end
+            end
+        end
+    end
+
+    function tp.scopeSuppressed()
+        return flag("cam_noscope", false) or (tp.active and flag("cam_tp_ads", false))
+    end
+
+    -- setScope(false) also keeps the camera out of direct look mode (HudScopeInterface), which only matters with that game setting on
+    function tp.hookScope()
+        local hud = Game.mods.HudScopeInterface
+        if Game.hooked.scope or type(hud) ~= "table" then return end
+        Game.hooked.scope = Util.hook(hud, "setScope", function(original)
+            tp.setScopeRaw = original
+            return function(visible, ...)
+                tp.scopeState = { visible, ... }
+                if visible and tp.scopeSuppressed() then return original(false) end
+                return original(visible, ...)
+            end
+        end)
+    end
+
+    function tp.syncScope(force)
+        local suppressed = not force and tp.scopeSuppressed()
+        if suppressed == tp.scopeWas then return end
+        tp.scopeWas = suppressed
+        local state = tp.scopeState
+        if state and state[1] and tp.setScopeRaw then
+            if suppressed then pcall(tp.setScopeRaw, false) else pcall(tp.setScopeRaw, true, state[2]) end
+        end
+    end
+
+    function tp.destroyBody()
+        local body, object = tp.body, tp.object
+        tp.body, tp.object, tp.owner, tp.weaponIndex, tp.weaponName = nil, nil, nil, nil, nil
+        tp.bodyPos, tp.bodyVel, tp.bodyAccel, tp.stance, tp.sprint, tp.aim = nil, nil, nil, nil, nil, nil
+        if object then pcall(function() object:despawn() end) end
+        if body then
+            pcall(function() body:unqueueWelds() end)
+            pcall(function()
+                local model = body:popCharacterModel()
+                if model then model:Destroy() end
+            end)
+            pcall(function() body:Destroy() end)
+        end
+        if object then pcall(function() object:Destroy() end) end
+    end
+
+    -- Preferred body: a real ReplicationObject spawned with the active loadout, so it holds the weapon. It is never
+    -- registered in ReplicationInterface, so the game's and Aster's player loops do not see it.
+    function tp.buildBody(character)
+        local position = character:getRealRootPart().Position
+        local okReal, object = pcall(function()
+            local loadouts, data = Game.mods.ActiveLoadoutUtils, Game.mods.PlayerDataClientInterface
+            -- RO.new only builds its springs and smoother for a player other than LocalPlayer; the real player is put
+            -- back afterwards for the outfit and team folder
+            local stand = { Name = LocalPlayer.Name, TeamColor = LocalPlayer.TeamColor }
+            function stand:GetPropertyChangedSignal(name) return LocalPlayer:GetPropertyChangedSignal(name) end
+            local made = Game.mods.ReplicationObject.new(stand)
+            made._player = LocalPlayer
+            made:spawn(position, loadouts.getActiveLoadoutData(data.getPlayerData()))
+            return made
+        end)
+        local body = okReal and type(object) == "table" and object._thirdPersonObject or nil
+        if not body then
+            if okReal and type(object) == "table" then pcall(function() object:Destroy() end) end
+            Util.note("tp-real", "third person: loadout body failed (" .. tostring(okReal and "no model" or object) .. "), using a body without a weapon")
+            object = nil
+            local stub = {
+                getActiveWeaponIndex = function() return 1 end,
+                getWeaponObjects = function() return {} end,
+                getWeaponObject = function() return nil end,
+                isEnemy = function() return false end,
+                _posspring = { p = position },
+            }
+            local okStub, made = pcall(Game.mods.ThirdPersonObject.new, LocalPlayer, position, stub)
+            if not (okStub and type(made) == "table") then
+                Util.note("tp-stub", "third person: body unavailable:", made)
+                return
+            end
+            body = made
+            pcall(function() body._equipSpring.p, body._equipSpring.t = 1, 1 end)
+        end
+        -- the root sits in workspace.Roots, which other code scans; the model alone is enough to render
+        pcall(function() body._rootPart.Parent = nil end)
+        pcall(function()
+            body._leftFoot.makesound = false
+            body._rightFoot.makesound = false
+        end)
+        tp.body, tp.object, tp.owner = body, object, character
+    end
+
+    function tp.mirrorWeapon(object, body, weapon)
+        if type(weapon) ~= "table" or type(weapon.weaponIndex) ~= "number" then return end
+        local index, name = weapon.weaponIndex, weapon.weaponName
+        if index == tp.weaponIndex and name == tp.weaponName then return end
+        tp.weaponIndex, tp.weaponName = index, name
+        local registry = object._activeWeaponRegistry
+        local entry = type(registry) == "table" and registry[index]
+        -- a picked-up weapon: rebuild the slot like the game's swapweapon handler
+        if index <= 3 and type(name) == "string" and not (type(entry) == "table" and entry.weaponName == name) then
+            pcall(object.swapWeapon, object, index, { weaponName = name, weaponAttachments = weapon.weaponAttachments, weaponCamo = weapon.weaponCamo })
+        end
+        pcall(object.setActiveIndex, object, index)
+        task.spawn(pcall, body.equip, body, index)
+    end
+
+    function tp.stab()
+        if tp.body and tp.active then tp.body:stab() end
+    end
+
+    function tp.stepBody(now, dt)
+        local character
+        if flag("cam_tp", false) and flag("cam_tp_body", true) and Game.localAlive() then
+            local interface = Game.mods.CharacterInterface
+            local ok, object = pcall(function() return interface.getCharacterObject() end)
+            if ok and type(object) == "table" then character = object end
+        end
+        if tp.owner and tp.owner ~= character then tp.destroyBody() end
+        if not character then return end
+        if not tp.body then
+            if now < tp.buildAt then return end
+            tp.buildAt = now + 3
+            local ok, problem = pcall(tp.buildBody, character)
+            if not ok then Util.note("tp-build", "third person body:", problem) end
+            if not tp.body then return end
+        end
+        local body, object = tp.body, tp.object
+        local ok, problem = pcall(function()
+            local position = character:getRealRootPart().Position
+            local velocity, accel = Vector3.zero, Vector3.zero
+            if tp.bodyPos then
+                local raw = (position - tp.bodyPos) / dt
+                if raw.Magnitude > 60 then raw = raw.Unit * 60 end
+                velocity = tp.bodyVel + (raw - tp.bodyVel) * (1 - math.exp(-dt * 20))
+                local change = (velocity - tp.bodyVel) / dt
+                if change.Magnitude > 200 then change = change.Unit * 200 end
+                accel = tp.bodyAccel + (change - tp.bodyAccel) * (1 - math.exp(-dt * 10))
+            end
+            tp.bodyPos, tp.bodyVel, tp.bodyAccel = position, velocity, accel
+            local mode = character:getMovementMode()
+            if mode ~= tp.stance then tp.stance = mode; body:setStance(mode) end
+            local sprint = character:isSprinting() == true
+            if sprint ~= tp.sprint then tp.sprint = sprint; body:setSprint(sprint) end
+            local weapon = Game.weapon()
+            local aim = Game.aiming(weapon)
+            if aim ~= tp.aim then tp.aim = aim; body:setAim(aim) end
+            if object then
+                tp.mirrorWeapon(object, body, weapon)
+                object._posspring.t, object._posspring.p = position, position
+            end
+            local camera = Game.gameCamera()
+            local angles = camera and camera:getAngles()
+            if typeof(angles) ~= "Vector3" then
+                local pitch, yaw = Game.eye(Game.camera()):ToOrientation()
+                angles = Vector3.new(pitch, yaw, 0)
+            end
+            -- the TPO clears canRenderWeapon at the end of every step
+            body.canRenderWeapon = true
+            body:setCharacterRender(tp.active)
+            body:step(tp.active, CFrame.new(position) * CFrame.Angles(0, body:getBaseAngle(), 0), velocity, angles, angles, accel, dt)
+        end)
+        if not ok then
+            Util.note("tp-step" .. tostring(problem), "third person body step:", problem)
+            tp.destroyBody()
+            tp.buildAt = now + 10
+        end
+    end
+
+    function tp.step(now, dt)
+        tp.hideView(now)
+        tp.syncScope()
+        tp.stepBody(now, dt)
+    end
+
+    Util.onUnload(function()
+        tp.destroyBody()
+        tp.unhide()
+        tp.syncScope(true)
+        tp.restore(Game.camera())
+        tp.active = false
+    end)
+end
+
 local LOOP_BIND = Util.randomName()
 local okCameraPriority, cameraPriority = pcall(function() return Enum.RenderPriority.Camera.Value end)
 if okCameraPriority and type(cameraPriority) == "number" and pcall(function() RunService:BindToRenderStep(LOOP_BIND, cameraPriority + 2, loopFrame) end) then
@@ -14825,7 +16830,11 @@ end
 
 do
     local late = LateCam.fallback
-    local function early() Stretch.restore(Game.camera()) end
+    local function early()
+        local cam = Game.camera()
+        Stretch.restore(cam)
+        Game.tp.restore(cam)
+    end
     local lateName, earlyName = Util.randomName(), Util.randomName()
     local okLast, last = pcall(function() return Enum.RenderPriority.Last.Value end)
     local okFirst, first = pcall(function() return Enum.RenderPriority.First.Value end)
@@ -14847,11 +16856,9 @@ do
     end)
 end
 
+if loader then pcall(function() loader:Done() end) end
 pcall(function() SaveManager:LoadAutoloadConfig() end)
-pcall(function() Library:SetWatermark("Aster") end)
-pcall(function() Library:SetWatermarkVisibility(Toggles.menu_watermark == nil or Toggles.menu_watermark.Value) end)
-if not introPlayed and not Library.Toggled then pcall(function() Library:Toggle() end) end
-Library:Notify("Aster loaded | core " .. tostring(Game.summary), 5)
+UI.notify("Loaded | core " .. tostring(Game.summary) .. " | press Delete to toggle the menu", 5, "ok")
 
 end, debug.traceback)
 if not __ok then

@@ -12704,9 +12704,12 @@ Local.Shader.PIXEL = [[
 // The weapon and the arms are filled by Highlights in two key colours. This pass finds
 // those keys in the scene copy (t0) and repaints them; every other pixel is passed through,
 // so the output is opaque and does not depend on the overlay's blend state.
+// t0 is sampled at the pixel's screen position (sceneMode 1, t0 holds the whole frame, as seen in game)
+// or at the rect-local uv (sceneMode 2, what the docs describe).
 // Paint modes (key fill opaque, alpha 1): 1 Gradient, 2 Hologram, 3 Energy, 4 Rim glow, 5 Chromatic, 6 Bevel.
 // Overlay modes (key fill at opacity alpha < 1, the real colour is unmixed back out of the tint):
-// 7 Light sweep, 8 Glint, 9 Aurora, 10 Pulse, 11 Scanlines, 12 Caustics, 13 Holo foil. Blend: 1 Add, 2 Screen, 3 Soft light.
+// 7 Light sweep, 8 Caustics, 9 Holo foil, 10 Deep water, 11 Ripple pool, 12 Prism caustics, 13 Liquid chrome,
+// 14 Plasma flow, 15 Lava caustics, 16 Silk. Blend: 1 Add, 2 Screen, 3 Soft light.
 
 #define RING   8
 #define RIM_PX 3.0
@@ -12755,6 +12758,8 @@ cbuffer User : register(b1)
     int    armBlend;
     float  armRim;
     float  linearMix;
+    float2 screen;
+    int    sceneMode;
 };
 
 static const float2 DIRS[RING] =
@@ -12897,6 +12902,35 @@ float3 rainbow(float h)
     return saturate(abs(frac(h + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0);
 }
 
+// Cellular noise on grid g: x = distance to the nearest moving point (F1), y = to the second nearest (F2).
+float2 cells(float2 g, float t)
+{
+    float2 id = floor(g);
+    float2 f  = frac(g);
+    float  f1 = 8.0;
+    float  f2 = 8.0;
+    [unroll]
+    for (int y = -1; y <= 1; y++)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; x++)
+        {
+            float2 o  = float2(x, y);
+            float2 h  = float2(hash21(id + o), hash21(id + o + 31.7));
+            float  dd = length(o + 0.5 + 0.42 * sin(t + 6.2832 * h) - f);
+            f2 = dd < f1 ? f1 : min(f2, dd);
+            f1 = min(f1, dd);
+        }
+    }
+    return float2(f1, f2);
+}
+
+// caustic line: bright where the two nearest points are about equally far (F2 - F1 small)
+float web(float d, float k, float sharp)
+{
+    return pow(saturate(1.0 - d * k), sharp);
+}
+
 // Light added over the real colour. p: px from the layer's origin, sc: Width / scale, real: unmixed pixel.
 float3 overlayLight(int mode, float3 a, float3 b, float t, float2 p, float2 anchor, float edge, float3 n, float sc, float angle, float3 real)
 {
@@ -12913,70 +12947,98 @@ float3 overlayLight(int mode, float3 a, float3 b, float t, float2 p, float2 anch
     }
     else if (mode == 8)
     {
-        // one possible sparkle per cell, kept inside the cell so its arms are never cut
-        float cell = 34.0 * sc;
-        float2 id = floor(p / cell);
-        float2 f  = frac(p / cell);
-        float  h  = hash21(id + 7.7);
-        float2 d  = (f - (0.3 + 0.4 * float2(hash21(id + 1.3), hash21(id + 5.1)))) * cell;
-        float2 ad = abs(d);
-        float  r  = 6.0 * sc * (0.7 + 0.6 * hash21(id + 3.3));
-        float  th = max(0.6, r * 0.08);
-        float  core = exp(-dot(d, d) / (r * r * 0.08));
-        float  arms = exp(-ad.x / th) * saturate(1.0 - ad.y / r) + exp(-ad.y / th) * saturate(1.0 - ad.x / r);
-        float  life = pow(saturate(sin(t * 1.7 + h * 6.2832)), 12.0) * step(0.55, h);
-        L = lerp(a, b, hash21(id + 9.1)) * (core * 1.5 + arms * 0.9) * life * (0.35 + 1.3 * luma(real));
+        float2 g = q / (46.0 * sc);
+        float2 c = cells(g, t * 0.9);
+        L = lerp(a, b, saturate(c.x)) * web(c.y - c.x, 3.5, 5.0) * (0.6 + 0.6 * vnoise(g * 0.7 + t * 0.2)) * 1.1;
     }
     else if (mode == 9)
     {
-        float2 w  = q * 0.0035 / sc;
-        float  n1 = fbm(w * float2(1.0, 2.5) + float2(t * 0.12, -t * 0.05));
-        float  curtain = smoothstep(-0.2, 1.0, sin(w.x * 5.0 + n1 * 6.0 + t * 0.6)) * (0.4 + 0.6 * n1);
-        L = lerp(a, b, 0.5 + 0.5 * sin(n1 * 5.0 + w.y * 3.0 - t * 0.4)) * curtain * 0.75;
-    }
-    else if (mode == 10)
-    {
-        float breath = 0.5 + 0.5 * sin(t * 2.6);
-        L = a * (0.12 + 0.3 * breath) + b * pow(saturate(edge * 2.0), 1.5) * (0.5 + 0.9 * breath);
-    }
-    else if (mode == 11)
-    {
-        float period = 5.0 * sc;
-        float lines  = pow(0.5 + 0.5 * sin((q.y + t * 30.0) / period * 6.2832), 6.0);
-        float x = (q.y - lerp(-reach, reach, frac(t * 0.25))) / (40.0 * sc);
-        L = a * lines * 0.45 + b * exp(-x * x) * 0.8;
-    }
-    else if (mode == 12)
-    {
-        // animated cellular pattern: bright where the nearest two points are about equally far (F2 - F1 small)
-        float2 g  = q / (46.0 * sc);
-        float2 id = floor(g);
-        float2 f  = frac(g);
-        float  f1 = 8.0;
-        float  f2 = 8.0;
-        [unroll]
-        for (int y = -1; y <= 1; y++)
-        {
-            [unroll]
-            for (int x = -1; x <= 1; x++)
-            {
-                float2 o  = float2(x, y);
-                float2 h  = float2(hash21(id + o), hash21(id + o + 31.7));
-                float  dd = length(o + 0.5 + 0.42 * sin(t * 0.9 + 6.2832 * h) - f);
-                f2 = dd < f1 ? f1 : min(f2, dd);
-                f1 = min(f1, dd);
-            }
-        }
-        float web = pow(saturate(1.0 - (f2 - f1) * 3.5), 5.0) * (0.6 + 0.6 * vnoise(g * 0.7 + t * 0.2));
-        L = lerp(a, b, saturate(f1)) * web * 1.1;
-    }
-    else if (mode == 13)
-    {
         // hue follows the gun's screen position and the edge normal, so it shifts as the gun sways and turns
-        float shift = dot(anchor / max(resolution, float2(1.0, 1.0)), float2(1.7, 1.1)) + dot(n.xy, float2(0.6, 0.4));
+        float shift = dot(anchor / max(screen, float2(1.0, 1.0)), float2(1.7, 1.1)) + dot(n.xy, float2(0.6, 0.4));
         float h     = q.x * 0.0025 / sc + shift + t * 0.08;
         float grain = 0.75 + 0.25 * sin(q.y * 0.9 / sc + h * 20.0);
         L = lerp(rainbow(frac(h)), lerp(a, b, frac(h * 2.0)), 0.3) * grain * (0.25 + 0.9 * luma(real));
+    }
+    else if (mode == 10)
+    {
+        // big slow cells, bent by noise so the lines wobble like light through a deep swell
+        float2 g = q / (110.0 * sc);
+        g += (fbm(g * 0.8 + t * 0.06) - 0.5) * 0.7;
+        float2 c = cells(g, t * 0.35);
+        float  w = web(c.y - c.x, 2.4, 3.0);
+        L = lerp(b, a, saturate(c.x * 1.4)) * w * 0.95 + a * (0.05 + 0.05 * c.x);
+    }
+    else if (mode == 11)
+    {
+        // three drifting drops, each with fading rings; where rings cross in phase the light gathers
+        float k     = 1.0 / (7.0 * sc);
+        float rings = 0.0;
+        float h     = 0.0;
+        [unroll]
+        for (int i = 0; i < 3; i++)
+        {
+            float  ph = i * 2.0944;
+            float2 c  = 95.0 * sc * float2(cos(t * 0.23 + ph), sin(t * 0.31 + ph * 1.3));
+            float  r  = length(q - c);
+            float  w  = sin(r * k - t * 2.4 + ph);
+            rings += pow(0.5 + 0.5 * w, 10.0) / (1.0 + r / (160.0 * sc));
+            h += w;
+        }
+        float crest = pow(saturate(0.5 + h / 6.0), 4.0);
+        L = a * rings * 0.7 + b * crest * 1.1;
+    }
+    else if (mode == 12)
+    {
+        // one cell lookup; each channel peaks at its own distance from the line, so every line is a small spectrum
+        float2 g = q / (40.0 * sc);
+        g += (vnoise(g * 0.6 + t * 0.15) - 0.5) * 0.5;
+        float2 c = cells(g, t * 0.8);
+        float  d = c.y - c.x;
+        float3 split = float3(web(abs(d - 0.16), 9.0, 2.0), web(abs(d - 0.08), 9.0, 2.0), web(d, 9.0, 2.0));
+        L = (split + web(d, 14.0, 3.0) * 0.5) * lerp(1.0, lerp(a, b, saturate(c.x)), 0.35) * 1.2;
+    }
+    else if (mode == 13)
+    {
+        // stretched bands bent by noise and by the edge normal, so they slide across the curves like a mirror
+        float2 w    = q * 0.006 / sc;
+        float  bend = fbm(w * float2(1.0, 0.6) + float2(t * 0.12, -t * 0.07));
+        float  u    = w.y + bend * 2.2 + dot(n.xy, float2(0.7, 0.9));
+        float  v    = sin(u * 22.0 - t * 1.2);
+        float  hi   = pow(saturate(v), 8.0);
+        float  wide = pow(0.5 + 0.5 * sin(u * 5.0 + 1.3 - t * 0.5), 3.0);
+        L = lerp(a, b, 0.5 + 0.5 * v) * (0.15 + 0.3 * saturate(v)) + b * wide * 0.25 + lerp(b, 1.0, 0.45) * hi * (0.5 + 0.8 * luma(real));
+    }
+    else if (mode == 14)
+    {
+        // the Energy paint's warped veins, as light
+        float2 w  = q * 0.008 / sc;
+        float  n1 = fbm(w + float2(t * 0.3, -t * 0.2));
+        float  n2 = fbm(w * 1.5 + n1 * 1.8 - float2(t * 0.15, 0.0));
+        float  vein = pow(saturate(1.0 - abs(n2 * 2.0 - 1.0) * 2.5), 4.0);
+        L = lerp(a, b, saturate(n1 * 1.6 - 0.3)) * vein * 1.4 + a * n1 * 0.1;
+    }
+    else if (mode == 15)
+    {
+        // slow wide cracks with a hot core; most of the colour is an ember ramp so it stays warm with any colours
+        float2 g     = q / (64.0 * sc);
+        float2 c     = cells(g, t * 0.4);
+        float  d     = c.y - c.x;
+        float  heat  = 0.55 + 0.6 * vnoise(g * 1.3 + float2(t * 0.15, -t * 0.1));
+        float  crack = web(d, 5.0, 3.0);
+        float  core  = crack * crack * crack;
+        float3 ember = lerp(a, float3(1.0, 0.25, 0.03), 0.7);
+        float3 hot   = lerp(b, float3(1.0, 0.62, 0.2), 0.65);
+        L = (ember * crack * 0.9 + hot * core * 0.8) * heat + ember * web(d, 1.6, 2.0) * 0.14;
+    }
+    else if (mode == 16)
+    {
+        // two ribbon fields at slightly different frequencies; their crossings shine brightest
+        float2 w  = q * 0.004 / sc;
+        float  f  = fbm(w * 1.5 + float2(t * 0.08, t * 0.05));
+        float  ph = w.y * 20.0 + f * 6.0 + sin(w.x * 4.0 + t * 0.5) * 1.5;
+        float  s1 = pow(0.5 + 0.5 * sin(ph - t * 0.8), 8.0);
+        float  s2 = pow(0.5 + 0.5 * sin(ph * 1.13 + 1.7 + t * 0.6), 8.0);
+        L = (a * s1 * 0.6 + b * s2 * 0.6 + lerp(a, b, 0.5) * s1 * s2 * 1.4) * (0.45 + 0.7 * luma(real));
     }
     return L;
 }
@@ -13022,11 +13084,18 @@ float haloAt(float2 uv, float2 px, float radius, int layer)
     return pow(saturate(sum / RING), 0.7);
 }
 
+// st: where this pixel is in t0; px: one screen pixel in t0's uv units
 float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
 {
-    float3 scene = Scene.SampleLevel(Linear, uv, 0).rgb;
-    float2 px = 1.0 / max(rectSize, float2(1.0, 1.0));
     float2 s  = rectMin + uv * rectSize;
+    float2 st = s / max(screen, float2(1.0, 1.0));
+    float2 px = 1.0 / max(screen, float2(1.0, 1.0));
+    if (sceneMode == 2)
+    {
+        st = uv;
+        px = 1.0 / max(rectSize, float2(1.0, 1.0));
+    }
+    float3 scene = Scene.SampleLevel(Linear, st, 0).rgb;
     float2 m  = float2(gunMode > 0 ? keyed(scene, gunKey, gunAlpha) : 0.0, armMode > 0 ? keyed(scene, armKey, armAlpha) : 0.0);
     float  covered = saturate(m.x + m.y);
     float3 outC = scene;
@@ -13039,7 +13108,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
         [unroll]
         for (int i = 0; i < RING; i++)
         {
-            float2 r = masksAt(uv + DIRS[i] * RIM_PX * px);
+            float2 r = masksAt(st + DIRS[i] * RIM_PX * px);
             inside += r;
             gGrad  += DIRS[i] * r.x;
             aGrad  += DIRS[i] * r.y;
@@ -13065,8 +13134,8 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
         {
             float  t   = time * (m.x >= m.y ? gunSpeed : armSpeed);
             float2 off = float2(cos(t), sin(t * 0.7)) * (2.5 + 1.5 * sin(t * 2.0)) * px;
-            float2 mr  = masksAt(uv + off);
-            float2 mb  = masksAt(uv - off);
+            float2 mr  = masksAt(st + off);
+            float2 mb  = masksAt(st - off);
             cover = float3(saturate(mr.x + mr.y), covered, saturate(mb.x + mb.y));
         }
         outC = under * (1.0 - cover) + paint * cover;
@@ -13075,8 +13144,8 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
     if (covered < 0.999)
     {
         float3 glow = 0.0;
-        if (gunMode > 0 && gunGlow > 0.5) glow += gunA * haloAt(uv, px, gunGlow, 0);
-        if (armMode > 0 && armGlow > 0.5) glow += armA * haloAt(uv, px, armGlow, 1);
+        if (gunMode > 0 && gunGlow > 0.5) glow += gunA * haloAt(st, px, gunGlow, 0);
+        if (armMode > 0 && armGlow > 0.5) glow += armA * haloAt(st, px, armGlow, 1);
         outC += glow * (1.0 - covered);
     }
 
@@ -13084,13 +13153,19 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
 }
 ]]
 
--- names are saved in configs: append, never rename
+-- names are saved in configs: never rename one; a removed name goes in RETIRED. Mode numbers follow the list order.
 Local.Shader.PAINTS = { "Gradient", "Hologram", "Energy", "Rim glow", "Chromatic", "Bevel" }
-Local.Shader.OVERLAYS = { "Overlay: Light sweep", "Overlay: Glint", "Overlay: Aurora", "Overlay: Pulse", "Overlay: Scanlines", "Overlay: Caustics", "Overlay: Holo foil" }
+Local.Shader.OVERLAYS = { "Overlay: Light sweep", "Overlay: Caustics", "Overlay: Holo foil", "Overlay: Deep water", "Overlay: Ripple pool",
+    "Overlay: Prism caustics", "Overlay: Liquid chrome", "Overlay: Plasma flow", "Overlay: Lava caustics", "Overlay: Silk" }
+Local.Shader.RETIRED = { ["Overlay: Glint"] = "Overlay: Caustics", ["Overlay: Aurora"] = "Overlay: Caustics", ["Overlay: Pulse"] = "Overlay: Caustics", ["Overlay: Scanlines"] = "Overlay: Caustics" }
 Local.Shader.STYLES = table.clone(Local.Shader.PAINTS)
 Local.Shader.MODE = {}
 for _, name in ipairs(Local.Shader.OVERLAYS) do table.insert(Local.Shader.STYLES, name) end
 for index, name in ipairs(Local.Shader.STYLES) do Local.Shader.MODE[name] = index end
+for old, new in pairs(Local.Shader.RETIRED) do Local.Shader.MODE[old] = Local.Shader.MODE[new] end
+-- what t0 holds: the docs say the rect's region, the game showed the whole frame (SHADERS.md 1)
+Local.Shader.SCENES = { "Full frame", "Rect only" }
+Local.Shader.SCENE = { ["Full frame"] = 1, ["Rect only"] = 2 }
 Local.Shader.BLENDS = { "Add", "Screen", "Soft light" }
 Local.Shader.BLEND = { Add = 1, Screen = 2, ["Soft light"] = 3 }
 Local.Shader.FIRST_OVERLAY = #Local.Shader.PAINTS + 1
@@ -13113,6 +13188,20 @@ function Local.Shader.names(cat)
     }
 end
 Local.Shader.NAMES = { gun = Local.Shader.names("gun"), arm = Local.Shader.names("arm") }
+
+-- the Style dropdown rejects a name it does not list, so a saved removed style is mapped before the config is applied
+Util.hook(type(Library._) == "table" and Library._.Store or nil, "apply", function(apply)
+    return function(config, ...)
+        local flags = type(config) == "table" and config.flags
+        if type(flags) == "table" then
+            for _, cat in ipairs(Local.Shader.CATS) do
+                local key = Local.Shader.NAMES[cat].style
+                flags[key] = Local.Shader.RETIRED[flags[key]] or flags[key]
+            end
+        end
+        return apply(config, ...)
+    end
+end)
 
 -- the returned table is reused by the next call for the same cat
 function Local.Shader.layer(cat)
@@ -13314,6 +13403,8 @@ function Local.Shader.step(cam)
     if S.rect.size ~= size then S.rect.size = size pcall(function() shader.Size = size end) end
     S.put("rectMin", position)
     S.put("rectSize", size)
+    S.put("screen", viewport)
+    S.put("sceneMode", S.SCENE[val("local_sh_scene")] or 1)
     S.put("tolerance", val("local_sh_tol") or 0.08)
     S.put("gunKey", S.KEYS.gun)
     S.put("armKey", S.KEYS.arm)
@@ -13416,6 +13507,292 @@ function Local.applyItem(item, spec, hide, noglass, glassOff, interiorOff)
 end
 
 Util.onUnload(Local.Shader.release)
+
+-- Merged into Aster.lua as the Local.Trail block, directly after `Util.onUnload(Local.Shader.release)` (KNIFE_TRAIL.md).
+-- Needs Local, Game, Util, on, val, flag, WHITE. Attaches to Local only: no top-level locals.
+-- First-person knife trail: two Trails (bright core, soft halo) between Attachments on the blade of the viewmodel knife.
+-- Everything lives on the local viewmodel under CurrentCamera; nothing is ever parented into a character model.
+Local.Trail = { home = nil, att = {}, trails = {}, weapon = nil, model = nil, part = nil, base = nil, tip = nil,
+    cfg = {}, lit = false, offAt = -math.huge, tickAt = -math.huge, placed = false, shaped = false }
+
+-- names are saved in configs: never rename one
+Local.Trail.STYLES = { "Solid", "Gradient", "Rainbow", "Pulse" }
+-- animated styles rebuild their ColorSequence at this rate instead of every frame
+Local.Trail.HZ = 20
+Local.Trail.BLADE_WORDS = { "blade", "edge" }
+-- Per-knife fallback for models without a Hitbox child: [weaponName:upper()] = { part = "<child name>", base = Vector3, tip = Vector3 },
+-- both points in that part's object space. Only used when the hitbox data is missing.
+Local.Trail.OFFSETS = {}
+-- 1, 2: core base/tip, 3, 4: halo base/tip
+Local.Trail.SLOTS = 4
+
+function Local.Trail.isMelee(weapon)
+    if type(weapon) ~= "table" or type(weapon.getWeaponType) ~= "function" then return false end
+    local ok, kind = pcall(weapon.getWeaponType, weapon)
+    return ok and kind == "Melee"
+end
+
+function Local.Trail.attacking(weapon)
+    if type(weapon.isMeleeing) ~= "function" then return false end
+    local ok, state = pcall(weapon.isMeleeing, weapon)
+    return ok and state == true
+end
+
+function Local.Trail.attachment(index)
+    local attachment = Instance.new("Attachment")
+    attachment.Name = Util.randomName()
+    Local.Trail.att[index] = attachment
+    return attachment
+end
+
+function Local.Trail.trail(index, a0, a1)
+    local T = Local.Trail
+    local trail = T.trails[index]
+    -- a Trail destroyed with an old folder has a locked Parent: drop it and build a new one
+    if trail and not pcall(function() trail.Parent = T.home end) then trail = nil end
+    if not trail then
+        trail = Instance.new("Trail")
+        trail.Name = Util.randomName()
+        trail.Enabled = false
+        trail.FaceCamera = false
+        trail.LightEmission = 1
+        trail.LightInfluence = 0
+        trail.MinLength = 0
+        trail.Texture = ""
+        trail.Parent = T.home
+        T.trails[index] = trail
+    end
+    trail.Attachment0, trail.Attachment1 = a0, a1
+    return trail
+end
+
+function Local.Trail.ensure(cam)
+    local T = Local.Trail
+    if T.home and T.home.Parent == cam then return true end
+    if T.home then
+        -- Destroy takes the children with it and locks their Parent, so move ours out first
+        local old = T.home
+        for _, list in ipairs({ T.trails, T.att }) do
+            for _, item in pairs(list) do pcall(function() if item.Parent == old then item.Parent = nil end end) end
+        end
+        pcall(function() old:Destroy() end)
+    end
+    T.home = Instance.new("Folder")
+    T.home.Name = Util.randomName()
+    T.home.Parent = cam
+    for _, trail in pairs(T.trails) do pcall(function() trail.Parent = T.home end) end
+    return true
+end
+
+-- longest axis of a box at `offset` in a part's space: the two end points of the blade, unordered
+function Local.Trail.span(offset, size)
+    local axis, half = Vector3.xAxis, size.X / 2
+    if size.Y > size.X and size.Y >= size.Z then
+        axis, half = Vector3.yAxis, size.Y / 2
+    elseif size.Z > size.X and size.Z > size.Y then
+        axis, half = Vector3.zAxis, size.Z / 2
+    end
+    return offset * (axis * half), offset * (-axis * half)
+end
+
+-- blade part and its base/tip in that part's space. Order: the game's own hitbox boxes (WeaponUtils.generateHitboxes),
+-- the per-knife table, a part named like a blade, then the largest visible part
+function Local.Trail.blade(weapon, model)
+    local T = Local.Trail
+    local main, knife = weapon._mainPart, weapon._knifePart
+    local part, a, b
+    local boxes = weapon._hitboxState
+    if type(boxes) == "table" then
+        local best, size = nil, 0
+        for _, box in pairs(boxes) do
+            if type(box) == "table" and typeof(box.Part) == "Instance" and typeof(box.Size) == "Vector3" and box.DefaultActive ~= false and box.Size.Magnitude > size then
+                best, size = box, box.Size.Magnitude
+            end
+        end
+        if best then
+            -- the main part is the unanimated root; the game swings its clone `Handle` (_knifePart) instead
+            part = best.Part == main and typeof(knife) == "Instance" and knife or best.Part
+            a, b = T.span(typeof(best.Offset) == "CFrame" and best.Offset or CFrame.identity, best.Size)
+        end
+    end
+    local name = type(weapon.weaponName) == "string" and weapon.weaponName:upper() or ""
+    local fixed = T.OFFSETS[name]
+    if not part and fixed then
+        part = model:FindFirstChild(fixed.part)
+        if part then a, b = fixed.base, fixed.tip end
+    end
+    if not part then
+        local biggest, size = nil, 0
+        for _, child in ipairs(model:GetChildren()) do
+            if child:IsA("BasePart") and child ~= main and child.Transparency < 1 then
+                if Local.hasWord(child.Name, T.BLADE_WORDS) then
+                    biggest = child
+                    break
+                end
+                if child.Size.Magnitude > size then biggest, size = child, child.Size.Magnitude end
+            end
+        end
+        part = biggest
+        if part then a, b = T.span(CFrame.identity, part.Size) end
+    end
+    if not (part and part:IsDescendantOf(model)) then return nil end
+    if fixed and part.Name == fixed.part then return part, a, b end
+    -- the tip is the end farther from the hand holding the knife (the arm the game welds _knifePart to)
+    local weld = weapon._knifeWeld
+    local arm = weld and weld.Part0
+    local ref = typeof(arm) == "Instance" and arm:IsA("BasePart") and arm.Position or part.Position
+    local cf = part.CFrame
+    if (cf * a - ref).Magnitude > (cf * b - ref).Magnitude then a, b = b, a end
+    return part, a, b
+end
+
+function Local.Trail.detach()
+    local T = Local.Trail
+    if not T.part then return end
+    for _, trail in pairs(T.trails) do pcall(function() trail.Enabled = false end) end
+    for _, attachment in pairs(T.att) do pcall(function() attachment.Parent = nil end) end
+    T.weapon, T.model, T.part, T.lit = nil, nil, nil, false
+end
+
+function Local.Trail.attach(weapon, model, cam)
+    local T = Local.Trail
+    T.detach()
+    local ok, part, base, tip = pcall(T.blade, weapon, model)
+    if not (ok and part) then return false end
+    T.ensure(cam)
+    for index = 1, T.SLOTS do
+        local attachment = T.att[index] or T.attachment(index)
+        -- the game destroys the knife model on death and our attachments with it; replace any that went
+        if not pcall(function() attachment.Parent = part end) then
+            attachment = T.attachment(index)
+            attachment.Parent = part
+        end
+    end
+    T.trail(1, T.att[1], T.att[2])
+    T.trail(2, T.att[3], T.att[4])
+    T.weapon, T.model, T.part, T.base, T.tip = weapon, model, part, base, tip
+    T.placed, T.offAt = false, -math.huge
+    for _, trail in pairs(T.trails) do pcall(function() trail:Clear() end) end
+    return true
+end
+
+-- Width keeps the tip end fixed and pulls the base toward it; the halo is the same span grown about its middle by Glow
+function Local.Trail.place(cfg)
+    local T = Local.Trail
+    local tip, base = T.tip, T.tip + (T.base - T.tip) * cfg.width
+    local middle, half = (tip + base) / 2, (tip - base) / 2 * (1 + 0.6 * cfg.glow)
+    T.att[1].Position, T.att[2].Position = base, tip
+    T.att[3].Position, T.att[4].Position = middle - half, middle + half
+    T.placed = true
+end
+
+-- Lifetime, taper and fade: rebuilt only when a setting changes
+function Local.Trail.shape(cfg)
+    local T = Local.Trail
+    local core, halo = T.trails[1], T.trails[2]
+    local taper = cfg.taper
+    local width = NumberSequence.new({ NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(0.35, 1 - taper * 0.4), NumberSequenceKeypoint.new(1, math.max(1 - taper, 0.02)) })
+    local glow = math.clamp(cfg.glow, 0, 2)
+    local haloAlpha = math.clamp(0.3 * glow, 0, 0.65)
+    core.Lifetime, halo.Lifetime = cfg.life, cfg.life
+    core.WidthScale, halo.WidthScale = width, width
+    core.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.2, 0.05), NumberSequenceKeypoint.new(0.6, 0.5), NumberSequenceKeypoint.new(1, 1) })
+    halo.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 1 - haloAlpha), NumberSequenceKeypoint.new(0.5, 1 - haloAlpha * 0.5), NumberSequenceKeypoint.new(1, 1) })
+    T.shaped = true
+end
+
+-- colour of keypoint t (0 at the blade, 1 at the tail) for the current style
+function Local.Trail.color(cfg, t, now)
+    if cfg.style == "Gradient" then return Util.lerpColor(cfg.c1, cfg.c2, t) end
+    if cfg.style == "Rainbow" then return Color3.fromHSV((now * cfg.speed * 0.35 + t * 0.85) % 1, 0.7, 1) end
+    if cfg.style == "Pulse" then return Util.lerpColor(cfg.c1, cfg.c2, 0.5 + 0.5 * math.sin(now * cfg.speed * 6)) end
+    return cfg.c1
+end
+
+-- core gets the same hues pushed toward white for the hot centre; Brightness is pcall'd in case a client lacks it on Trail
+function Local.Trail.paint(cfg, now)
+    local T = Local.Trail
+    local steps = (cfg.style == "Rainbow" and 8) or (cfg.style == "Gradient" and 4) or 1
+    local coreKeys, haloKeys = {}, {}
+    for index = 0, math.max(steps - 1, 1) do
+        local t = steps > 1 and index / (steps - 1) or index
+        local c = T.color(cfg, t, now)
+        coreKeys[#coreKeys + 1] = ColorSequenceKeypoint.new(t, Util.lerpColor(c, WHITE, 0.45))
+        haloKeys[#haloKeys + 1] = ColorSequenceKeypoint.new(t, c)
+    end
+    T.trails[1].Color = ColorSequence.new(coreKeys)
+    T.trails[2].Color = ColorSequence.new(haloKeys)
+    local beat = cfg.style == "Pulse" and 0.65 + 0.35 * math.sin(now * cfg.speed * 6) or 1
+    pcall(function()
+        T.trails[1].Brightness = (1 + cfg.glow * 1.5) * beat
+        T.trails[2].Brightness = (1 + cfg.glow) * beat
+    end)
+end
+
+-- copies the menu into T.cfg; returns whether placement and shape need a rebuild
+function Local.Trail.config()
+    local cfg = Local.Trail.cfg
+    local style = val("local_ktrail_style") or "Gradient"
+    local c1, c2 = val("local_ktrail_c1") or WHITE, val("local_ktrail_c2") or WHITE
+    local life = math.max((val("local_ktrail_life") or 300) / 1000, 0.02)
+    local width, taper = val("local_ktrail_width") or 1, val("local_ktrail_taper") or 0.85
+    local glow, speed = val("local_ktrail_glow") or 1, val("local_ktrail_speed") or 1
+    local place = cfg.width ~= width or cfg.glow ~= glow
+    local shape = place or cfg.life ~= life or cfg.taper ~= taper
+    local colour = shape or cfg.style ~= style or cfg.c1 ~= c1 or cfg.c2 ~= c2 or cfg.speed ~= speed
+    cfg.style, cfg.c1, cfg.c2, cfg.life, cfg.width, cfg.taper, cfg.glow, cfg.speed = style, c1, c2, life, width, taper, glow, speed
+    cfg.swing = on("local_ktrail_swing") ~= false
+    return place, shape, colour
+end
+
+function Local.Trail.step(now)
+    local T = Local.Trail
+    if on("local_ktrail") ~= true then
+        if T.home or next(T.att) then T.release() end
+        return
+    end
+    local cam, weapon = Game.camera(), Game.weapon()
+    local okModel, model = false, nil
+    if weapon and T.isMelee(weapon) then okModel, model = pcall(function() return weapon._weaponModel or weapon:getWeaponModel() end) end
+    -- MeleeObject parents the held model to CurrentCamera on equip and to nil on unequip; third person hides the viewmodel
+    if not (cam and okModel and typeof(model) == "Instance" and model.Parent == cam) or (Game.tp.active and flag("cam_tp_hidevm", true)) then return T.detach() end
+    if T.weapon ~= weapon or T.model ~= model or not (T.part and T.part:IsDescendantOf(model)) or not (T.home and T.home.Parent == cam) then
+        if not T.attach(weapon, model, cam) then return end
+    end
+
+    local place, shape, colour = T.config()
+    local cfg = T.cfg
+    if place or not T.placed then T.place(cfg) end
+    if shape or not T.shaped then T.shape(cfg) end
+    local animated = cfg.style == "Rainbow" or cfg.style == "Pulse"
+    if colour or (animated and now - T.tickAt >= 1 / T.HZ) then
+        T.tickAt = now
+        T.paint(cfg, now)
+    end
+
+    local want = not cfg.swing or T.attacking(weapon)
+    if want ~= T.lit then
+        T.lit = want
+        -- a trail re-enabled after its tail has fully faded starts clean instead of joining the last swing
+        if want and now - T.offAt > cfg.life then
+            for _, trail in pairs(T.trails) do pcall(function() trail:Clear() end) end
+        end
+        if not want then T.offAt = now end
+        for _, trail in pairs(T.trails) do trail.Enabled = want end
+    end
+end
+
+function Local.Trail.release()
+    local T = Local.Trail
+    T.detach()
+    for _, attachment in pairs(T.att) do pcall(function() attachment:Destroy() end) end
+    for _, trail in pairs(T.trails) do pcall(function() trail:Destroy() end) end
+    if T.home then pcall(function() T.home:Destroy() end) end
+    T.home, T.att, T.trails, T.placed, T.shaped, T.lit = nil, {}, {}, false, false, false
+    table.clear(T.cfg)
+end
+
+Util.onUnload(Local.Trail.release)
 
 -- Player > Movement runtime (MOVEMENT.md). No top-level locals: everything hangs off Local.move.
 
@@ -18840,8 +19217,8 @@ do
                     end)
                     popup:Depends({ { base .. "_style", Local.Shader.OVERLAYS } }, function(box)
                         box:Slider({ Name = "Intensity", Flag = base .. "_int", Min = 0, Max = 2, Default = 1, Decimals = 0.05 })
-                        box:Slider({ Name = "Width / scale", Flag = base .. "_scale", Min = 0.25, Max = 4, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Size of the band, sparkles, lines or pattern" })
-                        box:Slider({ Name = "Angle", Flag = base .. "_angle", Min = -90, Max = 90, Default = 35, Decimals = 1, Suffix = " deg", Tooltip = "Direction of Light sweep, Scanlines, Aurora, Caustics and Holo foil" })
+                        box:Slider({ Name = "Width / scale", Flag = base .. "_scale", Min = 0.25, Max = 4, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Size of the band or pattern" })
+                        box:Slider({ Name = "Angle", Flag = base .. "_angle", Min = -90, Max = 90, Default = 35, Decimals = 1, Suffix = " deg", Tooltip = "Direction of the light sweep and the patterns" })
                         box:Dropdown({ Name = "Blend", Flag = base .. "_blend", Items = Local.Shader.BLENDS, Default = "Screen", Tooltip = "Add is strongest and can clip to white, Screen brightens without clipping, Soft light is subtle and keeps contrast" })
                         box:Slider({ Name = "Rim glow", Flag = base .. "_rim", Min = 0, Max = 1, Default = 0, Decimals = 0.05, Tooltip = "Extra light on the silhouette's edge in Colour 2" })
                     end)
@@ -18858,6 +19235,7 @@ do
                 Shade:Slider({ Name = "Overlay key", Flag = "local_sh_okey", Min = 0.6, Max = 0.9, Default = 0.75, Decimals = 0.01, Tooltip = "Tint strength overlay styles use to find the model. Higher means fewer false matches on pink or cyan scenery but coarser colour (banding); lower is the reverse" })
                 Shade:Toggle({ Name = "Linear tint maths", Flag = "local_sh_linear", Tooltip = "Turn on if overlay styles leave the gun with a strong pink or teal cast, or miss parts of it" })
                 Shade:Toggle({ Name = "Classic fallback", Flag = "local_sh_fallback", Default = true, Tooltip = "Without shader support, an enabled shader layer uses ForceField chams in its first colour instead" })
+                Shade:Dropdown({ Name = "Scene texture", Flag = "local_sh_scene", Items = Local.Shader.SCENES, Default = "Full frame", Tooltip = "What the shader gets from Potassium. Leave on Full frame; try Rect only if the chams miss the gun or sit offset from it" })
             end
 
             local Remove = Page:Section({ Name = "Remove", Column = 2 })
@@ -18881,6 +19259,23 @@ do
             Changer:Depends({ { "local_vm", true } }, function(box)
                 box:Toggle({ Name = "Fade out while aiming", Flag = "local_vm_aim", Tooltip = "The offset shrinks to nothing as you aim down sights" })
             end)
+
+            do
+                local Trail = Page:Section({ Name = "Knife trail", Column = 2 })
+                local Kt = Trail:Toggle({ Name = "Enabled", Flag = "local_ktrail", Tooltip = "Glowing ribbon that follows your knife's blade in first person. Only the knife in your hands gets it, never a player model" })
+                    :Colorpicker({ Name = "Colour 1", Flag = "local_ktrail_c1", Default = Color3.fromRGB(255, 120, 80), Alpha = 0 })
+                    :Colorpicker({ Name = "Colour 2", Flag = "local_ktrail_c2", Default = Color3.fromRGB(110, 215, 255), Alpha = 0 })
+                    :Settings("Knife trail", 230)
+                Kt:Dropdown({ Name = "Style", Flag = "local_ktrail_style", Items = Local.Trail.STYLES, Default = "Gradient", Tooltip = "Solid uses Colour 1; Gradient runs Colour 1 at the blade to Colour 2 at the tail; Pulse breathes between them" })
+                Kt:Slider({ Name = "Lifetime", Flag = "local_ktrail_life", Min = 50, Max = 1000, Default = 300, Decimals = 10, Suffix = " ms", Tooltip = "How long each part of the ribbon stays before it has faded out" })
+                Kt:Slider({ Name = "Width", Flag = "local_ktrail_width", Min = 0.2, Max = 1.5, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Share of the blade the ribbon covers, measured from the tip" })
+                Kt:Slider({ Name = "Taper", Flag = "local_ktrail_taper", Min = 0, Max = 1, Default = 0.85, Decimals = 0.05, Tooltip = "How much thinner the tail is than the part behind the blade" })
+                Kt:Slider({ Name = "Glow", Flag = "local_ktrail_glow", Min = 0, Max = 2, Default = 1, Decimals = 0.05, Tooltip = "Size and strength of the soft halo, and the brightness of the core; 0 leaves only the core" })
+                Kt:Depends({ { "local_ktrail_style", { "Rainbow", "Pulse" } } }, function(box)
+                    box:Slider({ Name = "Speed", Flag = "local_ktrail_speed", Min = 0, Max = 5, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "How fast the rainbow shifts along the arc, or the pulse beats" })
+                end)
+                Trail:Toggle({ Name = "Only while attacking", Flag = "local_ktrail_swing", Default = true, Tooltip = "Draws the trail only during slashes and stabs. Off, it also streaks while you walk or turn with the knife out" })
+            end
         else
             local Cross = Page:Section({ Name = "Crosshair", Column = 1 })
             local Ch = Cross:Toggle({ Name = "Enabled", Flag = "cross_on" }):Colorpicker({ Name = "Crosshair", Flag = "cross_color", Default = Color3.fromRGB(120, 255, 170), Alpha = 0 }):Settings("Crosshair", 230)
@@ -19663,6 +20058,7 @@ function Loop.step()
     Util.guard("thirdperson", Game.tp.step, now, dt)
     Util.guard("movement", Local.move.step, now)
     Util.guard("vmshader", Local.Shader.step, cam)
+    Util.guard("knifetrail", Local.Trail.step, now)
     Util.guard("pulse", Feedback.Pulse.step, now)
     Util.guard("corpse", Corpse.step, now)
     Util.guard("killfx", KillFx.step, now)

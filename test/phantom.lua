@@ -776,7 +776,7 @@ do
         end
         function wrapped:Label(info)
             bump(labelHeight(info.Name))
-            local extra = opts(info, {})
+            local extra = opts(info, { muted = info.Muted == true })
             extra.flag, extra.callback = nil, nil
             local object = group:Label(extra)
             fitLabel(object)
@@ -805,6 +805,11 @@ do
             bump((info.Search and SIZE.search or 0) + 4 + height + 8)
             return adapter
         end
+        -- a collapsible sub-section inside the card (library Section kind)
+        function wrapped:Section(info)
+            bump(SIZE.section)
+            return wrapGroup(group:Section({ name = info.Name, open = info.Open ~= false }), bump, conds)
+        end
         function wrapped:Depends(list, build)
             local merged = {}
             for _, cond in ipairs(conds or {}) do merged[#merged + 1] = cond end
@@ -818,9 +823,11 @@ do
 
     local function surface(page)
         local load = { 0, 0 }
+        -- Column 1 / 2 pins a card left / right; anything else goes to the shorter column
         local function pick(column)
+            if column == 1 or column == 2 then return column end
             if load[1] ~= load[2] then return load[1] < load[2] and 1 or 2 end
-            return column == 3 and 2 or 1
+            return 1
         end
         local function bumper(side)
             return function(height) load[side] = load[side] + height end
@@ -845,25 +852,30 @@ do
         return state
     end
 
+    -- UI.page(tab, icon):Pages({ { "Page" }, { "Page", { "Sub", ... } } }): a plain page returns its surface; a page with
+    -- subtabs gets a Strip and returns { Build = fn }, whose fn(sub, surface) fills each subtab inside Page:Variants
     function UI.page(name, icon)
         local tab = LibWindow:Tab({ name = name, icon = icon })
         local wrapper = { tab = tab }
-        function wrapper:SubTabs(names)
-            local subs = {}
-            for _, entry in ipairs(names) do
-                local pageName = type(entry) == "table" and entry[1] or entry
-                subs[pageName] = surface(tab:Page({ name = pageName }))
+        function wrapper:Pages(list)
+            local pages = {}
+            for _, entry in ipairs(list) do
+                local page = tab:Page({ name = entry[1] })
+                if entry[2] then
+                    local items = {}
+                    for index, sub in ipairs(entry[2]) do items[index] = { k = sub, label = sub } end
+                    local strip = page:Strip({ items = items, small = true, save = false })
+                    pages[entry[1]] = { Build = function(_, build)
+                        -- the library only logs a Variants error; name the subtab so a broken builder is easy to find
+                        page:Variants(strip, function(sub, variant)
+                            Util.guard(string.format("menu %s > %s > %s", name, entry[1], tostring(sub)), function() build(sub, surface(variant)) end)
+                        end)
+                    end }
+                else
+                    pages[entry[1]] = surface(page)
+                end
             end
-            return subs
-        end
-        return wrapper
-    end
-
-    function UI.pageIn(parent, pageName)
-        local wrapper, inner = {}, nil
-        function wrapper:Section(info)
-            inner = inner or surface(parent.tab:Page({ name = pageName }))
-            return inner:Section(info)
+            return pages
         end
         return wrapper
     end
@@ -877,7 +889,7 @@ local REQUIRED = { "ReplicationInterface", "CharacterInterface", "CameraInterfac
 local OPTIONAL = { "PublicSettings", "NetworkClient", "HudCrosshairsInterface", "HudDamageInterface", "BulletInterface", "PlayerStatusEvents", "ContentInterface",
     "CharacterObject", "ActiveLoadoutUtils", "PlayerDataClientInterface", "PlayerDataUtils", "SkinCaseUtils", "FirearmObject", "MeleeObject", "GrenadeObject",
     "HudScreenGui", "PlayerSettingsInterface", "WeaponUtils", "ContentUtils", "RoundSystemClientEvents", "CharacterConfig", "ActionBindInterface",
-    "HudScopeInterface", "ReplicationObject", "ThirdPersonObject" }
+    "HudScopeInterface", "ReplicationObject", "ThirdPersonObject", "GameClock" }
 
 function Game.load()
     Game.ready, Game.mods, Game.via, Game.missing = false, {}, {}, {}
@@ -2127,6 +2139,12 @@ function ESP.readTeam(prefix, c)
     c.chams = r("chams", false)
     c.chamVis, c.chamVisT = r("cham_vis", WHITE), Util.alpha(prefix .. "cham_vis", 0.5)
     c.chamHid, c.chamHidT = r("cham_hid", WHITE), Util.alpha(prefix .. "cham_hid", 0.5)
+    c.hl = r("hl", false)
+    c.hlFill, c.hlFillT = r("hl_fill", WHITE), Util.alpha(prefix .. "hl_fill", 0.5)
+    c.hlLine, c.hlLineT = r("hl_line", WHITE), Util.alpha(prefix .. "hl_line", 0)
+    c.hlSight = r("hl_sight", false)
+    c.hlHidFill, c.hlHidFillT = r("hl_hid_fill", WHITE), Util.alpha(prefix .. "hl_hid_fill", 0.5)
+    c.hlHidLine, c.hlHidLineT = r("hl_hid_line", WHITE), Util.alpha(prefix .. "hl_hid_line", 0)
 end
 
 function ESP.readSettings()
@@ -2153,6 +2171,9 @@ function ESP.readSettings()
     S.chamGlow, S.chamRound = flag("cham_glow", false), flag("cham_round_head", true)
     S.chamHead = flag("cham_head_size", 1.15)
     S.chamGear = flag("chams_remove_gear", true)
+    S.hlDepth = flag("hl_depth", "Always on top") == "Occluded" and Enum.HighlightDepthMode.Occluded or Enum.HighlightDepthMode.AlwaysOnTop
+    S.hlCap = math.clamp(math.floor(tonumber(flag("hl_cap", 20)) or 20), 1, 28)
+    S.hlEnemyFirst = flag("hl_enemy_first", true)
     S.oovSize, S.oovRadius = flag("oov_size", 14), flag("oov_radius", 40)
     S.viewLen = flag("esp_view_len", 8)
 end
@@ -2220,13 +2241,6 @@ end
 
 local Chams = { objs = {}, pool = {}, container = nil }
 local CHAM_PARTS = { "Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg" }
-local ChamStyle = {
-    objs = {}, pool = {}, allowed = {}, order = {}, frame = 0, cfg = {}, rate = 1 / 20, styles = {},
-    names = { "Classic", "Toon", "Ghost", "Glow shells" },
-    viewNames = { "Classic", "Glow shells" },
-    ghostMax = 8, shellMax = 3,
-    keyLight = Vector3.new(0.45, -0.75, -0.5).Unit, rimLight = Vector3.new(0.7, -0.35, 0.6).Unit,
-}
 
 function Chams.identity()
     if Compat.setidentity then pcall(Compat.setidentity, 7) end
@@ -2344,7 +2358,7 @@ function Chams.remove(player)
     Chams.restoreGear(entry)
     for _, slot in pairs(entry.parts) do Chams.dropSlot(slot) end
     Chams.objs[player] = nil
-    ChamStyle.drop(player)
+    Chams.hlDrop(player)
 end
 
 function Chams.hide(entry)
@@ -2423,488 +2437,167 @@ function Chams.signature(cfg, S)
     }, "|")
 end
 
-function ChamStyle.nearer(a, b) return a.styleDist < b.styleDist end
+-- One Highlight per player, nearest first, capped: Roblox draws about 31 at once, shared with the game's
+-- dropped-gun Highlights and the viewmodel shader. The game reports any Highlight added under a body model
+-- (ThirdPersonObject DescendantAdded), so these live in our own folder and reach the model only through Adornee.
+Chams.hl = { byPlayer = {}, pool = {}, allowed = {}, order = {}, frame = 0, any = false, home = nil }
 
-ChamStyle.sigKeys = { "c1", "c2", "int", "walls", "visColor", "visAlpha", "occColor", "occAlpha", "toonGrow", "ghostCount", "ghostGradient", "glowShells", "glowOutline" }
-
-function ChamStyle.read()
-    local c = ChamStyle.cfg
-    c.style = flag("chams_style", "Classic")
-    if not ChamStyle.styles[c.style] then c.style = "Classic" end
-    if c.style == "Classic" then return c end
-    c.c1 = flag("chams_style_color", Color3.fromRGB(0, 220, 255))
-    c.c2 = flag("chams_style_color2", Color3.fromRGB(255, 60, 200))
-    c.speed = math.max(flag("chams_style_speed", 1), 0.05)
-    c.int = flag("chams_style_int", 1)
-    c.walls = flag("chams_style_walls", true)
-    c.cap = math.max(1, math.floor(flag("chams_style_cap", 8)))
-    c.vis = flag("chams_style_vis", false)
-    c.visColor, c.visAlpha = flag("chams_style_vis_color", Color3.fromRGB(80, 255, 140)), Util.alpha("chams_style_vis_color", 0)
-    c.occColor, c.occAlpha = flag("chams_style_occ_color", Color3.fromRGB(255, 70, 110)), Util.alpha("chams_style_occ_color", 0.25)
-    c.toonGrow = flag("chams_toon_outline", 0.3)
-    c.toonLine = flag("chams_toon_outline_color", Color3.fromRGB(12, 12, 18))
-    c.toonShade = flag("chams_toon_shade", 0.45)
-    c.toonRim = flag("chams_toon_rim", true)
-    c.ghostCount = math.clamp(math.floor(flag("chams_ghost_count", 5)), 1, ChamStyle.ghostMax)
-    c.ghostSpacing = math.max(flag("chams_ghost_spacing", 1.2), 0.1)
-    c.ghostLength = math.max(flag("chams_ghost_length", 0.6), 0.05)
-    c.ghostGradient = flag("chams_ghost_gradient", true)
-    c.glowShells = math.clamp(math.floor(flag("chams_glow_shells", 3)), 1, ChamStyle.shellMax)
-    c.glowPulse = flag("chams_glow_pulse", 0.5)
-    c.glowOutline = flag("chams_glow_outline", false)
-    local seen, changed = c.seen or {}, false
-    c.seen = seen
-    for _, key in ipairs(ChamStyle.sigKeys) do
-        if seen[key] ~= c[key] then seen[key], changed = c[key], true end
-    end
-    if changed or not c.sig then c.sig = (c.sig or 0) + 1 end
-    return c
+function Chams.hlNearer(a, b)
+    if a.hlRank ~= b.hlRank then return a.hlRank < b.hlRank end
+    return a.hlDist < b.hlDist
 end
 
-function ChamStyle.plan(records, origin)
-    local c = ChamStyle.read()
-    ESP.S.chamStyle = c.style
-    ChamStyle.frame = ChamStyle.frame + 1
-    ChamStyle.origin = origin
-    local allowed, order = ChamStyle.allowed, ChamStyle.order
+function Chams.hlKill(slot)
+    local light = slot.inst
+    if light then pcall(function() light:Destroy() end) end
+    for field in pairs(slot) do slot[field] = nil end
+end
+
+function Chams.hlHome()
+    local H = Chams.hl
+    if H.home and H.home.Parent then return H.home end
+    -- Highlights left in a lost folder never draw again, so start the pool over
+    for _, slot in pairs(H.byPlayer) do Chams.hlKill(slot) end
+    for _, slot in ipairs(H.pool) do Chams.hlKill(slot) end
+    H.pool = {}
+    if H.home then pcall(function() H.home:Destroy() end) end
+    H.home = nil
+    Chams.identity()
+    local parents = {}
+    pcall(function() local hui = Compat.hui() if hui then parents[#parents + 1] = hui end end)
+    pcall(function() parents[#parents + 1] = Compat.cloneref(game:GetService("CoreGui")) end)
+    pcall(function() if Workspace.CurrentCamera then parents[#parents + 1] = Workspace.CurrentCamera end end)
+    for _, parent in ipairs(parents) do
+        local folder = Instance.new("Folder")
+        folder.Name = Util.randomName()
+        if pcall(function() folder.Parent = parent end) and folder.Parent then
+            H.home = folder
+            return folder
+        end
+        pcall(function() folder:Destroy() end)
+    end
+    return nil
+end
+
+function Chams.hlPlan(records, origin)
+    local H, S = Chams.hl, ESP.S
+    H.frame = H.frame + 1
+    local allowed, order = H.allowed, H.order
     for player in pairs(allowed) do allowed[player] = nil end
     for index = #order, 1, -1 do order[index] = nil end
-    if c.style ~= ChamStyle.current then
-        ChamStyle.clear()
-        ChamStyle.current = c.style
-    end
-    if c.style == "Classic" then return end
+    H.any = (ESP.enemy.enabled and ESP.enemy.hl) or (ESP.team.enabled and ESP.team.hl) or false
+    if not H.any then return end
+    if not Chams.hlHome() then return end
     for _, rec in ipairs(records) do
         local team = rec.enemy and ESP.enemy or ESP.team
-        if team.enabled and team.chams and rec.rendered and rec.model and rec.model.Parent ~= nil then
+        if team.enabled and team.hl and rec.rendered and rec.model and rec.model.Parent ~= nil then
             local dist = (rec.pos - origin).Magnitude
             if dist <= team.maxdist then
-                rec.styleDist = dist
+                rec.hlDist, rec.hlRank = dist, (S.hlEnemyFirst and not rec.enemy) and 1 or 0
                 order[#order + 1] = rec
             end
         end
     end
-    table.sort(order, ChamStyle.nearer)
-    for index = 1, math.min(#order, c.cap) do allowed[order[index].player] = true end
+    table.sort(order, Chams.hlNearer)
+    for index = 1, math.min(#order, S.hlCap) do allowed[order[index].player] = true end
 end
 
-function ChamStyle.root()
-    local home = ChamStyle.home
-    if home and home.Parent then return home end
-    local cam = Workspace.CurrentCamera
-    if not cam then return nil end
-    home = Instance.new("Folder")
-    home.Name = Util.randomName()
-    home.Parent = cam
-    ChamStyle.home = home
-    return home
-end
-
-function ChamStyle.view()
-    if ChamStyle.views then return ChamStyle.views end
-    local gui = Chams.getContainer()
-    if not gui then return nil end
-    local views = {}
-    for index, key in ipairs({ "back", "front" }) do
-        local frame = Instance.new("ViewportFrame")
-        frame.Name = Util.randomName()
-        frame.Size = UDim2.fromScale(1, 1)
-        frame.BackgroundTransparency = 1
-        frame.Ambient, frame.LightColor = WHITE, BLACK
-        frame.ZIndex = index
-        frame.Parent = gui
-        views[key] = frame
+-- writes only what changed; a new Highlight gets every property before Parent
+function Chams.hlSet(slot, model, fill, fillT, line, lineT, depth)
+    local home = Chams.hl.home
+    local light = slot.inst
+    if light and light.Parent ~= home then
+        -- hlKill wipes every field; keep this frame's stamp or hlFinish drops the replacement straight away
+        local frame = slot.frame
+        Chams.hlKill(slot)
+        slot.frame, light = frame, nil
     end
-    local camera = Instance.new("Camera")
-    camera.Parent = views.front
-    views.back.CurrentCamera, views.front.CurrentCamera, views.camera = camera, camera, camera
-    views.memo = { back = {}, front = {} }
-    views.back.Visible = ChamStyle.current == "Toon"
-    ChamStyle.views = views
-    return views
-end
-
-function ChamStyle.make(rig, class, props, parent)
-    local object = Instance.new(class)
-    object.Name = Util.randomName()
-    for key, value in pairs(props) do object[key] = value end
-    object.Parent = parent
-    rig.objects[#rig.objects + 1] = object
-    return object
-end
-
-function ChamStyle.group(rig, parent)
-    local folder = Instance.new("Folder")
-    folder.Name = Util.randomName()
-    folder.Parent = parent
-    rig.folders[#rig.folders + 1] = { object = folder, parent = parent }
-    return folder
-end
-
-function ChamStyle.size(name, grow)
-    local size = name == "Head" and Vector3.new(1.2, 1.2, 1.2) or PART_SIZES[name]
-    grow = grow or 0.06
-    return size + Vector3.new(grow, grow, grow)
-end
-
-function ChamStyle.body(rig, parent, props, grow, loose)
-    local set = {}
-    for _, name in ipairs(CHAM_PARTS) do
-        local base = { Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false, Size = ChamStyle.size(name, grow) }
-        for key, value in pairs(props) do base[key] = value end
-        set[name] = ChamStyle.make(rig, "Part", base, parent)
+    if not light then
+        if not home then return end
+        Chams.identity()
+        local ok, made = pcall(Instance.new, "Highlight")
+        if not (ok and made) then return end
+        made.Name = Util.randomName()
+        made.Adornee, made.DepthMode = model, depth
+        made.FillColor, made.FillTransparency = fill, fillT
+        made.OutlineColor, made.OutlineTransparency = line, lineT
+        made.Enabled = true
+        made.Parent = home
+        slot.inst, slot.model, slot.depth, slot.on = made, model, depth, true
+        slot.fill, slot.fillT, slot.line, slot.lineT = fill, fillT, line, lineT
+        return
     end
-    if not loose then rig.sets[#rig.sets + 1] = set end
-    return set
+    if slot.model ~= model then light.Adornee, slot.model = model, model end
+    if slot.depth ~= depth then light.DepthMode, slot.depth = depth, depth end
+    if slot.fill ~= fill then light.FillColor, slot.fill = fill, fill end
+    if slot.fillT ~= fillT then light.FillTransparency, slot.fillT = fillT, fillT end
+    if slot.line ~= line then light.OutlineColor, slot.line = line, line end
+    if slot.lineT ~= lineT then light.OutlineTransparency, slot.lineT = lineT, lineT end
+    if not slot.on then light.Enabled, slot.on = true, true end
 end
 
-function ChamStyle.tint(set, color)
-    for _, part in pairs(set) do part.Color = color end
-end
-
-function ChamStyle.fade(set, alpha)
-    for _, part in pairs(set) do part.Transparency = alpha end
-end
-
-function ChamStyle.screen(cfg)
-    local views = ChamStyle.views
-    if not views then return end
-    local alpha = math.clamp(1 - 0.75 * cfg.int, 0, 0.9)
-    views.back.ImageTransparency, views.front.ImageTransparency = alpha, alpha
-end
-
-function ChamStyle.mix(alpha, extra)
-    return 1 - (1 - alpha) * (1 - extra)
-end
-
-function ChamStyle.put(views, key, prop, value)
-    local memo = views.memo[key]
-    if memo[prop] ~= value then
-        memo[prop] = value
-        views[key][prop] = value
+function Chams.hlApply(rec, cfg, S, origin, now)
+    local H = Chams.hl
+    if not (cfg and cfg.hl and H.allowed[rec.player]) then return end
+    local slot = H.byPlayer[rec.player]
+    if not slot then
+        slot = table.remove(H.pool) or {}
+        H.byPlayer[rec.player] = slot
     end
-end
-
-function ChamStyle.toonLight(views, cam, cfg)
-    local shade = math.clamp(cfg.toonShade, 0, 0.95)
-    ChamStyle.put(views, "front", "Ambient", Color3.new(1 - shade, 1 - shade, 1 - shade))
-    ChamStyle.put(views, "front", "LightColor", Color3.new(shade, shade, shade))
-    ChamStyle.put(views, "front", "LightDirection", cam.CFrame:VectorToWorldSpace(ChamStyle.keyLight))
-    ChamStyle.put(views, "back", "Ambient", cfg.toonLine)
-    ChamStyle.put(views, "back", "LightColor", cfg.toonRim and cfg.c2 or BLACK)
-    ChamStyle.put(views, "back", "LightDirection", cam.CFrame:VectorToWorldSpace(ChamStyle.rimLight))
-end
-
-function ChamStyle.glowGrow(shell, count)
-    return 0.04 + 0.7 * (shell / count) ^ 1.5
-end
-
-ChamStyle.styles.Toon = {
-    view = true,
-    build = function(rig, views)
-        rig.outline = ChamStyle.body(rig, ChamStyle.group(rig, views.back), { Material = Enum.Material.SmoothPlastic, Color = WHITE }, 0.3)
-        rig.fill = ChamStyle.body(rig, ChamStyle.group(rig, views.front), { Material = Enum.Material.SmoothPlastic })
-        rig.grow = 0.3
-    end,
-    paint = function(rig, cfg)
-        if rig.grow ~= cfg.toonGrow then
-            rig.grow = cfg.toonGrow
-            for name, part in pairs(rig.outline) do part.Size = ChamStyle.size(name, cfg.toonGrow) end
-        end
-        ChamStyle.tint(rig.fill, rig.c1)
-        ChamStyle.fade(rig.fill, rig.alpha)
-        ChamStyle.fade(rig.outline, rig.alpha)
-        ChamStyle.screen(cfg)
-    end,
-}
-
-ChamStyle.styles.Ghost = {
-    view = true,
-    build = function(rig, views)
-        local folder = ChamStyle.group(rig, views.front)
-        rig.base = ChamStyle.body(rig, folder, { Material = Enum.Material.SmoothPlastic })
-        for index = 1, ChamStyle.ghostMax do
-            rig.ghosts[index] = { set = ChamStyle.body(rig, folder, { Material = Enum.Material.SmoothPlastic, Transparency = 1 }, 0, true), born = -math.huge }
-        end
-    end,
-    paint = function(rig, cfg)
-        ChamStyle.tint(rig.base, rig.c1)
-        ChamStyle.fade(rig.base, ChamStyle.mix(math.clamp(0.75 - 0.45 * cfg.int, 0.1, 0.95), rig.alpha))
-        for _, ghost in ipairs(rig.ghosts) do ghost.step = nil end
-        if rig.ghostNext > cfg.ghostCount then rig.ghostNext = 1 end
-    end,
-    follow = function(rig, rec, now, cfg)
-        local torso = rec.hash.Torso
-        if not torso then return end
-        local position = torso.Position
-        if rig.ghostPos and (position - rig.ghostPos).Magnitude < cfg.ghostSpacing then return end
-        local first = rig.ghostPos == nil
-        rig.ghostPos = position
-        if first then return end
-        local ghost = rig.ghosts[rig.ghostNext]
-        rig.ghostNext = rig.ghostNext % cfg.ghostCount + 1
-        ghost.born, ghost.step = now, nil
-        for name, part in pairs(ghost.set) do
-            local real = rec.hash[name]
-            if real then part.CFrame = real.CFrame end
-        end
-    end,
-    tick = function(rig, cfg, now)
-        local floor = math.clamp(0.8 - 0.4 * cfg.int, 0.2, 0.95)
-        for index, ghost in ipairs(rig.ghosts) do
-            local k = index <= cfg.ghostCount and (now - ghost.born) / cfg.ghostLength or 1
-            local step = k >= 1 and -1 or math.floor(k * 16)
-            if step ~= ghost.step then
-                ghost.step = step
-                if step < 0 then
-                    ChamStyle.fade(ghost.set, 1)
-                else
-                    local t = (step + 0.5) / 16
-                    ChamStyle.fade(ghost.set, ChamStyle.mix(floor + (1 - floor) * t * t * (3 - 2 * t), rig.alpha))
-                    ChamStyle.tint(ghost.set, cfg.ghostGradient and Util.lerpColor(rig.c1, cfg.c2, t) or cfg.c2)
-                end
-            end
-        end
-    end,
-}
-
-ChamStyle.styles["Glow shells"] = {
-    build = function(rig, root)
-        local folder = ChamStyle.group(rig, root)
-        for layer = 1, ChamStyle.shellMax + 1 do
-            local list = {}
-            for _, name in ipairs(CHAM_PARTS) do
-                list[name] = ChamStyle.make(rig, "BoxHandleAdornment", { Size = ChamStyle.size(name, 0.03), ZIndex = layer, AdornCullingMode = Enum.AdornCullingMode.Never }, folder)
-            end
-            rig.layers[layer] = list
-        end
-        local lines = {}
-        for _, name in ipairs(CHAM_PARTS) do
-            lines[name] = ChamStyle.make(rig, "SelectionBox", { LineThickness = 0.035, SurfaceTransparency = 1, Visible = false }, folder)
-        end
-        rig.layers[#rig.layers + 1] = lines
-        rig.lines = lines
-    end,
-    paint = function(rig, cfg)
-        local count = cfg.glowShells
-        for layer = 1, ChamStyle.shellMax + 1 do
-            local shell = layer - 1
-            local on = shell <= count
-            local color = shell == 0 and rig.c1 or Util.lerpColor(rig.c1, cfg.c2, shell / count)
-            for name, adornment in pairs(rig.layers[layer]) do
-                adornment.Color3, adornment.AlwaysOnTop, adornment.Visible = color, cfg.walls, on
-                if on and shell > 0 then adornment.Size = ChamStyle.size(name, ChamStyle.glowGrow(shell, count)) end
-            end
-            rig.layerAlpha[layer] = nil
-        end
-        local edge = Util.lerpColor(rig.c1, WHITE, 0.35)
-        for _, line in pairs(rig.lines) do line.Visible, line.Color3, line.Transparency = cfg.glowOutline, edge, rig.alpha end
-    end,
-    follow = function(rig, rec)
-        for _, name in ipairs(CHAM_PARTS) do
-            local real = rec.hash[name]
-            if rig.adornee[name] ~= real then
-                rig.adornee[name] = real
-                for _, list in ipairs(rig.layers) do list[name].Adornee = real end
-            end
-        end
-    end,
-    tick = function(rig, cfg, now)
-        local count = cfg.glowShells
-        local dim = cfg.glowPulse * 0.9 * (0.5 + 0.5 * math.cos(now * cfg.speed * 2.2))
-        for layer = 1, count + 1 do
-            local shell = layer - 1
-            local alpha
-            if shell == 0 then
-                alpha = 1 - 0.6 * cfg.int
-                alpha = alpha + (1 - alpha) * dim * 0.5
-            else
-                alpha = 1 - 0.55 * cfg.int * (1 - shell / (count + 1)) ^ 2
-                alpha = alpha + (1 - alpha) * dim
-            end
-            alpha = math.floor(ChamStyle.mix(math.clamp(alpha, 0, 1), rig.alpha) * 30 + 0.5) / 30
-            if rig.layerAlpha[layer] ~= alpha then
-                rig.layerAlpha[layer] = alpha
-                for _, adornment in pairs(rig.layers[layer]) do adornment.Transparency = alpha end
-            end
-        end
-    end,
-}
-
-function ChamStyle.build(style)
-    local def = ChamStyle.styles[style]
-    if not def then return nil end
-    local parent
-    if def.view then parent = ChamStyle.view() else parent = ChamStyle.root() end
-    if not parent then return nil end
-    local rig = { style = style, objects = {}, sets = {}, textures = {}, folders = {}, layers = {}, layerAlpha = {}, ghosts = {}, adornee = {},
-        parts = {}, frames = {}, animAt = 0, shown = true, world = not def.view, ghostNext = 1, c1 = WHITE, alpha = 0 }
-    local ok, problem = pcall(def.build, rig, parent)
-    if not ok then
-        Util.note("chamstyle" .. tostring(problem), "cham style " .. style .. ":", problem)
-        ChamStyle.destroy(rig)
-        return nil
-    end
-    return rig
-end
-
-function ChamStyle.destroy(rig)
-    for index = #rig.objects, 1, -1 do pcall(rig.objects[index].Destroy, rig.objects[index]) end
-    for _, entry in ipairs(rig.folders) do pcall(entry.object.Destroy, entry.object) end
-    rig.objects, rig.folders, rig.sets, rig.textures = {}, {}, {}, {}
-end
-
-function ChamStyle.show(rig, shown)
-    if rig.shown == shown then return end
-    rig.shown = shown
-    for _, entry in ipairs(rig.folders) do entry.object.Parent = shown and entry.parent or nil end
-end
-
-function ChamStyle.take(style)
-    local list = ChamStyle.pool[style]
-    while list and #list > 0 do
-        local rig = table.remove(list)
-        local home = rig.folders[1]
-        if home and home.parent.Parent then return rig end
-        ChamStyle.destroy(rig)
-    end
-    return ChamStyle.build(style)
-end
-
-function ChamStyle.drop(player)
-    local rig = ChamStyle.objs[player]
-    if not rig then return end
-    ChamStyle.objs[player] = nil
-    ChamStyle.show(rig, false)
-    rig.ghostPos = nil
-    if next(rig.adornee) then
-        for _, list in ipairs(rig.layers) do
-            for _, adornment in pairs(list) do adornment.Adornee = nil end
-        end
-        rig.adornee = {}
-    end
-    local list = ChamStyle.pool[rig.style] or {}
-    ChamStyle.pool[rig.style] = list
-    if #list < (ChamStyle.cfg.cap or 8) then list[#list + 1] = rig else ChamStyle.destroy(rig) end
-end
-
-function ChamStyle.clear()
-    for _, rig in pairs(ChamStyle.objs) do ChamStyle.destroy(rig) end
-    for _, list in pairs(ChamStyle.pool) do
-        for _, rig in ipairs(list) do ChamStyle.destroy(rig) end
-    end
-    ChamStyle.objs, ChamStyle.pool = {}, {}
-    local views, home = ChamStyle.views, ChamStyle.home
-    ChamStyle.views, ChamStyle.home = nil, nil
-    if views then
-        pcall(views.back.Destroy, views.back)
-        pcall(views.front.Destroy, views.front)
-    end
-    if home then pcall(home.Destroy, home) end
-end
-
-function ChamStyle.pose(rig, rec)
-    local hash, parts, frames, count = rec.hash, rig.parts, rig.frames, 0
-    local posed = rig.posed
-    if not posed then
-        posed = setmetatable({}, { __mode = "k" })
-        rig.posed = posed
-    end
-    for _, set in ipairs(rig.sets) do
-        for name, part in pairs(set) do
-            local real = hash[name]
-            if real and real.Parent then
-                local frame = real.CFrame
-                if rig.world or posed[part] ~= frame then
-                    posed[part] = frame
-                    count = count + 1
-                    parts[count], frames[count] = part, frame
-                end
-            end
-        end
-    end
-    for index = #parts, count + 1, -1 do parts[index], frames[index] = nil, nil end
-    if rig.world then
-        if ChamStyle.bulk == nil then
-            local ok, bulk = pcall(function() return Workspace.BulkMoveTo end)
-            ChamStyle.bulk = ok and type(bulk) == "function" and bulk or false
-        end
-        if ChamStyle.bulk and pcall(ChamStyle.bulk, Workspace, parts, frames, Enum.BulkMoveMode.FireCFrameChanged) then return end
-    end
-    for index = 1, count do parts[index].CFrame = frames[index] end
-end
-
-function ChamStyle.update(rec, style)
-    local def = ChamStyle.styles[style]
-    if not def then return false end
-    local cfg = ChamStyle.cfg
-    local rig = ChamStyle.objs[rec.player]
-    if not rig then
-        rig = ChamStyle.take(style)
-        if not rig then return false end
-        ChamStyle.objs[rec.player] = rig
-    end
-    rig.frame = ChamStyle.frame
-    local now = os.clock()
-    local covered = def.view and not cfg.walls
+    slot.frame = H.frame
     local visible = true
-    if cfg.vis or covered then visible = Visible.entity(rec, ChamStyle.origin, now, flag("vis_interval", 100) / 1000) end
-    local shown = visible or not covered
-    ChamStyle.show(rig, shown)
-    if not shown then return true end
-    local state = cfg.vis and (visible and "vis" or "occ") or "base"
-    if rig.sig ~= cfg.sig or rig.state ~= state then
-        rig.sig, rig.state = cfg.sig, state
-        if state == "vis" then
-            rig.c1, rig.alpha = cfg.visColor, cfg.visAlpha
-        elseif state == "occ" then
-            rig.c1, rig.alpha = cfg.occColor, cfg.occAlpha
-        else
-            rig.c1, rig.alpha = cfg.c1, 0
-        end
-        def.paint(rig, cfg)
-    end
-    ChamStyle.pose(rig, rec)
-    if def.follow then def.follow(rig, rec, now, cfg) end
-    if def.tick and now >= rig.animAt then
-        rig.animAt = now + ChamStyle.rate
-        def.tick(rig, cfg, now)
-    end
-    return true
-end
-
-function ChamStyle.finish(cam, now)
-    if ChamStyle.current == nil or ChamStyle.current == "Classic" then return end
-    for player, rig in pairs(ChamStyle.objs) do
-        if rig.frame ~= ChamStyle.frame then ChamStyle.drop(player) end
-    end
-    local views = ChamStyle.views
-    if views and next(ChamStyle.objs) then
-        views.camera.CFrame = cam.CFrame
-        views.camera.FieldOfView = cam.FieldOfView
-        if ChamStyle.current == "Toon" then ChamStyle.toonLight(views, cam, ChamStyle.cfg) end
+    if cfg.hlSight then visible = Visible.entity(rec, origin, now, flag("vis_interval", 100) / 1000) end
+    if visible then
+        Chams.hlSet(slot, rec.model, cfg.hlFill, cfg.hlFillT, cfg.hlLine, cfg.hlLineT, S.hlDepth)
+    else
+        Chams.hlSet(slot, rec.model, cfg.hlHidFill, cfg.hlHidFillT, cfg.hlHidLine, cfg.hlHidLineT, S.hlDepth)
     end
 end
 
-function ChamStyle.viewSpec(spec)
-    if not spec then return spec end
-    if flag("local_cham_style", "Classic") ~= "Glow shells" then return spec end
-    local now = math.floor(os.clock() * 15) / 15
-    local speed = math.max(flag("chams_style_speed", 1), 0.05)
-    local wave = 0.5 + 0.5 * math.sin(now * speed * 3)
-    spec.material, spec.texture = Enum.Material.Neon, ""
-    spec.alpha = math.clamp(spec.alpha + 0.3 * wave, 0, 0.95)
-    spec.vertex = Vector3.new(spec.color.R, spec.color.G, spec.color.B)
-    return spec
+function Chams.hlDrop(player)
+    local H = Chams.hl
+    local slot = H.byPlayer[player]
+    if not slot then return end
+    H.byPlayer[player] = nil
+    local light = slot.inst
+    if not (light and H.home and light.Parent == H.home) then
+        Chams.hlKill(slot)
+        return
+    end
+    -- Adornee cleared too, so a slot never stays on a corpse model
+    pcall(function()
+        light.Enabled = false
+        light.Adornee = nil
+    end)
+    slot.on, slot.model, slot.frame = false, nil, nil
+    H.pool[#H.pool + 1] = slot
 end
 
-function Chams.mute(entry)
-    if entry.muted then return end
-    entry.muted = true
-    for _, slot in pairs(entry.parts) do
-        slot.sig = nil
-        for _, adornment in pairs(slot.layers) do adornment.Visible = false end
+-- after the record loop: frees left, dead, unrendered and over-cap players, and keeps the instance count within the cap
+function Chams.hlFinish()
+    local H = Chams.hl
+    if not H.any then
+        Chams.hlClear()
+        return
     end
+    local kept = 0
+    for player, slot in pairs(H.byPlayer) do
+        if slot.frame ~= H.frame then Chams.hlDrop(player) else kept = kept + 1 end
+    end
+    local pool = H.pool
+    while #pool > 0 and #pool + kept > ESP.S.hlCap do Chams.hlKill(table.remove(pool)) end
+end
+
+function Chams.hlClear()
+    local H = Chams.hl
+    if not (H.home or next(H.byPlayer) or #H.pool > 0) then return end
+    for _, slot in pairs(H.byPlayer) do Chams.hlKill(slot) end
+    for _, slot in ipairs(H.pool) do Chams.hlKill(slot) end
+    H.byPlayer, H.pool = {}, {}
+    for player in pairs(H.allowed) do H.allowed[player] = nil end
+    local home = H.home
+    H.home = nil
+    if home then pcall(function() home:Destroy() end) end
 end
 
 function Chams.update(rec, cfg, S)
@@ -2912,7 +2605,6 @@ function Chams.update(rec, cfg, S)
     local want = cfg and cfg.chams and rec.rendered and rec.model and rec.model.Parent ~= nil
     if not want then
         if entry then Chams.hide(entry) end
-        ChamStyle.drop(rec.player)
         return
     end
     if not entry then
@@ -2927,12 +2619,6 @@ function Chams.update(rec, cfg, S)
     end
     local sig = cfg.chamSig or Chams.signature(cfg, S)
     Chams.identity()
-    if S.chamStyle and S.chamStyle ~= "Classic" and ChamStyle.allowed[rec.player] and ChamStyle.update(rec, S.chamStyle) then
-        Chams.mute(entry)
-        return
-    end
-    ChamStyle.drop(rec.player)
-    entry.muted = nil
     for _, name in ipairs(CHAM_PARTS) do
         local part = rec.hash[name]
         local slot = entry.parts[name]
@@ -3230,6 +2916,7 @@ function ESP.processRecord(cam, rec, now, origin, viewport, center)
         visible = Visible.entity(rec, origin, now, flag("vis_interval", 100) / 1000)
     end
     ESP.chams(rec, cfg, S)
+    Util.guard("hlchams", Chams.hlApply, rec, cfg, S, origin, now)
     ESP.draw(cam, o, rec, cfg, S, now, origin, visible, dist, viewport, center)
 end
 
@@ -3242,7 +2929,7 @@ function ESP.step(cam, now, records)
         cfg.chamSig = ok and sig or nil
     end
     local origin = Game.eye(cam).Position
-    Util.guard("chamstyle", ChamStyle.plan, records, origin)
+    Util.guard("hlchams", Chams.hlPlan, records, origin)
     local viewport = cam.ViewportSize
     local center = viewport / 2
     local seen = ESP.seen
@@ -3265,19 +2952,20 @@ function ESP.step(cam, now, records)
             end
         end
     end
-    Util.guard("chamstyle", ChamStyle.finish, cam, now)
+    Util.guard("hlchams", Chams.hlFinish)
 end
 
 function ESP.clear()
     for _, o in pairs(ESP.objects) do ESP.hide(o) end
     for player in pairs(Chams.objs) do Chams.remove(player) end
+    Chams.hlClear()
 end
 
 Util.onUnload(function()
     for _, o in pairs(ESP.objects) do ESP.destroy(o) end
     ESP.objects = {}
     for player in pairs(Chams.objs) do Chams.remove(player) end
-    ChamStyle.clear()
+    Chams.hlClear()
     for _, list in pairs(Chams.pool) do
         for _, adornment in ipairs(list) do pcall(function() adornment:Destroy() end) end
     end
@@ -10086,6 +9774,1116 @@ function Legit.stepTrigger(cam, now, records)
     pcall(mouse1press)
 end
 
+-- Legitbot > Others > Calibrate runtime.
+
+-- A click course drawn with Drawing over a full-screen modal button (Drawing cannot swallow clicks). It measures how you
+-- move the mouse and maps that onto the aim assist flags. Screen pixels on the overlay are the same pixels Legit.turn
+-- works in, converted with its own linear angle * (vh / 2) / tan(fov / 2) scale at the hipfire FOV.
+Legit.Calib = {
+    session = nil, undo = nil, label = nil, lastProfile = nil,
+    -- one round of trial specs; a plan repeats the round, each copy shuffled by the session's seeded Random.
+    -- reach and size are shares of the screen's short side (reach = cursor distance, or the Lissajous amplitude for
+    -- moving targets; size = target radius), life is the timeout in seconds
+    ROUND = {
+        { kind = "static", reach = { 0.08, 0.2 }, size = { 0.022, 0.034 }, life = 2.6 },
+        { kind = "flick", reach = { 0.42, 0.66 }, size = { 0.011, 0.017 }, life = 2.2 },
+        { kind = "static", reach = { 0.24, 0.4 }, size = { 0.015, 0.024 }, life = 2.8 },
+        { kind = "flick", reach = { 0.36, 0.56 }, size = { 0.013, 0.02 }, life = 2.4 },
+        { kind = "moving", reach = { 0.26, 0.36 }, size = { 0.024, 0.03 }, life = 5 },
+    },
+    PLANS = { quick = 3, full = 5 },
+    -- y/x frequency ratios for the Lissajous paths; none is 1, so the figure never collapses into a line
+    RATIOS = { 3 / 2, 4 / 3, 3 / 4, 5 / 4 },
+    COUNTDOWN = 3, PAUSE = { 0.35, 0.9 }, Z = 60,
+    -- measurement: low-pass time constant (s); onset gate (px/s and share of peak); slowest move that counts (px/s);
+    -- shortest start distance (x radius); shortest chord (px); settle and jitter radii (x radius); capture radius and
+    -- shortest tracking span (s) for moving targets; lag search in LAG_STEP s steps; log-linear fit minimums
+    LOWPASS = 0.02, GATE_PX = 45, GATE_SHARE = 0.12, MOVE_MIN = 120, MIN_REACH = 3, MIN_CHORD = 20, SETTLE = 1.5, NEAR = 2,
+    CAPTURE = 1.5, TRACK_MIN = 0.8, LAG_STEP = 0.01, LAG_STEPS = 40, FIT_MIN = 5, FIT_SPAN = 0.05, FIT_R2 = 0.6,
+    -- statistics: values each stat needs (default 4), list size from which Tukey fences apply, minimum noise terms and
+    -- hits, and the fastest onset that still counts as a reaction (s)
+    LEAST = { reaction = 4, trackOn = 2, lag = 2, tauFlick = 3, settleFlick = 3 }, FENCE_AT = 6, NOISE_MIN = 60, HITS_MIN = 4, REACT_MIN = 0.1,
+    -- muted while the course runs, put back on close
+    MUTE = { "legit_aim", "legit_silent", "trig_on", "legit_semi", "wmod_autosemi" },
+    ROWS = {
+        { "legit_smooth", "Smoothing", "" },
+        { "legit_semi_smooth", "Semi smoothing", "" },
+        { "legit_speed", "Max turn speed", " deg/s" },
+        { "legit_react", "Reaction delay", " ms" },
+        { "legit_switch", "Switch delay", " ms" },
+        { "legit_noise", "Wobble", " deg" },
+        { "legit_deadzone", "Deadzone", " px" },
+    },
+    OPTS = {
+        { id = "fov", label = "FOV", key = Enum.KeyCode.One, rows = { { "legit_fov", "FOV radius", " px" }, { "legit_semi_fov", "Semi FOV", " px" } } },
+        { id = "silent", label = "Silent hit chance", key = Enum.KeyCode.Two, rows = { { "legit_silent_chance", "Silent hit chance", "%" } } },
+        { id = "trig", label = "Trigger delay", key = Enum.KeyCode.Three, rows = { { "trig_delay", "Trigger delay", " ms" } } },
+    },
+    -- profile string keys (legit_calib_profile), in write order
+    FIELDS = { { "rt", "reaction" }, { "sw", "reactionHi" }, { "acq", "acquire" }, { "tau", "tau" }, { "tauf", "tauFlick" },
+        { "vp", "vpeak" }, { "jit", "jitter" }, { "st", "settle" }, { "stf", "settleFlick" }, { "stt", "settleTime" }, { "ov", "over" },
+        { "bow", "bow" }, { "err", "clickErr" }, { "lag", "clickLag" }, { "acc", "accuracy" }, { "trk", "trackOn" }, { "tlag", "lag" },
+        { "fov", "fov" }, { "vh", "vh" } },
+    DIM = Color3.fromRGB(150, 150, 160), GOOD = Color3.fromRGB(110, 220, 140), BAD = Color3.fromRGB(255, 90, 90), BG = Color3.fromRGB(18, 18, 22),
+}
+
+function Legit.Calib.dist(ax, ay, bx, by)
+    return math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by))
+end
+
+function Legit.Calib.quantile(list, q)
+    local n = list and #list or 0
+    if n == 0 then return nil end
+    local s = table.clone(list)
+    table.sort(s)
+    local h = (n - 1) * q
+    local below = math.floor(h)
+    local f = h - below
+    if f <= 0 then return s[below + 1] end
+    return s[below + 1] * (1 - f) + s[below + 2] * f
+end
+
+function Legit.Calib.fmt(value)
+    if type(value) ~= "number" then return "?" end
+    local text = string.format("%.1f", value)
+    return string.sub(text, -2) == ".0" and string.sub(text, 1, -3) or text
+end
+
+function Legit.Calib.accent()
+    local ok, color = pcall(function() return Library.Theme:Get("accent") end)
+    return ok and typeof(color) == "Color3" and color or Color3.fromRGB(120, 160, 255)
+end
+
+function Legit.Calib.view()
+    local cam = Workspace.CurrentCamera
+    local size = cam and cam.ViewportSize
+    if typeof(size) == "Vector2" and size.X > 0 and size.Y > 0 then return size.X, size.Y end
+    return 1920, 1080
+end
+
+-- the FOV Legit.turn will read from the live camera at hipfire: Aster's FOV changer when it is on, else the game's base FOV
+function Legit.Calib.hipFov()
+    if flag("world_fov", false) then return flag("world_fov_v", 90) end
+    local gameCam = Game.gameCamera()
+    if gameCam and type(gameCam._baseFov) == "number" then return gameCam._baseFov end
+    local cam = Workspace.CurrentCamera
+    return cam and cam.FieldOfView or 70
+end
+
+-- the plan's rounds, each a Fisher-Yates shuffle of ROUND drawn from the session's Random, as one list of specs
+function Legit.Calib.queue(rounds, rng)
+    local list = {}
+    for _ = 1, rounds do
+        local round = table.clone(Legit.Calib.ROUND)
+        for i = #round, 2, -1 do
+            local j = rng:NextInteger(1, i)
+            round[i], round[j] = round[j], round[i]
+        end
+        table.move(round, 1, #round, #list + 1, list)
+    end
+    return list
+end
+
+function Legit.Calib.pick(rng, range)
+    return range[1] + rng:NextNumber() * (range[2] - range[1])
+end
+
+-- the circle of the wanted distance around the cursor is cut into 36 arcs; arcs whose point lies in the safe area
+-- are candidates and one is drawn at random. With none open (cursor in a corner) the distance shrinks by a fifth
+function Legit.Calib.place(spec, rng, cx, cy, vw, vh)
+    local C = Legit.Calib
+    local unit = math.min(vw, vh)
+    local r = math.max(8, math.floor(unit * C.pick(rng, spec.size) + 0.5))
+    local x0, y0, x1, y1 = r + 24, r + 72, math.max(r + 24, vw - r - 24), math.max(r + 72, vh - r - 24)
+    local want = unit * C.pick(rng, spec.reach)
+    for _ = 1, 8 do
+        local open = {}
+        for arc = 0, 35 do
+            local x, y = cx + math.cos(arc * math.pi / 18) * want, cy + math.sin(arc * math.pi / 18) * want
+            if x >= x0 and x <= x1 and y >= y0 and y <= y1 then open[#open + 1] = arc end
+        end
+        if #open > 0 then
+            local angle = (open[rng:NextInteger(1, #open)] + rng:NextNumber() - 0.5) * math.pi / 18
+            local x, y = math.clamp(cx + math.cos(angle) * want, x0, x1), math.clamp(cy + math.sin(angle) * want, y0, y1)
+            return math.floor(x + 0.5), math.floor(y + 0.5), r
+        end
+        want = want * 0.8
+    end
+    return math.floor(vw / 2 + 0.5), math.floor(vh / 2 + 0.5), r
+end
+
+-- a moving target rides x = cx + ax sin(wx t + px), y = cy + ay sin(wy t + py) around the screen centre, the
+-- amplitudes cut to the safe area. 0.07-0.11 Hz on x gives peak speeds up to ~350 px/s on x and ~400 px/s on y at 1080p
+function Legit.Calib.curve(spec, rng, vw, vh)
+    local C = Legit.Calib
+    local unit = math.min(vw, vh)
+    local r = math.max(8, math.floor(unit * C.pick(rng, spec.size) + 0.5))
+    local amp = unit * C.pick(rng, spec.reach)
+    local wx = math.pi * 2 * C.pick(rng, { 0.07, 0.11 })
+    return r, {
+        cx = vw / 2, cy = vh / 2 + 24,
+        ax = math.max(0, math.min(amp * 1.3, vw / 2 - r - 24)), ay = math.max(0, math.min(amp, vh / 2 - r - 48)),
+        wx = wx, wy = wx * C.RATIOS[rng:NextInteger(1, #C.RATIOS)],
+        px = rng:NextNumber() * math.pi * 2, py = rng:NextNumber() * math.pi * 2,
+    }
+end
+
+-- target centre and velocity at trial time t
+function Legit.Calib.targetAt(trial, t)
+    local c = trial.motion
+    if not c then return trial.x, trial.y, 0, 0 end
+    local u, v = c.wx * t + c.px, c.wy * t + c.py
+    return c.cx + c.ax * math.sin(u), c.cy + c.ay * math.sin(v), c.ax * c.wx * math.cos(u), c.ay * c.wy * math.cos(v)
+end
+
+-- per-sample velocity (backward difference) and its zero-phase low-pass: an exponential filter run forward and then
+-- backward, alpha taken from each interval's own dt so uneven frame times do not skew it
+function Legit.Calib.velocity(s)
+    local n = #s
+    local vx, vy = { 0 }, { 0 }
+    for i = 2, n do
+        local dt = s[i][1] - s[i - 1][1]
+        if dt > 1e-4 then
+            vx[i], vy[i] = (s[i][2] - s[i - 1][2]) / dt, (s[i][3] - s[i - 1][3]) / dt
+        else
+            vx[i], vy[i] = vx[i - 1], vy[i - 1]
+        end
+    end
+    vx[1], vy[1] = vx[2] or 0, vy[2] or 0
+    local lx, ly = table.clone(vx), table.clone(vy)
+    for _, run in ipairs({ { 2, n, 1 }, { n - 1, 1, -1 } }) do
+        for i = run[1], run[2], run[3] do
+            local j = i - run[3]
+            local a = 1 - math.exp(-math.abs(s[i][1] - s[j][1]) / Legit.Calib.LOWPASS)
+            lx[i], ly[i] = lx[j] + (lx[i] - lx[j]) * a, ly[j] + (ly[i] - ly[j]) * a
+        end
+    end
+    return vx, vy, lx, ly
+end
+
+-- share of white position noise the high-pass (raw - low-pass velocity) keeps at a steady frame time dt: the filter is
+-- linear and time-invariant, so one unit impulse through Legit.Calib.velocity gives it exactly (~0.78 at 60 fps, ~0.46 at 30)
+function Legit.Calib.hpGain(dt)
+    local half = math.min(2000, math.ceil(15 * Legit.Calib.LOWPASS / dt) + 5)
+    local s = {}
+    for i = 1, 2 * half + 1 do s[i] = { (i - 1) * dt, i == half + 1 and 1 or 0, 0 } end
+    local vx, _, lx = Legit.Calib.velocity(s)
+    local sum = 0
+    for i = 2, #s do sum = sum + (vx[i] - lx[i]) * (vx[i] - lx[i]) * dt * dt end
+    return math.clamp(math.sqrt(sum / 2), 0.3, 1)
+end
+
+-- least-squares line through (t, ln error); error ~ exp(-t / tau) gives tau = -1 / slope. nil without FIT_MIN points
+-- over FIT_SPAN s, a falling slope and R^2 >= FIT_R2
+function Legit.Calib.decay(ts, logs)
+    local C, n = Legit.Calib, #ts
+    if n < C.FIT_MIN or ts[n] - ts[1] < C.FIT_SPAN then return nil end
+    local mt, ml = 0, 0
+    for i = 1, n do mt, ml = mt + ts[i] / n, ml + logs[i] / n end
+    local stt, stl, sll = 0, 0, 0
+    for i = 1, n do
+        local dt, dl = ts[i] - mt, logs[i] - ml
+        stt, stl, sll = stt + dt * dt, stl + dt * dl, sll + dl * dl
+    end
+    if stt <= 0 or sll <= 0 or stl >= 0 then return nil end
+    if stl * stl / (stt * sll) < C.FIT_R2 then return nil end
+    return -stt / stl
+end
+
+-- one trial -> raw numbers (seconds and px). samples are { t, x, y } from the moment the target appeared
+function Legit.Calib.measure(trial)
+    local C, s = Legit.Calib, trial.samples
+    local n = #s
+    if n < 8 then return nil end
+    local vx, vy, lx, ly = C.velocity(s)
+    local m = { noise = {} }
+    -- hand noise: the high-pass velocity (raw minus low-pass) while near the target. White position noise of sigma
+    -- per axis gives a backward-difference variance of 2 sigma^2 / dt^2 per axis, so h^2 dt^2 / 2 is a 2-axis px^2 term
+    for i = 2, n do
+        local dt = s[i][1] - s[i - 1][1]
+        local x, y = C.targetAt(trial, s[i][1])
+        if dt > 1e-4 and C.dist(s[i][2], s[i][3], x, y) <= C.NEAR * trial.r then
+            local hx, hy = vx[i] - lx[i], vy[i] - ly[i]
+            m.noise[#m.noise + 1] = (hx * hx + hy * hy) * dt * dt / 2
+        end
+    end
+    if trial.motion then
+        C.track(trial, s, m)
+    else
+        C.reach(trial, s, lx, ly, m)
+    end
+    return m
+end
+
+-- a reach to a fixed target, on the approach speed (low-passed velocity along the start -> target direction)
+function Legit.Calib.reach(trial, s, lx, ly, m)
+    local C, n = Legit.Calib, #s
+    local tx, ty, r = trial.x, trial.y, trial.r
+    local d0 = C.dist(s[1][2], s[1][3], tx, ty)
+    if d0 < C.MIN_REACH * r then return end
+    local ux, uy = (tx - s[1][2]) / d0, (ty - s[1][3]) / d0
+    local speed, peak, top = {}, 0, nil
+    for i = 1, n do
+        speed[i] = lx[i] * ux + ly[i] * uy
+        if speed[i] > peak then peak, top = speed[i], i end
+    end
+    if not top or peak < C.MOVE_MIN then return end
+    m.vpeak = peak
+    -- onset: walk back from the peak while the speed stays over the gate, then interpolate the gate crossing
+    local gate = math.max(C.GATE_PX, C.GATE_SHARE * peak)
+    local k = top
+    while k > 1 and speed[k - 1] >= gate do k = k - 1 end
+    local onset = s[k][1]
+    if k > 1 then
+        local a, b = speed[k - 1], speed[k]
+        onset = s[k - 1][1] + (s[k][1] - s[k - 1][1]) * math.clamp((gate - a) / math.max(b - a, 1e-6), 0, 1)
+    end
+    m.reaction = onset
+    local function miss(i) return C.dist(s[i][2], s[i][3], tx, ty) end
+    -- the primary submovement ends on the first frame after the peak that falls under the gate or speeds up again
+    local stop = n
+    for i = top + 1, n - 1 do
+        if speed[i] < gate or speed[i + 1] > speed[i] then stop = i break end
+    end
+    m.settle = miss(stop)
+    local ox, oy = s[k][2], s[k][3]
+    -- curvature: widest perpendicular deviation from the onset -> primary-end chord, over the chord length
+    local cx, cy = s[stop][2] - ox, s[stop][3] - oy
+    local chord = math.sqrt(cx * cx + cy * cy)
+    if chord >= C.MIN_CHORD then
+        local widest = 0
+        for i = k, stop do widest = math.max(widest, math.abs((s[i][2] - ox) * cy - (s[i][3] - oy) * cx) / chord) end
+        m.bow = widest / chord
+    end
+    -- overshoot: furthest signed travel along onset -> target past the target, % of that distance (negative = short)
+    local ax, ay = tx - ox, ty - oy
+    local base = math.sqrt(ax * ax + ay * ay)
+    if base >= C.MIN_CHORD then
+        local far = -math.huge
+        for i = k, n do far = math.max(far, ((s[i][2] - ox) * ax + (s[i][3] - oy) * ay) / base) end
+        m.over = (far - base) / base * 100
+    end
+    for i = k, n do
+        if miss(i) <= r then m.acquire = s[i][1] break end
+    end
+    -- settle time: from onset to the start of the final run of frames within SETTLE radii
+    local last = n
+    while last >= k and miss(last) <= C.SETTLE * r do last = last - 1 end
+    if last < n and last >= k then m.settleTime = s[last + 1][1] - onset end
+    -- homing time constant: log-linear fit of the remaining error from the peak until the cursor is on the target
+    local ts, logs = {}, {}
+    for i = top, n do
+        local e = miss(i)
+        if e <= r then break end
+        ts[#ts + 1], logs[#logs + 1] = s[i][1], math.log(e)
+    end
+    m.tau = C.decay(ts, logs)
+end
+
+-- tracking: from the first frame within CAPTURE radii, the time-weighted share on target, and the lag as the delay
+-- that best lines the cursor up with the target's own path (least summed squared distance over LAG_STEPS delays)
+function Legit.Calib.track(trial, s, m)
+    local C, n = Legit.Calib, #s
+    local from
+    for i = 1, n do
+        local x, y = C.targetAt(trial, s[i][1])
+        if C.dist(s[i][2], s[i][3], x, y) <= C.CAPTURE * trial.r then from = i break end
+    end
+    if not from or s[n][1] - s[from][1] < C.TRACK_MIN then return end
+    local on, total = 0, 0
+    for i = from + 1, n do
+        local x, y = C.targetAt(trial, s[i][1])
+        local dt = s[i][1] - s[i - 1][1]
+        total = total + dt
+        if C.dist(s[i][2], s[i][3], x, y) <= trial.r then on = on + dt end
+    end
+    if total > 0 then m.trackOn = on / total end
+    local best, bestSum = 0, math.huge
+    for step = 0, C.LAG_STEPS do
+        local delay, sum = step * C.LAG_STEP, 0
+        for i = from, n do
+            local x, y = C.targetAt(trial, s[i][1] - delay)
+            sum = sum + (s[i][2] - x) * (s[i][2] - x) + (s[i][3] - y) * (s[i][3] - y)
+        end
+        if sum < bestSum then best, bestSum = delay, sum end
+    end
+    m.lag = best
+end
+
+-- median and IQR; from FENCE_AT values on, values outside the 1.5 IQR Tukey fences are dropped first. nil with
+-- fewer than `least` values (before or after the fences)
+function Legit.Calib.robust(list, least)
+    local C = Legit.Calib
+    if #list < least then return nil end
+    local q1, q3 = C.quantile(list, 0.25), C.quantile(list, 0.75)
+    local kept = list
+    if #list >= C.FENCE_AT then
+        local lo, hi = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+        kept = {}
+        for _, value in ipairs(list) do
+            if value >= lo and value <= hi then kept[#kept + 1] = value end
+        end
+        if #kept < least then return nil end
+        q1, q3 = C.quantile(kept, 0.25), C.quantile(kept, 0.75)
+    end
+    return { median = C.quantile(kept, 0.5), iqr = q3 - q1, n = #kept }
+end
+
+-- trials -> profile; each stat is summarised by Legit.Calib.robust and stays nil (not mapped) without enough data
+function Legit.Calib.analyse(S)
+    local C = Legit.Calib
+    local p = { plan = S.plan, seed = S.seed, trials = #S.trials, hits = 0, shots = 0, fov = S.fov, vh = S.vh }
+    local bins, noise, steps = {}, {}, {}
+    local function bin(name, value)
+        if type(value) ~= "number" or value ~= value then return end
+        bins[name] = bins[name] or {}
+        table.insert(bins[name], value)
+    end
+    for _, trial in ipairs(S.trials) do
+        p.shots = p.shots + trial.shots
+        for i = 2, #trial.samples do
+            local dt = trial.samples[i][1] - trial.samples[i - 1][1]
+            if dt > 1e-4 then steps[#steps + 1] = dt end
+        end
+        if trial.hit then p.hits = p.hits + 1 end
+        local m = C.measure(trial)
+        if m then
+            table.move(m.noise, 1, #m.noise, #noise + 1, noise)
+            if trial.motion then
+                bin("trackOn", m.trackOn)
+                bin("lag", m.lag)
+            else
+                -- an onset faster than REACT_MIN is anticipation, not a reaction to the target
+                if m.reaction and m.reaction >= C.REACT_MIN then bin("reaction", m.reaction) end
+                for _, name in ipairs({ "acquire", "vpeak", "over", "bow", "settle", "settleTime", "tau" }) do bin(name, m[name]) end
+                if trial.kind == "flick" then
+                    bin("tauFlick", m.tau)
+                    bin("settleFlick", m.settle)
+                end
+            end
+        end
+        if trial.hit and not trial.motion then
+            bin("clickErr", trial.clickErr)
+            bin("clickLag", trial.clickLag)
+        end
+    end
+    local sum = {}
+    for name, list in pairs(bins) do sum[name] = C.robust(list, C.LEAST[name] or 4) end
+    local function median(name, scale) return sum[name] and sum[name].median * (scale or 1) or nil end
+    -- median plus IQR: the usual value and its spread, for limits that should rarely clip
+    local function upper(name, scale) return sum[name] and (sum[name].median + sum[name].iqr) * (scale or 1) or nil end
+    p.reaction, p.acquire, p.settleTime = median("reaction", 1000), median("acquire", 1000), median("settleTime", 1000)
+    -- switch delay: half an IQR above the median, a slow but ordinary reaction
+    p.reactionHi = sum.reaction and (sum.reaction.median + sum.reaction.iqr / 2) * 1000 or nil
+    p.vpeak, p.over, p.bow, p.tau, p.tauFlick = median("vpeak"), median("over"), median("bow"), median("tau"), median("tauFlick")
+    p.settle, p.settleFlick = upper("settle"), upper("settleFlick")
+    p.clickErr, p.clickLag = median("clickErr"), median("clickLag", 1000)
+    p.trackOn, p.lag = median("trackOn"), median("lag")
+    -- hand jitter: RMS of the noise terms with the largest tenth trimmed (small corrective moves, not tremor), divided by
+    -- the high-pass gain at the median frame time. The trim is left as a deliberate low bias
+    if #noise >= C.NOISE_MIN then
+        table.sort(noise)
+        local keep, total = math.max(1, math.floor(#noise * 0.9)), 0
+        for i = 1, keep do total = total + noise[i] end
+        p.jitter = math.sqrt(total / keep) / C.hpGain(C.quantile(steps, 0.5) or 1 / 60)
+    end
+    p.accuracy = p.shots > 0 and p.hits / p.shots or nil
+    p.reacts = bins.reaction and #bins.reaction or 0
+    p.sufficient = sum.reaction ~= nil and p.hits >= C.HITS_MIN
+    return p
+end
+
+-- clamp and round to the live slider so the preview shows exactly what Apply writes
+function Legit.Calib.snap(name, value)
+    local el = Elements[name]
+    local opts = el and el.Opts
+    local lo, hi = opts and tonumber(opts.min), opts and tonumber(opts.max)
+    if not (lo and hi) then return value end
+    local step = tonumber(opts.step)
+    step = step and step > 0 and step or 1
+    value = math.clamp(lo + math.round((math.clamp(value, lo, hi) - lo) / step) * step, lo, hi)
+    -- as many decimals as the step has, so 3 x 0.1 is written as 0.3
+    local places = #(string.match(tostring(step), "%.(%d+)") or "")
+    return tonumber(string.format("%." .. places .. "f", value))
+end
+
+-- profile -> { flag = value } for the flags this course can set; nil when there is not enough data
+function Legit.Calib.values(S)
+    local C, p = Legit.Calib, S.profile
+    if not (p and p.sufficient) then return nil end
+    -- Legit.turn turns an angle into px as angle * pixels (no tan), so px -> deg is linear here too
+    local pixels = (p.vh / 2) / math.tan(math.rad(p.fov) / 2)
+    local function deg(px) return math.deg(px / pixels) end
+    local out = {}
+    local function put(name, value, lo, hi)
+        if type(value) == "number" and value == value then out[name] = C.snap(name, math.clamp(value, lo, hi)) end
+    end
+    -- Legit.turn: alpha = 1 - exp(-dt * 60 / smooth), a time constant of smooth / 60 s
+    put("legit_smooth", p.tau and 60 * p.tau, 1, 60)
+    put("legit_semi_smooth", (p.tauFlick and 60 * p.tauFlick) or (p.tau and 42 * p.tau), 1, 60)
+    -- the cap should only bind on the ballistic part, so a little under the measured peak
+    put("legit_speed", p.vpeak and deg(p.vpeak) * 0.9, 30, 1440)
+    -- legit_react starts when Aster locks, usually after you have already seen the enemy: only a share of it
+    put("legit_react", p.reaction and p.reaction * S.share / 100, 0, 400)
+    put("legit_switch", p.reactionHi, 0, 500)
+    -- jitter is a two-axis RMS (sqrt 2 x the per-axis sigma); Legit.turn's wobble is rad(noise) * 2 * math.noise per axis,
+    -- RMS about 0.4 x legit_noise on each
+    put("legit_noise", p.jitter and deg(p.jitter) / math.sqrt(2) / 0.4, 0, 3)
+    put("legit_deadzone", p.clickErr, 0, 30)
+    if S.opts.fov then
+        put("legit_fov", p.settle and 1.15 * p.settle, 10, 800)
+        put("legit_semi_fov", p.settleFlick and 1.15 * p.settleFlick, 10, 800)
+    end
+    if S.opts.silent then put("legit_silent_chance", p.accuracy and 100 * p.accuracy, 1, 100) end
+    if S.opts.trig then put("trig_delay", p.clickLag, 0, 300) end
+    return out
+end
+
+-- left column of the result card, by group: label, profile field, unit, display scale
+Legit.Calib.METRICS = {
+    { "Reaction", { { "Reaction time", "reaction", " ms" }, { "Time to target", "acquire", " ms" }, { "Click delay", "clickLag", " ms" } } },
+    { "Movement", { { "Peak speed", "vpeak", " px/s" }, { "Overshoot", "over", "%" }, { "Path bend", "bow", "%", 100 }, { "Settle time", "settleTime", " ms" } } },
+    { "Precision", { { "Hit rate", "accuracy", "%", 100 }, { "Click offset", "clickErr", " px" }, { "Hand jitter", "jitter", " px" } } },
+    { "Tracking", { { "Time on target", "trackOn", "%", 100 }, { "Lag", "lag", " ms", 1000 } } },
+}
+
+-- { label, text } rows; a group heading is { NAME } and only appears when the group has a value
+function Legit.Calib.metrics(p)
+    local rows = {}
+    for _, group in ipairs(Legit.Calib.METRICS) do
+        local first = #rows + 1
+        for _, spec in ipairs(group[2]) do
+            local value = p[spec[2]]
+            if value ~= nil then rows[#rows + 1] = { spec[1], Legit.Calib.fmt(value * (spec[4] or 1)) .. spec[3] } end
+        end
+        if #rows >= first then table.insert(rows, first, { string.upper(group[1]) }) end
+    end
+    return rows
+end
+
+function Legit.Calib.encode(p)
+    local ok, at = pcall(os.date, "%Y-%m-%d %H:%M")
+    local parts = { "v=2", "at=" .. (ok and type(at) == "string" and at or "?"), "plan=" .. tostring(p.plan), "seed=" .. tostring(p.seed), "hit=" .. p.hits .. "/" .. p.trials }
+    for _, field in ipairs(Legit.Calib.FIELDS) do
+        local value = p[field[2]]
+        if type(value) == "number" then parts[#parts + 1] = field[1] .. "=" .. string.format("%.4g", value) end
+    end
+    return table.concat(parts, ";")
+end
+
+function Legit.Calib.decode(text)
+    local out = {}
+    for key, value in string.gmatch(tostring(text or ""), "([%w_]+)=([^;]*)") do out[key] = value end
+    return out
+end
+
+function Legit.Calib.describe(text)
+    local d = Legit.Calib.decode(text)
+    if not d.at then return "Last course: not run yet" end
+    local react = tonumber(d.rt)
+    return string.format("Last course: %s, %s hit%s", d.at, tostring(d.hit), react and (", " .. math.floor(react + 0.5) .. " ms reaction") or "")
+end
+
+function Legit.Calib.refresh()
+    local C = Legit.Calib
+    if not C.label then return end
+    local text = C.session and "Last course: running" or C.describe(C.lastProfile or flag("legit_calib_profile", ""))
+    pcall(C.label.SetText, C.label, text)
+end
+
+-- a config load replaces the saved profile; show that one
+function Legit.Calib.onProfile()
+    Legit.Calib.lastProfile = nil
+    Legit.Calib.refresh()
+end
+
+function Legit.Calib.set(name, value)
+    local option = Options[name] or Toggles[name]
+    if option then pcall(option.SetValue, option, value) end
+end
+
+-- the same parent order Icons.container uses
+function Legit.Calib.sink()
+    if Compat.setidentity then pcall(Compat.setidentity, 7) end
+    local parents = {}
+    pcall(function() parents[#parents + 1] = Compat.cloneref(game:GetService("CoreGui")) end)
+    pcall(function() local hui = Compat.hui() if hui then parents[#parents + 1] = hui end end)
+    for _, parent in ipairs(parents) do
+        local gui
+        local ok = pcall(function()
+            gui = Instance.new("ScreenGui")
+            gui.Name, gui.DisplayOrder, gui.IgnoreGuiInset, gui.ResetOnSpawn = Util.randomName(), 120, true, false
+            -- Modal frees the cursor and the button eats every click, so nothing reaches the game or the menu
+            local button = Instance.new("TextButton")
+            button.Name, button.Text, button.AutoButtonColor, button.BorderSizePixel = Util.randomName(), "", false, 0
+            button.Active, button.Modal, button.Size = true, true, UDim2.fromScale(1, 1)
+            button.BackgroundColor3, button.BackgroundTransparency = BLACK, 0.55
+            button.Parent = gui
+            gui.Parent = parent
+        end)
+        if ok and gui and gui.Parent then return gui end
+        if gui then pcall(function() gui:Destroy() end) end
+    end
+    return nil
+end
+
+function Legit.Calib.add(list, kind, props)
+    props.ZIndex = props.ZIndex or Legit.Calib.Z
+    local object = Draw.new(kind, props)
+    list[#list + 1] = object
+    return object
+end
+
+function Legit.Calib.text(list, x, y, value, color, size, center)
+    return Legit.Calib.add(list, "Text", { Text = value, Position = Vector2.new(x, y), Color = color or WHITE, Size = size or 14, Font = 2,
+        Center = center == true, Outline = true, OutlineColor = BLACK, Visible = true, ZIndex = Legit.Calib.Z + 2 })
+end
+
+function Legit.Calib.box(list, x, y, w, h, color, filled, alpha)
+    return Legit.Calib.add(list, "Square", { Position = Vector2.new(x, y), Size = Vector2.new(w, h), Color = color, Filled = filled == true,
+        Thickness = 1, Transparency = alpha or 1, Visible = true, ZIndex = Legit.Calib.Z + 1 })
+end
+
+-- a clickable rect drawn into `list`; S.buttons is what a click is tested against
+function Legit.Calib.button(S, list, x, y, w, h, label, fn, enabled)
+    local C = Legit.Calib
+    local color = enabled == false and C.DIM or C.accent()
+    C.box(list, x, y, w, h, C.BG, true, 0.95)
+    C.box(list, x, y, w, h, color, false)
+    C.text(list, x + w / 2, y + h / 2 - 7, label, enabled == false and C.DIM or WHITE, 14, true)
+    if enabled ~= false then S.buttons[#S.buttons + 1] = { x = x, y = y, w = w, h = h, fn = fn } end
+end
+
+function Legit.Calib.press(S, x, y)
+    for _, b in ipairs(S.buttons) do
+        if x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
+            b.fn()
+            return true
+        end
+    end
+    return false
+end
+
+function Legit.Calib.start(plan)
+    local C = Legit.Calib
+    local rounds = C.PLANS[plan]
+    if not rounds then return end
+    if C.session then return UI.notify("Calibrate: a course is already running", 4, "warn") end
+    if not Draw.hasApi then return UI.notify("Calibrate needs the Drawing API, which this executor does not have", 5, "warn") end
+    -- deployed, a click would also reach the gun and you could be shot mid-course
+    if Game.localAlive() then return UI.notify("Calibrate only runs while you are not deployed (menu, lobby or spectating)", 5, "warn") end
+    local ok, problem = pcall(C.open, plan, rounds)
+    if not ok then
+        Util.note("calib-open" .. tostring(problem), "calibrate:", problem)
+        C.close(true, true)
+        UI.notify("Calibrate could not start: " .. tostring(problem), 5, "warn")
+    end
+end
+
+function Legit.Calib.open(plan, rounds)
+    local C = Legit.Calib
+    local vw, vh = C.view()
+    local seed = (os.time() * 7919 + math.floor(os.clock() * 1000)) % 2147483647
+    local rng = Random.new(seed)
+    local S = {
+        plan = plan, seed = seed, rng = rng, queue = C.queue(rounds, rng), trials = {}, index = 0, hits = 0,
+        conns = {}, draw = {}, card = {}, pings = {}, buttons = {}, muted = {}, phase = nil, at = 0,
+        fov = C.hipFov(), vw = vw, vh = vh, share = math.clamp(flag("legit_calib_share", 60), 0, 100), opts = { fov = false, silent = false, trig = false },
+        icon = UserInputService.MouseIconEnabled, behavior = UserInputService.MouseBehavior,
+    }
+    C.session = S
+    S.gui = C.sink()
+    if not S.gui then error("no gui container for the click sink", 0) end
+    for _, name in ipairs(C.MUTE) do
+        local toggle = Toggles[name]
+        if toggle and toggle.Value == true then
+            S.muted[#S.muted + 1] = name
+            C.set(name, false)
+        end
+    end
+    S.window = Util.menuOpen()
+    if S.window then LibWindow:Toggle(false) end
+
+    local accent = C.accent()
+    S.title = C.text(S.draw, vw / 2, 18, "", WHITE, 16, true)
+    S.hint = C.text(S.draw, vw / 2, 40, "Aim and click like you would in a match. Esc stops the course", C.DIM, 13, true)
+    S.count = C.text(S.draw, vw / 2, vh / 2 - 30, tostring(C.COUNTDOWN), WHITE, 56, true)
+    S.fill = C.add(S.draw, "Circle", { NumSides = 48, Filled = true, Color = accent, Transparency = 0.85, Visible = false })
+    S.edge = C.add(S.draw, "Circle", { NumSides = 48, Filled = false, Thickness = 2, Color = WHITE, Transparency = 0.8, Visible = false, ZIndex = C.Z + 1 })
+    S.dot = C.add(S.draw, "Circle", { NumSides = 16, Filled = true, Color = C.BG, Radius = 3, Visible = false, ZIndex = C.Z + 1 })
+    S.cancelDraw = {}
+    C.button(S, S.cancelDraw, vw - 106, 12, 90, 26, "Cancel", function() C.cancel() end)
+    C.go(S, "count", os.clock())
+
+    S.conns[#S.conns + 1] = UserInputService.InputBegan:Connect(function(input) Util.guard("calib-input", C.input, input) end)
+    S.conns[#S.conns + 1] = RunService.RenderStepped:Connect(function()
+        local ok, problem = pcall(C.frame)
+        if not ok then
+            Util.note("calib-frame" .. tostring(problem), "calibrate:", problem)
+            C.close(true, true)
+            UI.notify("Calibrate stopped: " .. tostring(problem), 5, "warn")
+        end
+    end)
+    for _, conn in ipairs(S.conns) do Util.track(conn) end
+    C.status(S)
+    C.refresh()
+end
+
+function Legit.Calib.status(S)
+    local total = #S.queue
+    S.title.Text = string.format("[%s]  %d of %d  |  hits: %d", S.plan, math.min(S.index, total), total, S.hits)
+end
+
+function Legit.Calib.ping(S, x, y, color)
+    local ring = Draw.new("Circle", { NumSides = 32, Filled = false, Thickness = 2, Color = color, Position = Vector2.new(x, y), Radius = 6, Visible = true, ZIndex = Legit.Calib.Z + 3 })
+    S.pings[#S.pings + 1] = { object = ring, born = os.clock() }
+end
+
+function Legit.Calib.stepPings(S, now)
+    for index = #S.pings, 1, -1 do
+        local entry = S.pings[index]
+        local k = (now - entry.born) / 0.35
+        if k >= 1 then
+            Draw.remove(entry.object)
+            table.remove(S.pings, index)
+        else
+            entry.object.Radius, entry.object.Transparency = 6 + 22 * Util.ease.outCubic(k), 1 - k
+        end
+    end
+end
+
+function Legit.Calib.showTarget(S, trial)
+    local at = Vector2.new(trial.x, trial.y)
+    S.fill.Position, S.fill.Radius, S.fill.Visible = at, trial.r, true
+    S.edge.Position, S.edge.Radius, S.edge.Visible = at, trial.r, true
+    S.dot.Position, S.dot.Radius, S.dot.Visible = at, math.max(2, trial.r * 0.2), true
+end
+
+function Legit.Calib.hideTarget(S)
+    S.fill.Visible, S.edge.Visible, S.dot.Visible = false, false, false
+end
+
+function Legit.Calib.spawn(S, now)
+    local C = Legit.Calib
+    S.index = S.index + 1
+    local spec = S.queue[S.index]
+    local mouse = UserInputService:GetMouseLocation()
+    local vw, vh = C.view()
+    local trial = { kind = spec.kind, life = spec.life, t0 = now, hit = false, shots = 0, samples = { { 0, mouse.X, mouse.Y } } }
+    if spec.kind == "moving" then
+        trial.r, trial.motion = C.curve(spec, S.rng, vw, vh)
+        trial.x, trial.y = C.targetAt(trial, 0)
+    else
+        trial.x, trial.y, trial.r = C.place(spec, S.rng, mouse.X, mouse.Y, vw, vh)
+    end
+    S.trial = trial
+    C.showTarget(S, trial)
+    C.status(S)
+end
+
+function Legit.Calib.sample(S, now)
+    local C, trial = Legit.Calib, S.trial
+    local t = now - trial.t0
+    local mouse = UserInputService:GetMouseLocation()
+    trial.samples[#trial.samples + 1] = { t, mouse.X, mouse.Y }
+    if trial.motion then
+        trial.x, trial.y = C.targetAt(trial, t)
+        C.showTarget(S, trial)
+    end
+    -- reach-to-click delay counts from the last time the cursor came onto the target
+    if C.dist(mouse.X, mouse.Y, trial.x, trial.y) <= trial.r then
+        trial.enteredAt = trial.enteredAt or t
+    else
+        trial.enteredAt = nil
+    end
+    if t >= trial.life then C.advance(S, now) end
+end
+
+function Legit.Calib.click(S, x, y)
+    local C, trial = Legit.Calib, S.trial
+    if not trial then return end
+    trial.shots = trial.shots + 1
+    local offset = C.dist(x, y, trial.x, trial.y)
+    if offset > trial.r then
+        C.ping(S, x, y, C.BAD)
+        return
+    end
+    local t = os.clock() - trial.t0
+    trial.hit, trial.clickErr, trial.clickLag = true, offset, trial.enteredAt and math.max(0, t - trial.enteredAt) or 0
+    S.hits = S.hits + 1
+    C.ping(S, trial.x, trial.y, C.GOOD)
+    C.advance(S, os.clock())
+end
+
+-- the trial's exit: keep it, clear the target
+function Legit.Calib.store(S)
+    S.trials[#S.trials + 1] = S.trial
+    S.trial = nil
+    Legit.Calib.hideTarget(S)
+    Legit.Calib.status(S)
+end
+
+function Legit.Calib.advance(S, now)
+    Legit.Calib.go(S, S.index >= #S.queue and "result" or "gap", now)
+end
+
+function Legit.Calib.finish(S)
+    local C = Legit.Calib
+    S.title.Visible, S.hint.Visible, S.count.Visible = false, false, false
+    for _, object in ipairs(S.cancelDraw) do Draw.remove(object) end
+    S.cancelDraw = {}
+    S.profile = C.analyse(S)
+    C.lastProfile = C.encode(S.profile)
+    C.paint(S)
+    C.refresh()
+end
+
+-- count -> gap -> trial -> gap ... -> result. Legit.Calib.go runs exit/enter on a switch, Legit.Calib.frame runs tick
+Legit.Calib.PHASES = {
+    count = {
+        enter = function(S, now) S.at = now + Legit.Calib.COUNTDOWN end,
+        tick = function(S, now)
+            local left = S.at - now
+            if left > 0 then S.count.Text = tostring(math.ceil(left)) else Legit.Calib.go(S, "gap", now) end
+        end,
+        exit = function(S) S.count.Visible = false end,
+    },
+    gap = {
+        enter = function(S, now) S.at = now + Legit.Calib.pick(S.rng, Legit.Calib.PAUSE) end,
+        tick = function(S, now) if now >= S.at then Legit.Calib.go(S, "trial", now) end end,
+    },
+    trial = {
+        enter = function(S, now) Legit.Calib.spawn(S, now) end,
+        tick = function(S, now) Legit.Calib.sample(S, now) end,
+        exit = function(S) Legit.Calib.store(S) end,
+    },
+    result = { enter = function(S) Legit.Calib.finish(S) end },
+}
+
+function Legit.Calib.go(S, name, now)
+    local from, to = Legit.Calib.PHASES[S.phase], Legit.Calib.PHASES[name]
+    if from and from.exit then from.exit(S, now) end
+    S.phase = name
+    if to.enter then to.enter(S, now) end
+end
+
+-- the result card; rebuilt whenever an opt-in or the reaction share changes
+function Legit.Calib.paint(S)
+    local C = Legit.Calib
+    for _, object in ipairs(S.card) do Draw.remove(object) end
+    S.card, S.buttons = {}, {}
+    local list, p = S.card, S.profile
+    local values = C.values(S)
+    local metrics = C.metrics(p)
+    local ROW, W = 18, 560
+    -- right column at most: core rows, 3 opt-ins with their 4 rows, the share row and two gaps
+    local rows = math.max(#metrics, #C.ROWS + 9)
+    local H = 88 + rows * ROW + 56
+    local vw, vh = C.view()
+    local x0, y0 = math.floor((vw - W) / 2), math.floor((vh - H) / 2)
+    local accent = C.accent()
+    C.box(list, x0, y0, W, H, C.BG, true, 0.96)
+    C.box(list, x0, y0, W, H, accent, false)
+    C.text(list, x0 + 16, y0 + 12, "COURSE DONE", C.DIM, 12)
+    C.text(list, x0 + 16, y0 + 30, string.format("%d / %d targets hit (%s run)", p.hits, p.trials, S.plan), WHITE, 16)
+    C.text(list, x0 + 16, y0 + 62, "MEASURED", C.DIM, 12)
+    C.text(list, x0 + 260, y0 + 62, values and "FLAG CHANGES (now -> new)" or "TOO LITTLE DATA", values and C.DIM or C.BAD, 12)
+    for index, row in ipairs(metrics) do
+        local y = y0 + 80 + (index - 1) * ROW
+        if row[2] == nil then
+            C.text(list, x0 + 16, y + 2, row[1], accent, 12)
+        else
+            C.text(list, x0 + 24, y, row[1], C.DIM, 14)
+            C.text(list, x0 + 140, y, row[2], WHITE, 14)
+        end
+    end
+
+    local x1, y = x0 + 260, y0 + 80
+    local function change(spec, on)
+        local new = values and values[spec[1]]
+        if new == nil and on then return end
+        local old = flag(spec[1])
+        local text = C.fmt(old) .. " -> " .. (new ~= nil and C.fmt(new) or "-") .. spec[3]
+        C.text(list, x1 + (on == nil and 0 or 22), y, spec[2], C.DIM, 14)
+        C.text(list, x1 + 140, y, text, on == false and C.DIM or (new ~= nil and new ~= old and C.GOOD or WHITE), 14)
+        y = y + ROW
+    end
+    if values then
+        for _, spec in ipairs(C.ROWS) do
+            if values[spec[1]] ~= nil then change(spec) end
+        end
+        y = y + 6
+        for index, opt in ipairs(C.OPTS) do
+            local on = S.opts[opt.id]
+            local toggle = function() C.toggleOpt(S, opt.id) end
+            C.box(list, x1, y + 2, 13, 13, on and accent or C.DIM, on, 1)
+            S.buttons[#S.buttons + 1] = { x = x1, y = y, w = 140, h = ROW, fn = toggle }
+            C.text(list, x1 + 22, y, index .. "  " .. opt.label, on and WHITE or C.DIM, 14)
+            y = y + ROW
+            if on then
+                for _, spec in ipairs(opt.rows) do change(spec, true) end
+            end
+        end
+        y = y + 6
+        C.text(list, x1, y, "Reaction share", C.DIM, 14)
+        C.text(list, x1 + 140, y, C.fmt(S.share) .. "%", WHITE, 14)
+        C.button(S, list, x1 + 200, y - 1, 22, 18, "-", function() C.shift(S, -5) end)
+        C.button(S, list, x1 + 228, y - 1, 22, 18, "+", function() C.shift(S, 5) end)
+    else
+        C.text(list, x1, y, string.format("Needs %d hits and %d timed reaches", C.HITS_MIN, C.LEAST.reaction), C.DIM, 14)
+        C.text(list, x1, y + ROW, string.format("(got %d and %d). No changes to apply", p.hits, p.reacts), C.DIM, 14)
+        C.text(list, x1, y + ROW * 2, "Start moving after a target shows", C.DIM, 14)
+    end
+
+    local by = y0 + H - 40
+    C.text(list, x0 + 16, by + 6, values and "[Enter] apply  [Esc] drop  [1-3] extras  [L/R] share" or "[Esc] close", C.DIM, 12)
+    C.button(S, list, x0 + W - 216, by, 96, 26, "Apply", function() C.apply(S) end, values ~= nil)
+    C.button(S, list, x0 + W - 112, by, 96, 26, "Discard", function() C.discard() end)
+end
+
+function Legit.Calib.toggleOpt(S, id)
+    S.opts[id] = not S.opts[id]
+    Legit.Calib.paint(S)
+end
+
+function Legit.Calib.shift(S, delta)
+    S.share = math.clamp(S.share + delta, 0, 100)
+    Legit.Calib.set("legit_calib_share", S.share)
+    Legit.Calib.paint(S)
+end
+
+function Legit.Calib.input(input)
+    local C, S = Legit.Calib, Legit.Calib.session
+    if not S then return end
+    local key = input.KeyCode
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        local mouse = UserInputService:GetMouseLocation()
+        if C.press(S, mouse.X, mouse.Y) then return end
+        if S.phase == "trial" then C.click(S, mouse.X, mouse.Y) end
+    elseif key == Enum.KeyCode.Escape then
+        if S.phase == "result" then C.discard() else C.cancel() end
+    elseif S.phase == "result" then
+        if key == Enum.KeyCode.Return or key == Enum.KeyCode.KeypadEnter then
+            C.apply(S)
+        elseif key == Enum.KeyCode.Left or key == Enum.KeyCode.Right then
+            C.shift(S, key == Enum.KeyCode.Left and -5 or 5)
+        else
+            for _, opt in ipairs(C.OPTS) do
+                if key == opt.key then C.toggleOpt(S, opt.id) end
+            end
+        end
+    end
+end
+
+function Legit.Calib.frame()
+    local C, S = Legit.Calib, Legit.Calib.session
+    if not S then return end
+    local now = os.clock()
+    UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+    UserInputService.MouseIconEnabled = true
+    if Util.menuOpen() then LibWindow:Toggle(false) end
+    if Game.localAlive() then return C.cancel("you deployed") end
+    C.stepPings(S, now)
+    local phase = C.PHASES[S.phase]
+    if phase and phase.tick then phase.tick(S, now) end
+end
+
+-- `flags` puts the muted features back, `window` reopens the menu if the course closed it
+function Legit.Calib.close(flags, window)
+    local C = Legit.Calib
+    local S = C.session
+    if not S then return end
+    C.session = nil
+    for _, conn in ipairs(S.conns) do pcall(function() conn:Disconnect() end) end
+    for _, list in ipairs({ S.draw, S.card, S.cancelDraw or {} }) do
+        for _, object in ipairs(list) do Draw.remove(object) end
+    end
+    for _, entry in ipairs(S.pings) do Draw.remove(entry.object) end
+    if S.gui then pcall(function() S.gui:Destroy() end) end
+    pcall(function()
+        UserInputService.MouseIconEnabled = S.icon
+        UserInputService.MouseBehavior = S.behavior
+    end)
+    if flags then
+        for _, name in ipairs(S.muted) do C.set(name, true) end
+    end
+    if window and S.window then pcall(function() LibWindow:Toggle(true) end) end
+    C.refresh()
+end
+
+function Legit.Calib.cancel(why)
+    Legit.Calib.close(true, true)
+    UI.notify("Calibrate cancelled" .. (why and (": " .. why) or ""), 4)
+end
+
+function Legit.Calib.discard()
+    Legit.Calib.close(true, true)
+    UI.notify("Calibrate: closed, settings untouched", 4)
+end
+
+function Legit.Calib.apply(S)
+    local C = Legit.Calib
+    local values = S.phase == "result" and C.values(S)
+    if not values then return end
+    local before = { legit_calib_profile = flag("legit_calib_profile", "") }
+    for name in pairs(values) do before[name] = flag(name) end
+    -- muted features come back first so the written values land on a settled menu
+    C.close(true, true)
+    local count = 0
+    for name, value in pairs(values) do
+        C.set(name, value)
+        count = count + 1
+    end
+    C.set("legit_calib_profile", C.encode(S.profile))
+    C.undo = before
+    C.refresh()
+    UI.notify("Calibrate: " .. count .. " aim settings applied. Undo last apply puts them back", 5)
+end
+
+function Legit.Calib.revert()
+    local C = Legit.Calib
+    if not C.undo then return UI.notify("Calibrate: nothing to undo", 4, "warn") end
+    local count = 0
+    for name, old in pairs(C.undo) do
+        if old ~= nil then
+            C.set(name, old)
+            count = count + 1
+        end
+    end
+    C.undo = nil
+    C.refresh()
+    UI.notify("Calibrate: " .. count .. " settings put back", 4)
+end
+
+Util.onUnload(function()
+    Legit.Calib.close(true, false)
+    Legit.Calib.label = nil
+end)
+
+-- Weapons > Other > Auto semi runtime. Needs "GameClock" in OPTIONAL.
+-- While the fire button is held on a semi weapon, re-presses through the weapon's own shoot(false) + shoot(true), the
+-- same calls processInputUp/Down make. Every round still goes through fireRound, so the game's gate (_nextShot,
+-- _disableUntil, the chamber state) decides when it leaves; this only picks a press cadence at or below the legal rate.
+Trigger.semi = { weapon = nil, held = false, last = 0, roll = 0 }
+
+-- "semi", "burst" or nil when this weapon and fire mode must be left alone
+function Trigger.semi.kind(weapon)
+    local ok, mode = pcall(weapon.getFiremode, weapon)
+    if not ok then return nil end
+    -- burstcam keeps _burst across a release and loosefiring ignores the release, so a press pair does not re-arm
+    if Game.stat(weapon, "burstcam") or Game.stat(weapon, "loosefiring") then return nil end
+    local kind
+    if mode == 1 or mode == "SINGLE" or mode == "DOUBLE" then
+        kind = "semi"
+    elseif type(mode) == "number" and mode > 1 and flag("wmod_autosemi_burst", false) and not Game.stat(weapon, "burstlock") then
+        kind = "burst"
+    else
+        -- true (auto, including the mode Force full auto adds), BINARY (fires on release: double shots), SWITCH
+        return nil
+    end
+    if flag("wmod_autosemi_only", true) then
+        -- the data before Weapons mods, so the auto mode Force full auto appends does not count
+        local orig = Game.wmods and Game.wmods.pristine[weapon._weaponData]
+        local modes = orig and orig.firemodes or Game.stat(weapon, "firemodes")
+        if type(modes) ~= "table" or table.find(modes, true) then return nil end
+    end
+    return kind
+end
+
+-- seconds between presses the game itself allows (FirearmObject.fireRound)
+function Trigger.semi.spacing(weapon, kind)
+    local rate
+    if Game.aiming(weapon) then
+        local ok, aimed = pcall(weapon.getActiveAimStat, weapon, "aimedfirerate")
+        if ok and type(aimed) == "number" and aimed > 0 then rate = aimed end
+    end
+    if not rate then
+        local ok, value = pcall(weapon.getFirerate, weapon)
+        if ok and type(value) == "number" and value > 0 then rate = value end
+    end
+    if not rate then return nil end
+    local shot, mode = 60 / rate, weapon:getFiremode()
+    local cap = Game.stat(weapon, "firecap")
+    -- after the last round of a press fireRound waits 60 / firecap instead, except in mode 1
+    local rest = type(cap) == "number" and cap > 0 and mode ~= 1 and math.max(shot, 60 / cap) or shot
+    if kind == "burst" then return (mode - 1) * shot + rest end
+    return rest
+end
+
+function Trigger.semi.ready(weapon)
+    if not (type(weapon._magCount) == "number" and weapon._magCount > 0) then return false end
+    local ok, busy = pcall(function() return weapon:isReloading() or weapon:isEquipping() end)
+    if not ok or busy then return false end
+    -- also holds bolt and pump actions (mode 1) until the next round is chambered
+    local okState, chambered = pcall(weapon.isState, weapon, "chambered")
+    if not (okState and chambered) then return false end
+    local clock = Game.mods.GameClock
+    if type(clock) == "table" and type(clock.getTime) == "function" then
+        -- _nextShot and _disableUntil are GameClock time, not os.clock
+        local okTime, time = pcall(clock.getTime)
+        if okTime and type(time) == "number" and (time < (tonumber(weapon._nextShot) or 0) or time < (tonumber(weapon._disableUntil) or 0)) then return false end
+    end
+    return true
+end
+
+-- the "Shoot Weapon" action follows a rebound fire key; mouse 1 is the fallback
+function Trigger.semi.holding()
+    local binds = Game.mods.ActionBindInterface
+    if type(binds) == "table" and type(binds.isInputActionDown) == "function" then
+        local ok, down = pcall(binds.isInputActionDown, "Shoot Weapon")
+        if ok and type(down) == "boolean" then return down end
+    end
+    return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+end
+
+function Trigger.semi.press(weapon)
+    if type(weapon.shoot) == "function" then
+        pcall(weapon.shoot, weapon, false)
+        pcall(weapon.shoot, weapon, true)
+    elseif type(mouse1release) == "function" and type(mouse1press) == "function" then
+        -- the button is physically held, so the synthetic release is pressed again at once
+        pcall(mouse1release)
+        pcall(mouse1press)
+    end
+end
+
+function Trigger.semi.reset()
+    Trigger.semi.weapon, Trigger.semi.held = nil, false
+end
+
+function Legit.stepAutoSemi(now)
+    local S = Trigger.semi
+    if not flag("wmod_autosemi", false) or Util.menuOpen() or Util.typing() then return S.reset() end
+    local weapon = Game.weapon()
+    if not (weapon and Game.isFirearm(weapon)) then return S.reset() end
+    if weapon ~= S.weapon then S.weapon, S.held = weapon, false end
+    local held = S.holding()
+    -- the triggerbot's own mouse1press reads as a hold; one trigger tap must stay one shot unless asked for
+    if held and Trigger.down and not flag("wmod_autosemi_trig", false) then held = false end
+    if not held then
+        S.held = false
+        return
+    end
+    if not S.held then
+        -- the first shot of a hold is the player's own press
+        S.held, S.last, S.roll = true, now, math.random()
+        return
+    end
+    local kind = S.kind(weapon)
+    if not kind then return end
+    local base = S.spacing(weapon, kind)
+    if not base then return end
+    -- the cap stretches the legal interval; jitter only ever adds delay
+    local cap = math.clamp(flag("wmod_autosemi_cap", 100), 25, 100) / 100
+    local jitter = math.clamp(flag("wmod_autosemi_jitter", 10), 0, 30) / 100
+    if now - S.last < base / cap + base * jitter * S.roll then return end
+    if not S.ready(weapon) then return end
+    S.press(weapon)
+    S.last, S.roll = now, math.random()
+end
+
+Util.onUnload(Trigger.semi.reset)
+
 function Game.camoDatabase()
     if Game.camoDb then return Game.camoDb end
     local ok, database = pcall(function()
@@ -10496,10 +11294,10 @@ function Local.spec(cat)
     if not (okMaterial and material) then return nil end
     local texture = ""
     if materialName == "ForceField" then texture = Local.textures[val(base .. "_tex") or "None"] or "" end
-    return ChamStyle.viewSpec({
+    return {
         color = color, alpha = Util.alpha(base .. "_color", 0), material = material, texture = texture,
         refl = val(base .. "_refl") or 0, vertex = Vector3.new(color.R, color.G, color.B),
-    })
+    }
 end
 
 function Local.settings()
@@ -11142,7 +11940,7 @@ end
 
 Util.onUnload(Local.Shader.release)
 
--- Misc > Movement runtime (MOVEMENT.md). No top-level locals: everything hangs off Local.move.
+-- Player > Movement runtime (MOVEMENT.md). No top-level locals: everything hangs off Local.move.
 
 -- PF reads every tuning value live from CharacterConfig.casualMovementConfig[normal|stamina] at use time,
 -- so writing those fields changes stamina costs, cooldowns and slide feel with no hook at all
@@ -15140,175 +15938,204 @@ end
 
 Util.onUnload(KillFx.clear)
 
-local Pages = {}
-Pages.Legit = UI.page("Combat", "combat")
-Pages.Rage = UI.pageIn(Pages.Legit, "Rage")
-Pages.Weapons = UI.page("Weapons", "rifles")
-Pages.ESP = UI.page("Visuals", "visuals")
-Pages.World = UI.page("World", "atmosphere")
-Pages.FX = UI.page("Effects", "hit")
-Pages.Misc = UI.page("Misc", "misc")
+-- Category (tab) > page > subtab (Strip + Variants); Combat > Legitbot > Aimbot is the first page created, so the window opens on it
+local Pages = {
+    Combat = UI.page("Combat", "combat"):Pages({ { "Legitbot", { "Aimbot", "Silent Aim", "Trigger & Recoil", "Others" } }, { "Ragebot" }, { "Weapons" } }),
+    Visuals = UI.page("Visuals", "visuals"):Pages({ { "ESP", { "Enemies", "Teammates", "Items & Grenades" } }, { "Self", { "Viewmodel", "Crosshair" } }, { "Feedback", { "Hits", "Kills", "Bullets" } } }),
+    World = UI.page("World", "atmosphere"):Pages({ { "Environment", { "Lighting", "Fog & Atmosphere", "Weather" } }, { "Sky", { "Skybox", "Custom Sky" } }, { "Post-processing" } }),
+    Player = UI.page("Player", "players"):Pages({ { "Movement" }, { "Camera" } }),
+    Misc = UI.page("Misc", "misc"):Pages({ { "Skins", { "Weapon Skins", "Knife" } }, { "Tools" } }),
+}
 local Status = {}
 
 do
-    local Subs = Pages.Legit:SubTabs({ { "Aim Assist", "crosshair" }, { "Silent Aim", "scan" }, { "Trigger & Recoil", "zap" } })
-
-    local Aim = Subs["Aim Assist"]
     local function pickColor(popup, label, flagName, default, alpha)
         popup:Label({ Name = label }):Colorpicker({ Name = label, Flag = flagName, Default = default, Alpha = alpha or 0 })
     end
-    local Master = Aim:Section({ Name = "Aim assist", Column = 1, Icon = "crosshair" })
-    Master:Toggle({ Name = "Enabled", Flag = "legit_aim", Tooltip = "Turns your view toward the target through the game's camera while the key is held" }):Keybind({ Name = "Aim key", Flag = "legit_aim_key", Default = "MB2", Mode = "Hold" })
-    local Semi = Master:Toggle({ Name = "Semi-auto aim", Flag = "legit_semi", Tooltip = "A second aim key that only works while the equipped weapon is set to semi (single shot); it uses its own FOV, smoothing and hitboxes and overrides the normal key. Other aim settings are shared" }):Keybind({ Name = "Semi-auto key", Flag = "legit_semi_key", Default = "MB2", Mode = "Hold" }):Settings("Semi-auto aim", 230)
-    Semi:Slider({ Name = "Semi FOV", Flag = "legit_semi_fov", Min = 10, Max = 800, Default = 90, Decimals = 1, Suffix = " px" })
-    Semi:Slider({ Name = "Semi smoothing", Flag = "legit_semi_smooth", Min = 1, Max = 60, Default = 6, Decimals = 1 })
-    Semi:Dropdown({ Name = "Semi hitbox priority", Flag = "legit_semi_priority", Items = { "Closest", "Head", "Torso" }, Default = "Head" })
-    Semi:Dropdown({ Name = "Semi hitboxes", Flag = "legit_semi_parts", Items = { "Head", "Torso", "Arms", "Legs" }, Multi = true, Default = { "Head" } })
-    Semi:Toggle({ Name = "Snap on shot", Flag = "legit_semi_onfire", Tooltip = "Does nothing until you press mouse 1, then snaps onto the target once for that shot (no smoothing or reaction delay)" })
-    Master:Toggle({ Name = "Team check", Flag = "legit_team_check", Default = true, Tooltip = "Only enemies are targeted (shared with the triggerbot)" })
-    local VisibleCheck = Master:Toggle({ Name = "Visible check", Flag = "legit_visible", Default = true, Tooltip = "Only aims at points with a clear line from the barrel, multi-ray, ignoring glass, non-solid parts and other players" }):Settings("Visible check", 230)
-    VisibleCheck:Slider({ Name = "ESP rays per player", Flag = "vis_rays", Min = 1, Max = 6, Default = 3, Decimals = 1, Tooltip = "Body parts traced for ESP visible/hidden colours; stops at the first clear one" })
-    VisibleCheck:Slider({ Name = "ESP check interval", Flag = "vis_interval", Min = 20, Max = 400, Default = 100, Decimals = 1, Suffix = " ms", Tooltip = "How long an ESP visibility result is reused" })
-    local Multi = Master:Toggle({ Name = "Multipoint", Flag = "legit_multi", Tooltip = "Tests several points per hitbox and aims at the best visible one nearest the crosshair" }):Settings("Multipoint", 230)
-    Multi:Slider({ Name = "Multipoint scale", Flag = "legit_multi_scale", Min = 10, Max = 100, Default = 60, Decimals = 1, Suffix = "%", Tooltip = "How far from the hitbox centre the extra points sit" })
-    Multi:Slider({ Name = "Max points", Flag = "legit_multi_max", Min = 1, Max = 9, Default = 5, Decimals = 1, Tooltip = "Points tested per body part (head up to 7, torso up to 9, limbs up to 3)" })
-    Multi:Toggle({ Name = "Show points", Flag = "legit_multi_show", Tooltip = "Small dots on the target's tested points" })
-    pickColor(Multi, "Chosen point", "legit_multi_color", Color3.fromRGB(120, 255, 170))
-    local Wall = Master:Toggle({ Name = "Wallbang", Flag = "legit_wallbang", Tooltip = "Also targets players behind walls that the equipped weapon can shoot through, using the game's own penetration rule (entry to exit thickness summed against penetration depth)" }):Settings("Wallbang", 230)
-    Wall:Slider({ Name = "Penetration safety", Flag = "legit_pen_safety", Min = 50, Max = 100, Default = 90, Decimals = 1, Suffix = "%", Tooltip = "Share of the weapon's penetration depth the walls may use" })
-    local Pred = Master:Toggle({ Name = "Bullet prediction", Flag = "legit_pred", Tooltip = "Solves where the bullet meets the target from its speed, drop and the target's tracked velocity" }):Settings("Bullet prediction", 230)
-    Pred:Toggle({ Name = "Show prediction dot", Flag = "legit_pred_show", Default = true })
-    Pred:Toggle({ Name = "Drop compensation", Flag = "legit_pred_drop", Default = true, Tooltip = "Like the game's Ballistics Tracker: the dot sits where to aim so the bullet's fall lands it on the target; off shows only the lead" })
-    pickColor(Pred, "Dot", "legit_pred_color", Color3.fromRGB(255, 40, 40))
-    Pred:Slider({ Name = "Dot size", Flag = "legit_pred_size", Min = 1, Max = 12, Default = 6, Decimals = 0.1, Suffix = " px" })
-    Pred:Toggle({ Name = "Dot outline", Flag = "legit_pred_outline", Default = true }):Colorpicker({ Name = "Outline", Flag = "legit_pred_outline_color", Default = BLACK, Alpha = 0 })
-    Pred:Toggle({ Name = "All enemies in FOV", Flag = "legit_pred_all", Tooltip = "Draws the dot for every enemy inside the FOV instead of only the aim target" })
-    Pred:Toggle({ Name = "Aim at prediction", Flag = "legit_pred_aim", Tooltip = "Aims at the solved intercept point (full lead and drop) instead of the strength-limited lead below" })
-    Master:Toggle({ Name = "Only while aiming down sights", Flag = "legit_ads" })
-    Master:Toggle({ Name = "Only while shooting", Flag = "legit_shooting" })
-    local FromBarrel = Master:Toggle({ Name = "Aim from barrel", Flag = "legit_barrel", Default = true, Tooltip = "Uses the weapon's bullet origin and direction (as the game computes them) for visibility, prediction and aiming; the camera is still the only thing that moves" }):Settings("Aim from barrel", 230)
-    FromBarrel:Slider({ Name = "Scoped-in threshold", Flag = "legit_barrel_ads", Min = 0, Max = 1, Default = 0.9, Decimals = 0.01, Tooltip = "While aiming down sights the camera is used until the aim-in reaches this point, then it blends to the barrel; hip fire stays on the barrel. Also moves the FOV circles and the prediction dot. 0 = always the barrel" })
-    Master:Dropdown({ Name = "Hitbox priority", Flag = "legit_priority", Items = { "Closest", "Head", "Torso" }, Default = "Closest", Tooltip = "Closest picks the part nearest the crosshair; Head/Torso prefer that part when it qualifies" })
-    Master:Dropdown({ Name = "Hitboxes", Flag = "legit_parts", Items = { "Head", "Torso", "Arms", "Legs" }, Multi = true, Default = { "Head", "Torso" } })
-    Master:Dropdown({ Name = "Target by", Flag = "legit_target_by", Items = { "Crosshair", "Distance", "Lowest health" }, Default = "Crosshair" })
 
-    local Smooth, Target, Predict = Aim:MultiSection({ Name = "Aim tuning", Sections = { "Smoothing", "Target", "Prediction" }, Icons = { "clock", "target", "zap" }, Column = 2 })
-    Smooth:Slider({ Name = "Smoothing", Flag = "legit_smooth", Min = 1, Max = 60, Default = 12, Decimals = 1, Tooltip = "Higher is slower and looks more natural" })
-    Smooth:Slider({ Name = "Max turn speed", Flag = "legit_speed", Min = 30, Max = 1440, Default = 420, Decimals = 1, Suffix = " deg/s" })
-    Smooth:Slider({ Name = "Deadzone", Flag = "legit_deadzone", Min = 0, Max = 30, Default = 2, Decimals = 1, Suffix = " px", Tooltip = "No movement when the target is this close to the crosshair" })
-    Smooth:Slider({ Name = "Wobble", Flag = "legit_noise", Min = 0, Max = 3, Default = 0.25, Decimals = 0.01, Suffix = " deg", Tooltip = "Small random drift on the aim point" })
-    Smooth:Slider({ Name = "Wobble speed", Flag = "legit_noise_speed", Min = 0.2, Max = 6, Default = 1.4, Decimals = 0.1 })
-    Target:Slider({ Name = "Max distance", Flag = "legit_dist", Min = 50, Max = 1500, Default = 600, Decimals = 1, Suffix = " studs" })
-    Target:Toggle({ Name = "Sticky target", Flag = "legit_sticky", Default = true, Tooltip = "Stays on the locked player until you release the key or they die" })
-    Target:Slider({ Name = "Switch delay", Flag = "legit_switch", Min = 0, Max = 500, Default = 120, Decimals = 1, Suffix = " ms", Tooltip = "Minimum time between target changes" })
-    Target:Slider({ Name = "Reaction delay", Flag = "legit_react", Min = 0, Max = 400, Default = 60, Decimals = 1, Suffix = " ms" })
-    Predict:Toggle({ Name = "Bullet drop", Flag = "legit_drop", Default = true, Tooltip = "Aims higher by the fall of the bullet, from the weapon's bullet speed and the game's gravity" })
-    Predict:Toggle({ Name = "Moving targets", Flag = "legit_move", Default = true, Tooltip = "Leads the target by its speed times the bullet's travel time" })
-    Predict:Slider({ Name = "Strength", Flag = "legit_strength", Min = 0, Max = 1.5, Default = 1, Decimals = 0.01 })
-    Predict:Slider({ Name = "Max lead", Flag = "legit_maxlead", Min = 0, Max = 40, Default = 14, Decimals = 0.1, Suffix = " studs" })
+    Pages.Combat.Legitbot:Build(function(sub, Page)
+        if sub == "Aimbot" then
+            local Master = Page:Section({ Name = "Aimbot", Column = 1 })
+            Master:Toggle({ Name = "Enabled", Flag = "legit_aim", Tooltip = "Turns your view toward the target through the game's camera while the key is held" }):Keybind({ Name = "Aim key", Flag = "legit_aim_key", Default = "MB2", Mode = "Hold" })
+            local Semi = Master:Toggle({ Name = "Semi-auto aim", Flag = "legit_semi", Tooltip = "A second aim key that only works while the equipped weapon is set to semi (single shot); it uses its own FOV, smoothing and hitboxes and overrides the normal key. Other aim settings are shared" }):Keybind({ Name = "Semi-auto key", Flag = "legit_semi_key", Default = "MB2", Mode = "Hold" }):Settings("Semi-auto aim", 230)
+            Semi:Slider({ Name = "Semi FOV", Flag = "legit_semi_fov", Min = 10, Max = 800, Default = 90, Decimals = 1, Suffix = " px" })
+            Semi:Slider({ Name = "Semi smoothing", Flag = "legit_semi_smooth", Min = 1, Max = 60, Default = 6, Decimals = 1 })
+            Semi:Dropdown({ Name = "Semi hitbox priority", Flag = "legit_semi_priority", Items = { "Closest", "Head", "Torso" }, Default = "Head" })
+            Semi:Dropdown({ Name = "Semi hitboxes", Flag = "legit_semi_parts", Items = { "Head", "Torso", "Arms", "Legs" }, Multi = true, Default = { "Head" } })
+            Semi:Toggle({ Name = "Snap on shot", Flag = "legit_semi_onfire", Tooltip = "Does nothing until you press mouse 1, then snaps onto the target once for that shot (no smoothing or reaction delay)" })
+            Master:Toggle({ Name = "Team check", Flag = "legit_team_check", Default = true, Tooltip = "Only enemies are targeted (shared with the triggerbot)" })
+            Master:Toggle({ Name = "Visible check", Flag = "legit_visible", Default = true, Tooltip = "Only aims at points with a clear line from the barrel, multi-ray, ignoring glass, non-solid parts and other players" })
+            Master:Toggle({ Name = "Only while aiming", Flag = "legit_ads" })
+            Master:Toggle({ Name = "Only while shooting", Flag = "legit_shooting" })
+            Master:Dropdown({ Name = "Target priority", Flag = "legit_target_by", Items = { "Crosshair", "Distance", "Lowest health" }, Default = "Crosshair" })
+            Master:Dropdown({ Name = "Hitbox priority", Flag = "legit_priority", Items = { "Closest", "Head", "Torso" }, Default = "Closest", Tooltip = "Closest picks the part nearest the crosshair; Head/Torso prefer that part when it qualifies" })
+            Master:Dropdown({ Name = "Hitboxes", Flag = "legit_parts", Items = { "Head", "Torso", "Arms", "Legs" }, Multi = true, Default = { "Head", "Torso" } })
 
-    local Fov = Aim:Section({ Name = "FOV", Column = 3, Icon = "scan" })
-    Fov:Toggle({ Name = "Draw FOV circle", Flag = "legit_fov_draw", Default = true }):Colorpicker({ Name = "Circle", Flag = "legit_fov_color", Default = WHITE, Alpha = 0 })
-    Fov:Toggle({ Name = "Filled", Flag = "legit_fov_fill" }):Colorpicker({ Name = "Fill", Flag = "legit_fov_fill_color", Default = WHITE, Alpha = 0.92 })
-    Fov:Toggle({ Name = "Locked colour", Flag = "legit_fov_lock", Default = true, Tooltip = "The circle changes colour while a target is held" }):Colorpicker({ Name = "Locked", Flag = "legit_fov_lock_color", Default = Color3.fromRGB(255, 80, 80), Alpha = 0 })
-    Fov:Toggle({ Name = "Attach to barrel", Flag = "legit_fov_barrel", Tooltip = "Centres the circle on the weapon barrel instead of the screen centre" })
-    Fov:Dropdown({ Name = "Attach point", Flag = "legit_fov_attach", Items = { "Aim hit", "Muzzle" }, Default = "Aim hit", Tooltip = "Aim hit is where the barrel is pointing; Muzzle is the barrel tip" })
-    Fov:Slider({ Name = "Barrel distance", Flag = "barrel_distance", Min = 50, Max = 1000, Default = 300, Decimals = 1, Suffix = " studs", Tooltip = "Convergence distance of the Aim hit point along the barrel" })
-    Fov:Slider({ Name = "Radius", Flag = "legit_fov", Min = 10, Max = 800, Default = 120, Decimals = 1, Suffix = " px" })
-    Fov:Slider({ Name = "Thickness", Flag = "legit_fov_thick", Min = 1, Max = 4, Default = 1, Decimals = 0.1, Suffix = " px" })
-    Fov:Toggle({ Name = "Dynamic radius", Flag = "legit_fov_dynamic", Tooltip = "The radius grows while scoped: Radius x (unscoped FOV / current FOV) ^ scale, up to 4x or half the screen height, so the circle keeps the same angular coverage as the view zooms in" })
-    Fov:Slider({ Name = "Zoom FOV scale", Flag = "legit_fov_zoom", Min = 0, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Exponent on the zoom ratio; 1 keeps the angular coverage, 0 ignores zoom" })
-    Fov:Slider({ Name = "Blend speed", Flag = "legit_fov_speed", Min = 2, Max = 30, Default = 10, Decimals = 0.1 })
-    Fov:Toggle({ Name = "Target line", Flag = "legit_snapline", Tooltip = "A line from the crosshair to the aimed body part" }):Colorpicker({ Name = "Line", Flag = "legit_snapline_color", Default = Color3.fromRGB(255, 80, 80), Alpha = 0 })
+            local Acc = Page:Section({ Name = "Accuracy", Column = 1 })
+            local Multi = Acc:Toggle({ Name = "Multipoint", Flag = "legit_multi", Tooltip = "Tests several points per hitbox and aims at the best visible one nearest the crosshair" }):Settings("Multipoint", 230)
+            Multi:Slider({ Name = "Multipoint scale", Flag = "legit_multi_scale", Min = 10, Max = 100, Default = 60, Decimals = 1, Suffix = "%", Tooltip = "How far from the hitbox centre the extra points sit" })
+            Multi:Slider({ Name = "Max points", Flag = "legit_multi_max", Min = 1, Max = 9, Default = 5, Decimals = 1, Tooltip = "Points tested per body part (head up to 7, torso up to 9, limbs up to 3)" })
+            Multi:Toggle({ Name = "Show points", Flag = "legit_multi_show", Tooltip = "Small dots on the target's tested points" })
+            pickColor(Multi, "Chosen point", "legit_multi_color", Color3.fromRGB(120, 255, 170))
+            local Wall = Acc:Toggle({ Name = "Wallbang", Flag = "legit_wallbang", Tooltip = "Also targets players behind walls that the equipped weapon can shoot through, using the game's own penetration rule (entry to exit thickness summed against penetration depth)" }):Settings("Wallbang", 230)
+            Wall:Slider({ Name = "Penetration safety", Flag = "legit_pen_safety", Min = 50, Max = 100, Default = 90, Decimals = 1, Suffix = "%", Tooltip = "Share of the weapon's penetration depth the walls may use" })
+            local FromBarrel = Acc:Toggle({ Name = "Aim from barrel", Flag = "legit_barrel", Default = true, Tooltip = "Uses the weapon's bullet origin and direction (as the game computes them) for visibility, prediction and aiming; the camera is still the only thing that moves" }):Settings("Aim from barrel", 230)
+            FromBarrel:Slider({ Name = "Scoped-in threshold", Flag = "legit_barrel_ads", Min = 0, Max = 1, Default = 0.9, Decimals = 0.01, Tooltip = "While aiming down sights the camera is used until the aim-in reaches this point, then it blends to the barrel; hip fire stays on the barrel. Also moves the FOV circles and the prediction dot. 0 = always the barrel" })
+            local Pred = Acc:Toggle({ Name = "Bullet prediction", Flag = "legit_pred", Tooltip = "Solves where the bullet meets the target from its speed, drop and the target's tracked velocity" }):Settings("Bullet prediction", 230)
+            Pred:Toggle({ Name = "Show prediction dot", Flag = "legit_pred_show", Default = true })
+            Pred:Toggle({ Name = "Drop compensation", Flag = "legit_pred_drop", Default = true, Tooltip = "Like the game's Ballistics Tracker: the dot sits where to aim so the bullet's fall lands it on the target; off shows only the lead" })
+            pickColor(Pred, "Dot", "legit_pred_color", Color3.fromRGB(255, 40, 40))
+            Pred:Slider({ Name = "Dot size", Flag = "legit_pred_size", Min = 1, Max = 12, Default = 6, Decimals = 0.1, Suffix = " px" })
+            Pred:Toggle({ Name = "Dot outline", Flag = "legit_pred_outline", Default = true }):Colorpicker({ Name = "Outline", Flag = "legit_pred_outline_color", Default = BLACK, Alpha = 0 })
+            Pred:Toggle({ Name = "All enemies in FOV", Flag = "legit_pred_all", Tooltip = "Draws the dot for every enemy inside the FOV instead of only the aim target" })
+            Pred:Toggle({ Name = "Aim at prediction", Flag = "legit_pred_aim", Tooltip = "Aims at the solved intercept point (full lead and drop) instead of the strength-limited lead below" })
+            Acc:Toggle({ Name = "Bullet drop", Flag = "legit_drop", Default = true, Tooltip = "Aims higher by the fall of the bullet, from the weapon's bullet speed and the game's gravity" })
+            Acc:Toggle({ Name = "Moving targets", Flag = "legit_move", Default = true, Tooltip = "Leads the target by its speed times the bullet's travel time" })
+            Acc:Slider({ Name = "Lead strength", Flag = "legit_strength", Min = 0, Max = 1.5, Default = 1, Decimals = 0.01 })
+            Acc:Slider({ Name = "Max lead", Flag = "legit_maxlead", Min = 0, Max = 40, Default = 14, Decimals = 0.1, Suffix = " studs" })
 
-    local Info = Aim:Section({ Name = "Status", Column = 3, Icon = "info" })
-    Status.core = Info:Label({ Name = "Core: " .. tostring(Game.summary) })
-    Status.weapon = Info:Label({ Name = "Weapon: none" })
-    Status.target = Info:Label({ Name = "Target: none" })
-    Status.recoil = Info:Label({ Name = "Recoil: 0.0 / 0.0" })
-    Info:Button({ Name = "Reload core", Callback = function()
-        Game.scanAt, Game.scanGap = nil, nil
-        Game.load()
-        Game.hookNetwork()
-        Game.checkNetwork()
-        Feedback.hook()
-        Nades.hook()
-        Silent.requireHook(flag("legit_silent", false))
-        Status.core:SetText("Core: " .. tostring(Game.summary))
-        pcall(function() UI.notify("Core " .. tostring(Game.summary), 4) end)
-    end })
+            local Smooth = Page:Section({ Name = "Humanize", Column = 2 })
+            Smooth:Slider({ Name = "Smoothing", Flag = "legit_smooth", Min = 1, Max = 60, Default = 12, Decimals = 1, Tooltip = "Higher is slower and looks more natural" })
+            Smooth:Slider({ Name = "Max turn speed", Flag = "legit_speed", Min = 30, Max = 1440, Default = 420, Decimals = 1, Suffix = " deg/s" })
+            Smooth:Slider({ Name = "Deadzone", Flag = "legit_deadzone", Min = 0, Max = 30, Default = 2, Decimals = 1, Suffix = " px", Tooltip = "No movement when the target is this close to the crosshair" })
+            Smooth:Slider({ Name = "Wobble", Flag = "legit_noise", Min = 0, Max = 3, Default = 0.25, Decimals = 0.01, Suffix = " deg", Tooltip = "Small random drift on the aim point" })
+            Smooth:Slider({ Name = "Wobble speed", Flag = "legit_noise_speed", Min = 0.2, Max = 6, Default = 1.4, Decimals = 0.1 })
+            Smooth:Slider({ Name = "Reaction delay", Flag = "legit_react", Min = 0, Max = 400, Default = 60, Decimals = 1, Suffix = " ms" })
+            Smooth:Toggle({ Name = "Sticky target", Flag = "legit_sticky", Default = true, Tooltip = "Stays on the locked player until you release the key or they die" })
+            Smooth:Slider({ Name = "Switch delay", Flag = "legit_switch", Min = 0, Max = 500, Default = 120, Decimals = 1, Suffix = " ms", Tooltip = "Minimum time between target changes" })
 
-    local Sil = Subs["Silent Aim"]
-    local SilBox = Sil:Section({ Name = "Silent aim", Column = 1, Icon = "crosshair" })
-    SilBox:Toggle({ Name = "Enabled", Flag = "legit_silent", Callback = Silent.requireHook, Tooltip = "Redirects your own bullets (client bullet and the newbullets packet) at the target without moving the camera or weapon. Risk: the server sees shots that do not match your view direction" })
-    SilBox:Slider({ Name = "Hit chance", Flag = "legit_silent_chance", Min = 1, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Chance that a shot is redirected" })
-    SilBox:Toggle({ Name = "Team check", Flag = "legit_silent_team", Default = true, Tooltip = "Only enemies are targeted" })
-    SilBox:Toggle({ Name = "Visible check", Flag = "legit_silent_visible", Default = true, Tooltip = "Only redirects to points with a clear line from the barrel, or walls the weapon can shoot through when wallbang is on" })
-    local SilMulti = SilBox:Toggle({ Name = "Multipoint", Flag = "legit_silent_multi", Tooltip = "Tests several points per hitbox and redirects to the best visible one nearest the crosshair" }):Settings("Multipoint", 230)
-    SilMulti:Slider({ Name = "Multipoint scale", Flag = "legit_silent_multi_scale", Min = 10, Max = 100, Default = 60, Decimals = 1, Suffix = "%", Tooltip = "How far from the hitbox centre the extra points sit" })
-    SilMulti:Slider({ Name = "Max points", Flag = "legit_silent_multi_max", Min = 1, Max = 9, Default = 5, Decimals = 1, Tooltip = "Points tested per body part (head up to 7, torso up to 9, limbs up to 3)" })
-    SilMulti:Toggle({ Name = "Show points", Flag = "legit_silent_multi_show", Tooltip = "Small dots on the points tested for your last redirected shot" })
-    pickColor(SilMulti, "Chosen point", "legit_silent_multi_color", Color3.fromRGB(120, 255, 170))
-    local SilWall = SilBox:Toggle({ Name = "Wallbang", Flag = "legit_silent_wallbang", Tooltip = "Also redirects to players behind walls that the equipped weapon can shoot through" }):Settings("Wallbang", 230)
-    SilWall:Slider({ Name = "Penetration safety", Flag = "legit_silent_pen_safety", Min = 50, Max = 100, Default = 90, Decimals = 1, Suffix = "%", Tooltip = "Share of the weapon's penetration depth the walls may use" })
-    SilBox:Toggle({ Name = "Bullet prediction", Flag = "legit_silent_pred", Tooltip = "Leads the target and compensates drop from bullet speed and the target's tracked velocity; off aims straight at the point" })
-    SilBox:Slider({ Name = "Max distance", Flag = "legit_silent_dist", Min = 50, Max = 1500, Default = 600, Decimals = 1, Suffix = " studs" })
-    local SilTarget = Sil:Section({ Name = "Silent targeting", Column = 2, Icon = "target" })
-    SilTarget:Dropdown({ Name = "Hitbox priority", Flag = "legit_silent_priority", Items = { "Closest", "Head", "Torso" }, Default = "Closest", Tooltip = "Closest picks the part nearest the crosshair; Head/Torso prefer that part when it qualifies" })
-    SilTarget:Dropdown({ Name = "Hitboxes", Flag = "legit_silent_parts", Items = { "Head", "Torso", "Arms", "Legs" }, Multi = true, Default = { "Head", "Torso" } })
-    local SilFov = Sil:Section({ Name = "Silent FOV", Column = 3, Icon = "scan" })
-    SilFov:Slider({ Name = "Radius", Flag = "legit_silent_fov", Min = 5, Max = 600, Default = 90, Decimals = 1, Suffix = " px", Tooltip = "Radius around the silent FOV centre (screen centre, or the barrel when attached) where a target can be redirected to" })
-    SilFov:Toggle({ Name = "Draw FOV circle", Flag = "legit_silent_fov_draw", Default = true }):Colorpicker({ Name = "Circle", Flag = "legit_silent_fov_color", Default = Color3.fromRGB(255, 200, 80), Alpha = 0 })
-    SilFov:Toggle({ Name = "Filled", Flag = "legit_silent_fov_fill" }):Colorpicker({ Name = "Fill", Flag = "legit_silent_fov_fill_color", Default = Color3.fromRGB(255, 200, 80), Alpha = 0.92 })
-    SilFov:Toggle({ Name = "Locked colour", Flag = "legit_silent_fov_lock", Default = true, Tooltip = "The circle changes colour briefly after a redirected shot" }):Colorpicker({ Name = "Locked", Flag = "legit_silent_fov_lock_color", Default = Color3.fromRGB(255, 80, 80), Alpha = 0 })
-    SilFov:Toggle({ Name = "Attach to barrel", Flag = "legit_silent_fov_barrel", Tooltip = "Centres the circle and the silent target search on the weapon barrel instead of the screen centre" })
-    SilFov:Dropdown({ Name = "Attach point", Flag = "legit_silent_fov_attach", Items = { "Aim hit", "Muzzle" }, Default = "Aim hit", Tooltip = "Aim hit is where the barrel is pointing (distance from Aim assist > FOV > Barrel distance); Muzzle is the barrel tip" })
-    SilFov:Slider({ Name = "Thickness", Flag = "legit_silent_fov_thick", Min = 1, Max = 4, Default = 1, Decimals = 0.1, Suffix = " px" })
-    SilFov:Toggle({ Name = "Dynamic radius", Flag = "legit_silent_fov_dynamic", Tooltip = "The radius grows while scoped: Silent FOV x (unscoped FOV / current FOV) ^ scale, up to 4x or half the screen height" })
-    SilFov:Slider({ Name = "Zoom FOV scale", Flag = "legit_silent_fov_zoom", Min = 0, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Exponent on the zoom ratio; 1 keeps the angular coverage, 0 ignores zoom" })
-    SilFov:Slider({ Name = "Blend speed", Flag = "legit_silent_fov_speed", Min = 2, Max = 30, Default = 10, Decimals = 0.1 })
+            local Fov = Page:Section({ Name = "FOV", Column = 2 })
+            Fov:Slider({ Name = "Radius", Flag = "legit_fov", Min = 10, Max = 800, Default = 120, Decimals = 1, Suffix = " px" })
+            Fov:Slider({ Name = "Max distance", Flag = "legit_dist", Min = 50, Max = 1500, Default = 600, Decimals = 1, Suffix = " studs" })
+            local Circle = Fov:Toggle({ Name = "Draw FOV circle", Flag = "legit_fov_draw", Default = true }):Colorpicker({ Name = "Circle", Flag = "legit_fov_color", Default = WHITE, Alpha = 0 }):Settings("FOV circle", 200)
+            Circle:Slider({ Name = "Thickness", Flag = "legit_fov_thick", Min = 1, Max = 4, Default = 1, Decimals = 0.1, Suffix = " px" })
+            Fov:Toggle({ Name = "Filled", Flag = "legit_fov_fill" }):Colorpicker({ Name = "Fill", Flag = "legit_fov_fill_color", Default = WHITE, Alpha = 0.92 })
+            Fov:Toggle({ Name = "Locked colour", Flag = "legit_fov_lock", Default = true, Tooltip = "The circle changes colour while a target is held" }):Colorpicker({ Name = "Locked", Flag = "legit_fov_lock_color", Default = Color3.fromRGB(255, 80, 80), Alpha = 0 })
+            local Dynamic = Fov:Toggle({ Name = "Dynamic radius", Flag = "legit_fov_dynamic", Tooltip = "The radius grows while scoped: Radius x (unscoped FOV / current FOV) ^ scale, up to 4x or half the screen height, so the circle keeps the same angular coverage as the view zooms in" }):Settings("Dynamic radius", 230)
+            Dynamic:Slider({ Name = "Zoom FOV scale", Flag = "legit_fov_zoom", Min = 0, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Exponent on the zoom ratio; 1 keeps the angular coverage, 0 ignores zoom" })
+            Dynamic:Slider({ Name = "Blend speed", Flag = "legit_fov_speed", Min = 2, Max = 30, Default = 10, Decimals = 0.1 })
+            local Barrel = Fov:Toggle({ Name = "Attach to barrel", Flag = "legit_fov_barrel", Tooltip = "Centres the circle on the weapon barrel instead of the screen centre" }):Settings("Attach to barrel", 230)
+            Barrel:Dropdown({ Name = "Attach point", Flag = "legit_fov_attach", Items = { "Aim hit", "Muzzle" }, Default = "Aim hit", Tooltip = "Aim hit is where the barrel is pointing; Muzzle is the barrel tip" })
+            Barrel:Slider({ Name = "Barrel distance", Flag = "barrel_distance", Min = 50, Max = 1000, Default = 300, Decimals = 1, Suffix = " studs", Tooltip = "Convergence distance of the Aim hit point along the barrel" })
+            Fov:Toggle({ Name = "Target line", Flag = "legit_snapline", Tooltip = "A line from the crosshair to the aimed body part" }):Colorpicker({ Name = "Line", Flag = "legit_snapline_color", Default = Color3.fromRGB(255, 80, 80), Alpha = 0 })
+        elseif sub == "Silent Aim" then
+            local SilBox = Page:Section({ Name = "Silent Aim", Column = 1 })
+            SilBox:Toggle({ Name = "Enabled (risky)", Flag = "legit_silent", Callback = Silent.requireHook, Tooltip = "Redirects your own bullets (client bullet and the newbullets packet) at the target without moving the camera or weapon. Risk: the server sees shots that do not match your view direction" })
+            SilBox:Slider({ Name = "Hit chance", Flag = "legit_silent_chance", Min = 1, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Chance that a shot is redirected" })
+            SilBox:Toggle({ Name = "Team check", Flag = "legit_silent_team", Default = true, Tooltip = "Only enemies are targeted" })
+            SilBox:Toggle({ Name = "Visible check", Flag = "legit_silent_visible", Default = true, Tooltip = "Only redirects to points with a clear line from the barrel, or walls the weapon can shoot through when wallbang is on" })
+            SilBox:Dropdown({ Name = "Hitbox priority", Flag = "legit_silent_priority", Items = { "Closest", "Head", "Torso" }, Default = "Closest", Tooltip = "Closest picks the part nearest the crosshair; Head/Torso prefer that part when it qualifies" })
+            SilBox:Dropdown({ Name = "Hitboxes", Flag = "legit_silent_parts", Items = { "Head", "Torso", "Arms", "Legs" }, Multi = true, Default = { "Head", "Torso" } })
+            SilBox:Slider({ Name = "Max distance", Flag = "legit_silent_dist", Min = 50, Max = 1500, Default = 600, Decimals = 1, Suffix = " studs" })
 
-    local Trig = Subs["Trigger & Recoil"]
-    local TriggerBox = Trig:Section({ Name = "Trigger bot", Column = 1, Icon = "zap" })
-    TriggerBox:Toggle({ Name = "Enabled", Flag = "trig_on", Tooltip = "Fires when the crosshair is on an enemy hitbox" }):Keybind({ Name = "Trigger key", Flag = "trig_key", Default = "None", Mode = "Always" })
-    TriggerBox:Toggle({ Name = "Visible only", Flag = "trig_visible", Default = true })
-    TriggerBox:Toggle({ Name = "Only while aiming down sights", Flag = "trig_ads" })
-    TriggerBox:Dropdown({ Name = "Hitboxes", Flag = "trig_parts", Items = { "Head", "Torso", "Arms", "Legs" }, Multi = true, Default = { "Head", "Torso" } })
-    TriggerBox:Slider({ Name = "Hitbox size", Flag = "trig_scale", Min = 0.4, Max = 1.6, Default = 1, Decimals = 0.01, Suffix = "x" })
-    local Timing = Trig:Section({ Name = "Timing", Column = 2, Icon = "clock" })
-    Timing:Slider({ Name = "Max distance", Flag = "trig_dist", Min = 50, Max = 1500, Default = 400, Decimals = 1, Suffix = " studs" })
-    Timing:Slider({ Name = "Delay", Flag = "trig_delay", Min = 0, Max = 300, Default = 40, Decimals = 1, Suffix = " ms", Tooltip = "How long the crosshair must stay on the target before firing" })
-    Timing:Slider({ Name = "Hold", Flag = "trig_hold", Min = 20, Max = 500, Default = 70, Decimals = 1, Suffix = " ms", Tooltip = "How long the button stays down; longer holds fire more shots on automatics" })
-    Timing:Slider({ Name = "Cooldown", Flag = "trig_cool", Min = 0, Max = 500, Default = 90, Decimals = 1, Suffix = " ms" })
+            local SilAcc = Page:Section({ Name = "Accuracy", Column = 2 })
+            local SilMulti = SilAcc:Toggle({ Name = "Multipoint", Flag = "legit_silent_multi", Tooltip = "Tests several points per hitbox and redirects to the best visible one nearest the crosshair" }):Settings("Multipoint", 230)
+            SilMulti:Slider({ Name = "Multipoint scale", Flag = "legit_silent_multi_scale", Min = 10, Max = 100, Default = 60, Decimals = 1, Suffix = "%", Tooltip = "How far from the hitbox centre the extra points sit" })
+            SilMulti:Slider({ Name = "Max points", Flag = "legit_silent_multi_max", Min = 1, Max = 9, Default = 5, Decimals = 1, Tooltip = "Points tested per body part (head up to 7, torso up to 9, limbs up to 3)" })
+            SilMulti:Toggle({ Name = "Show points", Flag = "legit_silent_multi_show", Tooltip = "Small dots on the points tested for your last redirected shot" })
+            pickColor(SilMulti, "Chosen point", "legit_silent_multi_color", Color3.fromRGB(120, 255, 170))
+            local SilWall = SilAcc:Toggle({ Name = "Wallbang", Flag = "legit_silent_wallbang", Tooltip = "Also redirects to players behind walls that the equipped weapon can shoot through" }):Settings("Wallbang", 230)
+            SilWall:Slider({ Name = "Penetration safety", Flag = "legit_silent_pen_safety", Min = 50, Max = 100, Default = 90, Decimals = 1, Suffix = "%", Tooltip = "Share of the weapon's penetration depth the walls may use" })
+            SilAcc:Toggle({ Name = "Bullet prediction", Flag = "legit_silent_pred", Tooltip = "Leads the target and compensates drop from bullet speed and the target's tracked velocity; off aims straight at the point" })
 
-    local RcsBox = Trig:Section({ Name = "Recoil control", Column = 3, Icon = "target" })
-    RcsBox:Toggle({ Name = "Enabled", Flag = "rcs_on", Tooltip = "Cancels the recoil of each shot by tracking where the barrel points relative to your view" }):Keybind({ Name = "Recoil key", Flag = "rcs_key", Default = "None", Mode = "Always" })
-    RcsBox:Toggle({ Name = "Use barrel direction", Flag = "rcs_barrel", Default = true, Tooltip = "Compensates the barrel's own recoil, shake and sway; off falls back to the camera recoil springs only" })
-    RcsBox:Slider({ Name = "Vertical control", Flag = "rcs_v", Min = 0, Max = 100, Default = 70, Decimals = 1, Suffix = "%" })
-    RcsBox:Slider({ Name = "Horizontal control", Flag = "rcs_h", Min = 0, Max = 100, Default = 40, Decimals = 1, Suffix = "%" })
-    RcsBox:Toggle({ Name = "Hipfire too", Flag = "rcs_hip", Default = true, Tooltip = "Off: only controls recoil while aiming down sights" })
-    RcsBox:Slider({ Name = "Variation", Flag = "rcs_human", Min = 0, Max = 40, Default = 10, Decimals = 1, Suffix = "%", Tooltip = "Varies the strength over time so the spray does not look machine perfect" })
+            local SilFov = Page:Section({ Name = "FOV", Column = 2 })
+            SilFov:Slider({ Name = "Radius", Flag = "legit_silent_fov", Min = 5, Max = 600, Default = 90, Decimals = 1, Suffix = " px", Tooltip = "Radius around the silent FOV centre (screen centre, or the barrel when attached) where a target can be redirected to" })
+            local SilCircle = SilFov:Toggle({ Name = "Draw FOV circle", Flag = "legit_silent_fov_draw", Default = true }):Colorpicker({ Name = "Circle", Flag = "legit_silent_fov_color", Default = Color3.fromRGB(255, 200, 80), Alpha = 0 }):Settings("FOV circle", 200)
+            SilCircle:Slider({ Name = "Thickness", Flag = "legit_silent_fov_thick", Min = 1, Max = 4, Default = 1, Decimals = 0.1, Suffix = " px" })
+            SilFov:Toggle({ Name = "Filled", Flag = "legit_silent_fov_fill" }):Colorpicker({ Name = "Fill", Flag = "legit_silent_fov_fill_color", Default = Color3.fromRGB(255, 200, 80), Alpha = 0.92 })
+            SilFov:Toggle({ Name = "Locked colour", Flag = "legit_silent_fov_lock", Default = true, Tooltip = "The circle changes colour briefly after a redirected shot" }):Colorpicker({ Name = "Locked", Flag = "legit_silent_fov_lock_color", Default = Color3.fromRGB(255, 80, 80), Alpha = 0 })
+            local SilDynamic = SilFov:Toggle({ Name = "Dynamic radius", Flag = "legit_silent_fov_dynamic", Tooltip = "The radius grows while scoped: Silent FOV x (unscoped FOV / current FOV) ^ scale, up to 4x or half the screen height" }):Settings("Dynamic radius", 230)
+            SilDynamic:Slider({ Name = "Zoom FOV scale", Flag = "legit_silent_fov_zoom", Min = 0, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Exponent on the zoom ratio; 1 keeps the angular coverage, 0 ignores zoom" })
+            SilDynamic:Slider({ Name = "Blend speed", Flag = "legit_silent_fov_speed", Min = 2, Max = 30, Default = 10, Decimals = 0.1 })
+            local SilBarrel = SilFov:Toggle({ Name = "Attach to barrel", Flag = "legit_silent_fov_barrel", Tooltip = "Centres the circle and the silent target search on the weapon barrel instead of the screen centre" }):Settings("Attach to barrel", 230)
+            SilBarrel:Dropdown({ Name = "Attach point", Flag = "legit_silent_fov_attach", Items = { "Aim hit", "Muzzle" }, Default = "Aim hit", Tooltip = "Aim hit is where the barrel is pointing (distance from Aimbot > FOV > Attach to barrel); Muzzle is the barrel tip" })
+        elseif sub == "Trigger & Recoil" then
+            local TriggerBox = Page:Section({ Name = "Triggerbot", Column = 1 })
+            TriggerBox:Toggle({ Name = "Enabled", Flag = "trig_on", Tooltip = "Fires when the crosshair is on an enemy hitbox" }):Keybind({ Name = "Trigger key", Flag = "trig_key", Default = "None", Mode = "Always" })
+            TriggerBox:Toggle({ Name = "Visible only", Flag = "trig_visible", Default = true })
+            TriggerBox:Toggle({ Name = "Only while aiming", Flag = "trig_ads" })
+            TriggerBox:Dropdown({ Name = "Hitboxes", Flag = "trig_parts", Items = { "Head", "Torso", "Arms", "Legs" }, Multi = true, Default = { "Head", "Torso" } })
+            TriggerBox:Slider({ Name = "Hitbox size", Flag = "trig_scale", Min = 0.4, Max = 1.6, Default = 1, Decimals = 0.01, Suffix = "x" })
+            TriggerBox:Slider({ Name = "Max distance", Flag = "trig_dist", Min = 50, Max = 1500, Default = 400, Decimals = 1, Suffix = " studs" })
+            TriggerBox:Slider({ Name = "Delay", Flag = "trig_delay", Min = 0, Max = 300, Default = 40, Decimals = 1, Suffix = " ms", Tooltip = "How long the crosshair must stay on the target before firing" })
+            TriggerBox:Slider({ Name = "Hold", Flag = "trig_hold", Min = 20, Max = 500, Default = 70, Decimals = 1, Suffix = " ms", Tooltip = "How long the button stays down; longer holds fire more shots on automatics" })
+            TriggerBox:Slider({ Name = "Cooldown", Flag = "trig_cool", Min = 0, Max = 500, Default = 90, Decimals = 1, Suffix = " ms" })
+
+            local RcsBox = Page:Section({ Name = "Recoil Control", Column = 2 })
+            RcsBox:Toggle({ Name = "Enabled", Flag = "rcs_on", Tooltip = "Cancels the recoil of each shot by tracking where the barrel points relative to your view" }):Keybind({ Name = "Recoil key", Flag = "rcs_key", Default = "None", Mode = "Always" })
+            RcsBox:Toggle({ Name = "Use barrel direction", Flag = "rcs_barrel", Default = true, Tooltip = "Compensates the barrel's own recoil, shake and sway; off falls back to the camera recoil springs only" })
+            RcsBox:Slider({ Name = "Vertical control", Flag = "rcs_v", Min = 0, Max = 100, Default = 70, Decimals = 1, Suffix = "%" })
+            RcsBox:Slider({ Name = "Horizontal control", Flag = "rcs_h", Min = 0, Max = 100, Default = 40, Decimals = 1, Suffix = "%" })
+            RcsBox:Toggle({ Name = "Hipfire too", Flag = "rcs_hip", Default = true, Tooltip = "Off: only controls recoil while aiming down sights" })
+            RcsBox:Slider({ Name = "Variation", Flag = "rcs_human", Min = 0, Max = 40, Default = 10, Decimals = 1, Suffix = "%", Tooltip = "Varies the strength over time so the spray does not look machine perfect" })
+        else
+            local Vis = Page:Section({ Name = "Visibility", Column = 1 })
+            Vis:Toggle({ Name = "Ignore glass", Flag = "vis_ignore_glass", Default = true, Tooltip = "Bullets pass through glass, so visibility checks, aimbot, triggerbot and grenade prediction see through it" })
+            Vis:Slider({ Name = "Rays per player", Flag = "vis_rays", Min = 1, Max = 6, Default = 3, Decimals = 1, Tooltip = "Body parts traced for ESP visible/hidden colours; stops at the first clear one" })
+            Vis:Slider({ Name = "Check interval", Flag = "vis_interval", Min = 20, Max = 400, Default = 100, Decimals = 1, Suffix = " ms", Tooltip = "How long an ESP visibility result is reused" })
+            Vis:Label({ Name = "Shared by the aimbot, triggerbot, ESP and grenade prediction", Muted = true })
+
+            local Info = Page:Section({ Name = "Status", Column = 2 })
+            Status.core = Info:Label({ Name = "Core: " .. tostring(Game.summary) })
+            Status.weapon = Info:Label({ Name = "Weapon: none" })
+            Status.target = Info:Label({ Name = "Target: none" })
+            Status.recoil = Info:Label({ Name = "Recoil: 0.0 / 0.0" })
+            Info:Button({ Name = "Reload core", Callback = function()
+                Game.scanAt, Game.scanGap = nil, nil
+                Game.load()
+                Game.hookNetwork()
+                Game.checkNetwork()
+                Feedback.hook()
+                Nades.hook()
+                Silent.requireHook(flag("legit_silent", false))
+                Status.core:SetText("Core: " .. tostring(Game.summary))
+                pcall(function() UI.notify("Core " .. tostring(Game.summary), 4) end)
+            end })
+
+            do
+                local Calib = Page:Section({ Name = "Calibrate", Column = 1 })
+                Calib:Label({ Name = "Click a short target course and Aster tunes aim assist to how you move. Only runs while you are not deployed", Muted = true })
+                Calib:Button({ Name = "Quick course", Tooltip = "15 targets, about 40 s", Callback = function() Util.guard("calib", Legit.Calib.start, "quick") end })
+                Calib:Button({ Name = "Full course", Tooltip = "25 targets, about a minute; steadier numbers", Callback = function() Util.guard("calib", Legit.Calib.start, "full") end })
+                Calib:Slider({ Name = "Reaction share", Flag = "legit_calib_share", Min = 0, Max = 100, Default = 60, Decimals = 1, Suffix = "%", Tooltip = "Share of your measured reaction time used as Reaction delay. Aster's delay starts when it locks, usually after you have already seen the enemy, so the full value feels late" })
+                Legit.Calib.label = Calib:Label({ Name = "Last course: not run yet" })
+                Calib:Button({ Name = "Undo last apply", Tooltip = "Puts back every setting the last Apply changed", Callback = function() Util.guard("calib-undo", Legit.Calib.revert) end })
+                -- the raw measurements of the last applied course: saved with the config, never shown
+                Calib:Input({ Name = "Calibration profile", Flag = "legit_calib_profile", Placeholder = "", Callback = function() Util.guard("calib-profile", Legit.Calib.onProfile) end })
+                pcall(function() Elements.legit_calib_profile:SetVisible(false) end)
+                Legit.Calib.refresh()
+            end
+        end
+    end)
 end
 
 do
-    local Sub = Pages.Weapons:SubTabs({ { "Weapons", "crosshair" } }).Weapons
+    Pages.Combat.Ragebot:Section({ Name = "Ragebot", Column = 1 }):Label({ Name = "Coming soon", Muted = true })
+end
+
+do
+    local Sub = Pages.Combat.Weapons
     local note = "Applies to every firearm; weapons built before Aster loaded change after a respawn"
 
-    local Recoil = Sub:Section({ Name = "Recoil", Column = 1, Icon = "target" })
-    Recoil:Toggle({ Name = "Enabled", Flag = "wmod_recoil", Tooltip = "Scales each shot's recoil kick. Stacks with Combat > Recoil control, which then only cancels what is left of the camera recoil. A perfectly flat spray is easy to spot" })
-    Recoil:Slider({ Name = "Overall", Flag = "wmod_recoil_all", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%" })
-    Recoil:Slider({ Name = "Camera", Flag = "wmod_recoil_cam", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How far the view kicks" })
-    Recoil:Slider({ Name = "Rotation", Flag = "wmod_recoil_rot", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How far the gun tilts; this moves where bullets go" })
-    Recoil:Slider({ Name = "Displacement", Flag = "wmod_recoil_disp", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How far the gun is pushed back and up" })
+    local Recoil = Sub:Section({ Name = "Recoil", Column = 1 })
+    Recoil:Toggle({ Name = "Enabled", Flag = "wmod_recoil", Tooltip = "Scales each shot's recoil kick. Stacks with Legitbot > Recoil control, which then only cancels what is left of the camera recoil. A perfectly flat spray is easy to spot" })
+    Recoil:Depends({ { "wmod_recoil", true } }, function(box)
+        box:Slider({ Name = "Overall", Flag = "wmod_recoil_all", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%" })
+        box:Slider({ Name = "Camera", Flag = "wmod_recoil_cam", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How far the view kicks" })
+        box:Slider({ Name = "Rotation", Flag = "wmod_recoil_rot", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How far the gun tilts; this moves where bullets go" })
+        box:Slider({ Name = "Displacement", Flag = "wmod_recoil_disp", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How far the gun is pushed back and up" })
+    end)
 
-    local Beh = Sub:Section({ Name = "Behaviors", Column = 1, Icon = "zap" })
+    local Beh = Sub:Section({ Name = "Handling", Column = 1 })
     Beh:Toggle({ Name = "Enabled", Flag = "wmod_beh", Tooltip = note })
-    Beh:Slider({ Name = "Spread amount", Flag = "wmod_spread", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Hipfire bloom and the pellet cone. Shotguns near 0% fire like slugs, which spectators can notice" })
-    Beh:Slider({ Name = "Equip speed", Flag = "wmod_equip", Min = 100, Max = 200, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Faster draw and holster. The server sees when you equip and may time it against your first shot" })
-    Beh:Slider({ Name = "Aim speed", Flag = "wmod_aim", Min = 100, Max = 300, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Faster aim in and out, for every sight" })
-    Beh:Toggle({ Name = "No ADS restrictions", Flag = "wmod_noadsrestrict", Tooltip = "Aim weapons that normally need you crouched, prone or braced from any stance" })
+    Beh:Depends({ { "wmod_beh", true } }, function(box)
+        box:Slider({ Name = "Spread amount", Flag = "wmod_spread", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Hipfire bloom and the pellet cone. Shotguns near 0% fire like slugs, which spectators can notice" })
+        box:Slider({ Name = "Equip speed", Flag = "wmod_equip", Min = 100, Max = 200, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Faster draw and holster. The server sees when you equip and may time it against your first shot" })
+        box:Slider({ Name = "Aim speed", Flag = "wmod_aim", Min = 100, Max = 300, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Faster aim in and out, for every sight" })
+        box:Toggle({ Name = "No ADS restrictions", Flag = "wmod_noadsrestrict", Tooltip = "Aim weapons that normally need you crouched, prone or braced from any stance" })
+    end)
 
-    local Move = Sub:Section({ Name = "Movement", Column = 2, Icon = "refresh-cw" })
+    local Move = Sub:Section({ Name = "Sway", Column = 2 })
     Move:Toggle({ Name = "Disable walk sway", Flag = "wmod_nowalksway", Tooltip = "The gun stops bobbing while you walk" })
     Move:Toggle({ Name = "Disable gun sway", Flag = "wmod_nogunsway", Tooltip = "The gun stops drifting while you stand still" })
     Move:Toggle({ Name = "Disable gun swing", Flag = "wmod_noswing", Tooltip = "The gun stops lagging behind when you turn" })
@@ -15322,33 +16149,60 @@ do
         Cws:Toggle({ Name = "Fade when aiming", Flag = "wmod_cws_aimfade", Default = true })
     end)
 
-    local Extra = Sub:Section({ Name = "Bullets & extras", Column = 3, Icon = "zap" })
+    local Extra = Sub:Section({ Name = "Other", Column = 2 })
     Extra:Toggle({ Name = "No muzzle flash", Flag = "wmod_noflash", Tooltip = "Removes your own muzzle flash and light" })
     Extra:Slider({ Name = "Crosshair bloom", Flag = "wmod_crossbloom", Min = 0, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "How much the game's crosshair opens while firing; display only" })
     Extra:Toggle({ Name = "No unscope on bolt", Flag = "wmod_straightpull", Tooltip = "Bolt and pump weapons stay aimed while cycling" })
+    do
+        local AutoSemi = Extra:Toggle({ Name = "Auto semi", Flag = "wmod_autosemi", Tooltip = "Holding fire on a semi-auto weapon keeps firing at the weapon's own semi rate, through the game's normal shot path; fire mode and weapon data are untouched. The safer alternative to Force full auto. On pistols a cap of 60-80% looks human" }):Settings("Auto semi", 230)
+        AutoSemi:Slider({ Name = "Rate cap", Flag = "wmod_autosemi_cap", Min = 25, Max = 100, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "% of the weapon's max semi rate. Many pistols allow 10+ shots a second; 60-80% is a believable click speed" })
+        AutoSemi:Slider({ Name = "Jitter", Flag = "wmod_autosemi_jitter", Min = 0, Max = 30, Default = 10, Decimals = 1, Suffix = "%", Tooltip = "Random extra delay between shots, so the spacing is not machine regular. Never shortens the interval" })
+        AutoSemi:Toggle({ Name = "Semi-only weapons", Flag = "wmod_autosemi_only", Default = true, Tooltip = "Only weapons that have no auto mode in their original data. Off: selective-fire rifles left on semi get it too" })
+        AutoSemi:Toggle({ Name = "Burst weapons", Flag = "wmod_autosemi_burst", Tooltip = "Also repeats bursts on burst modes, at the game's own burst spacing" })
+        AutoSemi:Toggle({ Name = "With triggerbot", Flag = "wmod_autosemi_trig", Tooltip = "Off: a triggerbot shot stays one shot. On: the trigger's hold fires semi weapons repeatedly; raise Trigger > Hold for that" })
+    end
     local Risky = Extra:Toggle({ Name = "Risky mods", Flag = "wmod_risky", Tooltip = "The server knows these weapons' real fire rate and reload time and can compare your shots and reloads against them. Test on an alt account" }):Settings("Risky mods", 230)
     Risky:Slider({ Name = "Fire rate", Flag = "wmod_firerate", Min = 100, Max = 115, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Capped at 115%. Every shot carries a server timestamp, so a higher rate is the most likely thing to be checked" })
     Risky:Slider({ Name = "Reload speed", Flag = "wmod_reload", Min = 100, Max = 130, Default = 100, Decimals = 1, Suffix = "%", Tooltip = "Capped at 130%. Speeds up the reload animation only; the server still tracks your ammo and when the reload is sent" })
     Risky:Toggle({ Name = "Force full auto", Flag = "wmod_auto", Tooltip = "Adds an auto fire mode to weapons without one; switch to it with the fire mode key. The server sees your fire mode and shot spacing, so full auto on a semi-only weapon is visible to it. Each shot still uses the weapon's own fire rate" })
 
-    local Info = Sub:Section({ Name = "Status", Column = 3, Icon = "info" })
+    local Info = Sub:Section({ Name = "Status", Column = 2 })
     Game.wmods.label = Info:Label({ Name = "Weapon: none" })
-    Info:Label({ Name = "Changes apply live, except the fire-rate cap set by the firing animation, which updates on the next spawn" })
+    Info:Label({ Name = "Changes apply live, except the fire-rate cap set by the firing animation, which updates on the next spawn", Muted = true })
 end
 
--- built after Combat: the window opens on the first page created
-local ESPSubs = Pages.ESP:SubTabs({ { "Enemies", "swords" }, { "Teammates", "shield" }, { "Items & grenades", "package" }, { "Viewmodel", "user" } })
-
 do
-    Pages.Rage:Section({ Name = "Rage", Column = 1, Icon = "swords" }):Label({ Name = "Coming soon" })
-    local MiscSubs = Pages.Misc:SubTabs({ { "General", "shapes" }, { "Skin changer", "palette" } })
-    local General = MiscSubs.General
-    local Camera = General:Section({ Name = "Camera", Column = 1, Icon = "camera" })
-    Camera:Toggle({ Name = "Remove camera bob", Flag = "cam_nobob", Tooltip = "Removes the walking head bob from the view and the viewmodel; aim and recoil are unchanged" })
-    Camera:Toggle({ Name = "Remove scope sway", Flag = "cam_noscopesway", Tooltip = "Removes the sniper breathing sway from the view" })
-    Camera:Toggle({ Name = "Remove screen shake", Flag = "cam_noshake", Tooltip = "Removes the suppression and hit flinch shake" })
-    Camera:Toggle({ Name = "Remove acceleration tilt", Flag = "cam_notilt", Tooltip = "Removes the view tilt when you start, stop or turn while moving" })
-    Camera:Toggle({ Name = "Remove scope overlay", Flag = "cam_noscope", Tooltip = "Hides the black scope frame of sniper scopes. Also keeps the camera out of the game's direct look mode while scoped" })
+    -- MOVEMENT.md
+    local Move = Pages.Player.Movement
+    local Mv = Move:Section({ Name = "Movement", Column = 1 })
+    Mv:Toggle({ Name = "Infinite stamina", Flag = "misc_move_stamina", Tooltip = "Slides, dives and jump-slides cost no stamina and the bar stays full. Only matters with Toggle Stamina Movement on in the game's settings; turn that on to get its shorter slide cooldown and bigger stand-slide boost with no limit" })
+    local Leap = Mv:Toggle({ Name = "Leapslide", Flag = "misc_move_leap", Tooltip = "While sprinting, the key drops your stance, dives, then slides on landing. If the key is the one the game uses for crouch or slide, it does only Leapslide while you sprint and the game's crouch otherwise" })
+        :Keybind({ Name = "Leapslide key", Flag = "misc_move_leap_key", Default = "C", Mode = "Hold" })
+        :Settings("Leapslide", 230)
+    Leap:Toggle({ Name = "Lower stance first", Flag = "misc_move_leap_lower", Default = true, Tooltip = "Crouches before the dive. Off: dives straight from the sprint" })
+    Leap:Slider({ Name = "Stance to dive", Flag = "misc_move_leap_gap1", Min = 0, Max = 300, Default = 50, Decimals = 1, Suffix = " ms" })
+    Leap:Slider({ Name = "Dive to slide", Flag = "misc_move_leap_gap2", Min = 0, Max = 600, Default = 0, Decimals = 1, Suffix = " ms", Tooltip = "Extra wait after the dive. The slide always waits for landing, because the game will not slide in mid-air" })
+    Leap:Slider({ Name = "Step window", Flag = "misc_move_leap_window", Min = 100, Max = 1500, Default = 800, Decimals = 1, Suffix = " ms", Tooltip = "How long a step may wait (dive cooldown, landing) before the sequence gives up" })
+    Leap:Toggle({ Name = "Force slide", Flag = "misc_move_leap_force", Default = true, Tooltip = "By landing, your speed is usually below what the game needs to start a slide; this starts it anyway" })
+    Leap:Toggle({ Name = "Quick recover", Flag = "misc_move_leap_recover", Default = true, Tooltip = "After a leapslide, one press of sprint while holding forward stands you up at once and keeps you sprinting until you let go of forward" })
+    Leap:Toggle({ Name = "Repeat while held", Flag = "misc_move_leap_repeat", Tooltip = "Runs again whenever you are sprinting and the cooldown allows it" })
+    Leap:Slider({ Name = "Repeat delay", Flag = "misc_move_leap_rest", Min = 0, Max = 1000, Default = 0, Decimals = 1, Suffix = " ms" })
+    Mv:Toggle({ Name = "Slide tuning", Flag = "misc_move_slide_on", Tooltip = "Changes the game's own slide numbers. The game caps slide speed at 70 studs/s" })
+    Mv:Depends({ { "misc_move_slide_on", true } }, function(box)
+        box:Slider({ Name = "Slide speed", Flag = "misc_move_slide_speed", Min = 1, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Initial slide speed. The game's fastest mode uses about 1.09x; higher is more likely to be pulled back by the server" })
+        box:Slider({ Name = "Slide friction", Flag = "misc_move_slide_friction", Min = 0.25, Max = 1.5, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Lower slides longer, higher stops sooner" })
+    end)
+
+    local Cd = Move:Section({ Name = "Cooldowns", Column = 2 })
+    Cd:Toggle({ Name = "Reduce cooldowns", Flag = "misc_move_cd_on", Tooltip = "Shortens the lockouts between slides, dives and jumps (and the vault limit) so movement can be chained" })
+    Cd:Depends({ { "misc_move_cd_on", true } }, function(box)
+        box:Slider({ Name = "Cooldown reduction", Flag = "misc_move_cd", Min = 0, Max = 100, Default = 50, Decimals = 1, Suffix = "%", Tooltip = "100% removes the cooldown entirely (vault included) unless Stay within game limits is on. Above about 65% the chain is faster than anything the game ships" })
+        box:Dropdown({ Name = "Cooldowns", Flag = "misc_move_cd_kinds", Items = { "Slide", "Dive", "Jump", "Vault" }, Multi = true, Default = { "Slide", "Dive", "Jump", "Vault" } })
+        box:Toggle({ Name = "Stay within game limits", Flag = "misc_move_cd_safe", Tooltip = "Never goes below the shortest cooldown the game itself uses in any movement mode (adrenaline) and leaves vault alone. Off is riskier: dives under 1.4 s apart or slides under ~0.5 s apart cannot happen in the real game, and the replay the server can request from you records them for review" })
+    end)
+
+    local Cam = Pages.Player.Camera
+    local Camera = Cam:Section({ Name = "View", Column = 1 })
     local Tp = Camera:Toggle({ Name = "Third person", Flag = "cam_tp", Tooltip = "Pulls the view back behind your character. Aim, visibility and the server's camera position still use your first-person eye" })
         :Keybind({ Name = "Third person key", Flag = "cam_tp_key", Default = "None", Mode = "Toggle", Sync = true })
         :Settings("Third person", 230)
@@ -15361,7 +16215,9 @@ do
     Tp:Toggle({ Name = "Show body", Flag = "cam_tp_body", Default = true, Tooltip = "Builds a local copy of your character with your loadout weapon. Only you see it" })
     Tp:Toggle({ Name = "Hide viewmodel", Flag = "cam_tp_hidevm", Default = true })
     local FovSet = Camera:Toggle({ Name = "Field of view", Flag = "world_fov", Tooltip = "Sets the game camera's base FOV; aiming zoom stays relative to it" }):Settings("Field of view", 230)
-    FovSet:Slider({ Name = "FOV", Flag = "world_fov_v", Min = 60, Max = 120, Default = 90, Decimals = 1, Suffix = " deg" })
+    Camera:Depends({ { "world_fov", true } }, function(box)
+        box:Slider({ Name = "FOV", Flag = "world_fov_v", Min = 60, Max = 120, Default = 90, Decimals = 1, Suffix = " deg" })
+    end)
     FovSet:Toggle({ Name = "Dynamic scope FOV", Flag = "world_fov_dyn", Tooltip = "Blends smoothly from the FOV above to the scoped FOV below while you aim" })
     FovSet:Slider({ Name = "Scoped FOV", Flag = "world_fov_ads", Min = 20, Max = 120, Default = 60, Decimals = 1, Suffix = " deg" })
     FovSet:Slider({ Name = "Blend speed", Flag = "world_fov_speed", Min = 2, Max = 30, Default = 10, Decimals = 0.1 })
@@ -15370,186 +16226,120 @@ do
     StretchSet:Slider({ Name = "Stretch X", Flag = "world_stretch_x", Min = 0.3, Max = 1.27, Default = 0.75, Decimals = 0.01, Suffix = "x", Tooltip = "Below 1 gives the classic 4:3 stretched look" })
     StretchSet:Slider({ Name = "Stretch Y", Flag = "world_stretch_y", Min = 0.3, Max = 1.2, Default = 1, Decimals = 0.01, Suffix = "x" })
 
-    local Kn = General:Section({ Name = "Knife unlock", Column = 2, Icon = "swords" })
-    Kn:Toggle({ Name = "Use selected knife", Flag = "misc_knife_on", Tooltip = "Spawns you with the knife and skin below. Client side only: the server still has your real knife, no loadout packet is sent", Callback = function() Skins.syncWeapons() end })
-    Kn:Dropdown({ Name = "Knife", Flag = "misc_knife", Items = Knife.items(), Default = "Default", Tooltip = "Every melee weapon in the game's content; Default keeps your equipped knife", Callback = function() Skins.syncWeapons() end })
-    Kn:Dropdown({ Name = "Knife skin", Flag = "misc_knife_skin", Items = Knife.skinItems(), Default = "Default", Tooltip = "Default keeps your knife's own skin, None strips it" })
-    Kn:Toggle({ Name = "Unlock all knives", Flag = "misc_knife_unlock", Tooltip = "The loadout menu treats every knife as owned. Equipping an unowned knife there stays local: the packet that would tell the server is dropped", Callback = function() Skins.syncWeapons() end })
-    Kn:Button({ Name = "Refresh knife list", Callback = function()
-        Knife.synced = false
-        Knife.syncUI()
-    end })
-    Kn:Label({ Name = "Applies on your next spawn" })
+    local Rm = Cam:Section({ Name = "Removals", Column = 2 })
+    Rm:Toggle({ Name = "Camera bob", Flag = "cam_nobob", Tooltip = "Removes the walking head bob from the view and the viewmodel; aim and recoil are unchanged" })
+    Rm:Toggle({ Name = "Scope sway", Flag = "cam_noscopesway", Tooltip = "Removes the sniper breathing sway from the view" })
+    Rm:Toggle({ Name = "Screen shake", Flag = "cam_noshake", Tooltip = "Removes the suppression and hit flinch shake" })
+    Rm:Toggle({ Name = "Acceleration tilt", Flag = "cam_notilt", Tooltip = "Removes the view tilt when you start, stop or turn while moving" })
+    Rm:Toggle({ Name = "Scope overlay", Flag = "cam_noscope", Tooltip = "Hides the black scope frame of sniper scopes. Also keeps the camera out of the game's direct look mode while scoped" })
+end
 
-    local Wt = General:Section({ Name = "Script watcher", Column = 3, Icon = "scan" })
-    Wt:Toggle({ Name = "Script watcher", Flag = "misc_watch", Tooltip = "Logs client scripts, modules and weapon/attachment database entries the game adds after you turn this on. Read only: nothing found is run, changed or removed", Callback = function(value) Watch.set(value) end })
+do
+    Pages.Misc.Skins:Build(function(sub, Page)
+        if sub == "Weapon Skins" then
+            local Pick = Page:Section({ Name = "Weapon", Column = 1, Icon = "swords" })
+            Skins.scan()
+            local classItems = { "All", "Skinned" }
+            for _, class in ipairs(Skins.classes) do classItems[#classItems + 1] = class end
+            Pick:Toggle({ Name = "Enabled", Flag = "skin_on", Default = true, Tooltip = "Builds your own first-person weapons with the skins set here. Client side only: nothing is sent, other players see your real skins" })
+            Pick:Dropdown({ Name = "Class", Flag = "skin_class", Items = classItems, Default = "All", Callback = function() Skins.syncWeapons() end })
+            Pick:Input({ Name = "Search weapon", Flag = "skin_search", Placeholder = "name filter", Callback = function() Skins.syncWeapons() end })
+            local weapons = Skins.weaponItems()
+            Pick:Dropdown({ Name = "Weapon", Flag = "skin_weapon", Items = weapons, Default = weapons[1], Searchable = true, Tooltip = "Weapons you own, plus knives from the Knife subtab", Callback = function(value) Skins.select(value) end })
+            Skins.viewport = Pick:Viewport({ Flag = "skin_view", Height = 210, Clone = false, FOV = 40, AutoRotate = true, Hint = "Drag to rotate, wheel to zoom", EmptyText = Skins.emptyText })
+            if not Skins.viewport then Pick:Label({ Name = "3D weapon preview is not available in this UI" }) end
+            Pick:Dropdown({ Name = "Slot", Flag = "skin_slot", Items = { "Slot 1", "Slot 2" }, Default = "Slot 1", Callback = function(value) Skins.setSlot(value) end })
+            Pick:Button({ Name = "Reset weapon", Callback = function() Skins.resetWeapon() end })
+            Pick:Button({ Name = "Refresh weapons and skins", Callback = function()
+                Skins.synced, Skins.bp = false, nil
+                Skins.refresh()
+            end })
+            Pick:Label({ Name = "Applies on your next spawn; needs First Person Camo on in the game's settings", Muted = true })
+
+            local Edit = Page:Section({ Name = "Customize", Column = 2, Icon = "palette" })
+            Skins.label = Edit:Label({ Name = "Slot 1: no skin" })
+            Edit:Label({ Name = "Texture colour" }):Colorpicker({ Name = "Texture colour", Flag = "skin_tex_color", Default = WHITE, Alpha = 0 })
+            for _, spec in ipairs(Skins.sliders) do
+                local range = Skins.ranges[spec.group][spec.key]
+                if spec.group == "BrickProperties" then
+                    Edit:Label({ Name = "Brick colour" }):Colorpicker({ Name = "Brick colour", Flag = "skin_brick_color", Default = Color3.fromRGB(163, 162, 165) })
+                    Edit:Dropdown({ Name = "Material", Flag = "skin_material", Items = Skins.materials(), Default = "SmoothPlastic", Callback = function(value) Skins.edit("BrickProperties", "Material", value) end })
+                end
+                Edit:Slider({ Name = spec.name, Flag = spec.flag, Min = range[1], Max = range[2], Default = spec.default, Decimals = spec.decimals, Suffix = spec.suffix, Tooltip = spec.tip,
+                    Callback = function(value) Skins.edit(spec.group, spec.key, value) end })
+            end
+            Edit:Button({ Name = "Reset slot settings", Callback = function() Skins.resetSlot() end })
+            Edit:Button({ Name = "Copy to other slot", Callback = function() Skins.copySlot() end })
+            Skins.syncing = true
+            for flagName, group in pairs({ skin_tex_color = "TextureProperties", skin_brick_color = "BrickProperties" }) do
+                local option = Options[flagName]
+                if option then
+                    option:OnChanged(function()
+                        Skins.edit(group, "Color", Skins.toRGB(option.Value))
+                        if group == "TextureProperties" then Skins.edit(group, "Transparency", Util.alpha(flagName, 0)) end
+                    end)
+                end
+            end
+            Skins.syncing = false
+
+            local Presets = Page:Section({ Name = "Presets", Column = 2, Icon = "layers" })
+            Presets:Dropdown({ Name = "Source", Flag = "skin_preset_src", Items = { "Community", "Blueprints", "Saved" }, Default = "Community", Tooltip = "Community: reddit looks. Blueprints: the game's weapon blueprints (skin only, no attachments). Saved: your own", Callback = function() Skins.syncPresets() end })
+            Presets:Dropdown({ Name = "Blueprint weapons", Flag = "skin_preset_weapon", Items = Skins.presetModes, Default = Skins.presetModes[1], Tooltip = "Which weapons' blueprints are listed. Applying a blueprint for another owned weapon switches to that weapon", Callback = function() Skins.syncPresets() end })
+            Presets:Input({ Name = "Search presets", Flag = "skin_preset_search", Placeholder = "preset or weapon name", Callback = function() Skins.syncPresets() end })
+            Presets:Dropdown({ Name = "Preset", Flag = "skin_preset", Items = { "None" }, Default = "None", Searchable = true })
+            Presets:Button({ Name = "Apply preset", Callback = function() Skins.applyPreset() end })
+            Presets:Input({ Name = "Preset name", Flag = "skin_preset_name", Placeholder = "name for this weapon's skin" })
+            Presets:Button({ Name = "Save as preset", Callback = function() Skins.savePreset() end })
+            Presets:Button({ Name = "Delete preset", Callback = function() Skins.deletePreset() end })
+
+            local Cases = Page:Section({ Name = "Cases", Column = 3, Icon = "package" })
+            Skins.gallery = Cases:Gallery({ Flag = "skin_cases", Height = 430, TileSize = 64, Search = true, Placeholder = "Search cases / skins...", Title = "Cases", Items = Skins.galleryItems(),
+                Callback = function(item, _, selected) Skins.setSkin(item.Id, selected) end })
+            if not Skins.gallery then
+                Cases:Label({ Name = "Case gallery is not available in this UI; use the lists below" })
+                Cases:Dropdown({ Name = "Case", Flag = "skin_case", Items = { "None" }, Default = "None", Searchable = true, Callback = function() Skins.syncCaseSkins() end })
+                Cases:Dropdown({ Name = "Skin", Flag = "skin_pick", Items = { "None" }, Default = "None", Searchable = true, Callback = function(value)
+                    if Skins.syncing then return end
+                    local slot = Skins.current()
+                    if value == "None" or value == nil then
+                        if slot then Skins.setSkin(slot.Name, false) end
+                    else
+                        Skins.setSkin(value, true)
+                    end
+                end })
+            end
+            Cases:Label({ Name = "Click a skin to apply it to the slot, click it again to remove it", Muted = true })
+            Skins.refresh()
+            Skins.select(Options.skin_weapon and Options.skin_weapon.Value)
+        else
+            local Kn = Page:Section({ Name = "Knife", Column = 1 })
+            Kn:Toggle({ Name = "Use selected knife", Flag = "misc_knife_on", Tooltip = "Spawns you with the knife and skin below. Client side only: the server still has your real knife, no loadout packet is sent", Callback = function() Skins.syncWeapons() end })
+            Kn:Dropdown({ Name = "Knife", Flag = "misc_knife", Items = Knife.items(), Default = "Default", Tooltip = "Every melee weapon in the game's content; Default keeps your equipped knife", Callback = function() Skins.syncWeapons() end })
+            Kn:Dropdown({ Name = "Knife skin", Flag = "misc_knife_skin", Items = Knife.skinItems(), Default = "Default", Tooltip = "Default keeps your knife's own skin, None strips it" })
+            Kn:Label({ Name = "Applies on your next spawn", Muted = true })
+
+            local Own = Page:Section({ Name = "Ownership", Column = 2 })
+            Own:Toggle({ Name = "Unlock all knives", Flag = "misc_knife_unlock", Tooltip = "The loadout menu treats every knife as owned. Equipping an unowned knife there stays local: the packet that would tell the server is dropped", Callback = function() Skins.syncWeapons() end })
+            Own:Button({ Name = "Refresh knife list", Callback = function()
+                Knife.synced = false
+                Knife.syncUI()
+            end })
+        end
+    end)
+
+    local Tools = Pages.Misc.Tools
+    local Wt = Tools:Section({ Name = "Script Watcher", Column = 1 })
+    Wt:Toggle({ Name = "Enabled", Flag = "misc_watch", Tooltip = "Logs client scripts, modules and weapon/attachment database entries the game adds after you turn this on. Read only: nothing found is run, changed or removed", Callback = function(value) Watch.set(value) end })
     Wt:Toggle({ Name = "Notify", Flag = "misc_watch_notify", Default = true, Tooltip = "Shows a notification for each new item (at most one per second)" })
     Wt:Toggle({ Name = "Print to console", Flag = "misc_watch_print", Tooltip = "Prints every new item with its parent and script hash" })
     Wt:Button({ Name = "Dump loaded modules", Callback = function() Watch.dump() end })
     Watch.label = Wt:Label({ Name = Watch.offText })
     Watch.render()
 
-    -- Misc > General > Movement (MOVEMENT.md)
-    local Mv = General:Section({ Name = "Movement", Column = 1, Icon = "zap" })
-    Mv:Toggle({ Name = "Infinite stamina", Flag = "misc_move_stamina", Tooltip = "Slides, dives and jump-slides cost no stamina and the bar stays full. Only matters with Toggle Stamina Movement on in the game's settings; turn that on to get its shorter slide cooldown and bigger stand-slide boost with no limit" })
-    Mv:Toggle({ Name = "Reduce cooldowns", Flag = "misc_move_cd_on", Tooltip = "Shortens the lockouts between slides, dives and jumps (and the vault limit) so movement can be chained" })
-    Mv:Slider({ Name = "Cooldown reduction", Flag = "misc_move_cd", Min = 0, Max = 100, Default = 50, Decimals = 1, Suffix = "%", Tooltip = "100% removes the cooldown entirely (vault included) unless Stay within game limits is on. Above about 65% the chain is faster than anything the game ships" })
-    Mv:Dropdown({ Name = "Cooldowns", Flag = "misc_move_cd_kinds", Items = { "Slide", "Dive", "Jump", "Vault" }, Multi = true, Default = { "Slide", "Dive", "Jump", "Vault" } })
-    Mv:Toggle({ Name = "Stay within game limits", Flag = "misc_move_cd_safe", Tooltip = "Never goes below the shortest cooldown the game itself uses in any movement mode (adrenaline) and leaves vault alone. Off is riskier: dives under 1.4 s apart or slides under ~0.5 s apart cannot happen in the real game, and the replay the server can request from you records them for review" })
-    Mv:Toggle({ Name = "Slide tuning", Flag = "misc_move_slide_on", Tooltip = "Changes the game's own slide numbers. The game caps slide speed at 70 studs/s" })
-    Mv:Slider({ Name = "Slide speed", Flag = "misc_move_slide_speed", Min = 1, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Initial slide speed. The game's fastest mode uses about 1.09x; higher is more likely to be pulled back by the server" })
-    Mv:Slider({ Name = "Slide friction", Flag = "misc_move_slide_friction", Min = 0.25, Max = 1.5, Default = 1, Decimals = 0.01, Suffix = "x", Tooltip = "Lower slides longer, higher stops sooner" })
-    local Leap = Mv:Toggle({ Name = "Leapslide", Flag = "misc_move_leap", Tooltip = "While sprinting, the key drops your stance, dives, then slides on landing. If the key is the one the game uses for crouch or slide, it does only Leapslide while you sprint and the game's crouch otherwise" })
-        :Keybind({ Name = "Leapslide key", Flag = "misc_move_leap_key", Default = "C", Mode = "Hold" })
-        :Settings("Leapslide", 230)
-    Leap:Toggle({ Name = "Lower stance first", Flag = "misc_move_leap_lower", Default = true, Tooltip = "Crouches before the dive. Off: dives straight from the sprint" })
-    Leap:Slider({ Name = "Stance to dive", Flag = "misc_move_leap_gap1", Min = 0, Max = 300, Default = 50, Decimals = 1, Suffix = " ms" })
-    Leap:Slider({ Name = "Dive to slide", Flag = "misc_move_leap_gap2", Min = 0, Max = 600, Default = 0, Decimals = 1, Suffix = " ms", Tooltip = "Extra wait after the dive. The slide always waits for landing, because the game will not slide in mid-air" })
-    Leap:Slider({ Name = "Step window", Flag = "misc_move_leap_window", Min = 100, Max = 1500, Default = 800, Decimals = 1, Suffix = " ms", Tooltip = "How long a step may wait (dive cooldown, landing) before the sequence gives up" })
-    Leap:Toggle({ Name = "Force slide", Flag = "misc_move_leap_force", Default = true, Tooltip = "By landing, your speed is usually below what the game needs to start a slide; this starts it anyway" })
-    Leap:Toggle({ Name = "Quick recover", Flag = "misc_move_leap_recover", Default = true, Tooltip = "After a leapslide, one press of sprint while holding forward stands you up at once and keeps you sprinting until you let go of forward" })
-    Leap:Toggle({ Name = "Repeat while held", Flag = "misc_move_leap_repeat", Tooltip = "Runs again whenever you are sprinting and the cooldown allows it" })
-    Leap:Slider({ Name = "Repeat delay", Flag = "misc_move_leap_rest", Min = 0, Max = 1000, Default = 0, Decimals = 1, Suffix = " ms" })
-
-    local SkinSub = MiscSubs["Skin changer"]
-    local Pick = SkinSub:Section({ Name = "Weapon", Column = 1, Icon = "swords" })
-    Skins.scan()
-    local classItems = { "All", "Skinned" }
-    for _, class in ipairs(Skins.classes) do classItems[#classItems + 1] = class end
-    Pick:Toggle({ Name = "Enabled", Flag = "skin_on", Default = true, Tooltip = "Builds your own first-person weapons with the skins set here. Client side only: nothing is sent, other players see your real skins" })
-    Pick:Dropdown({ Name = "Class", Flag = "skin_class", Items = classItems, Default = "All", Callback = function() Skins.syncWeapons() end })
-    Pick:Input({ Name = "Search weapon", Flag = "skin_search", Placeholder = "name filter", Callback = function() Skins.syncWeapons() end })
-    local weapons = Skins.weaponItems()
-    Pick:Dropdown({ Name = "Weapon", Flag = "skin_weapon", Items = weapons, Default = weapons[1], Searchable = true, Tooltip = "Weapons you own, plus knives from Knife unlock", Callback = function(value) Skins.select(value) end })
-    Skins.viewport = Pick:Viewport({ Flag = "skin_view", Height = 210, Clone = false, FOV = 40, AutoRotate = true, Hint = "Drag to rotate, wheel to zoom", EmptyText = Skins.emptyText })
-    if not Skins.viewport then Pick:Label({ Name = "3D weapon preview is not available in this UI" }) end
-    Pick:Dropdown({ Name = "Slot", Flag = "skin_slot", Items = { "Slot 1", "Slot 2" }, Default = "Slot 1", Callback = function(value) Skins.setSlot(value) end })
-    Pick:Button({ Name = "Reset weapon", Callback = function() Skins.resetWeapon() end })
-    Pick:Button({ Name = "Refresh weapons and skins", Callback = function()
-        Skins.synced, Skins.bp = false, nil
-        Skins.refresh()
-    end })
-    Pick:Label({ Name = "Applies on your next spawn; needs First Person Camo on in the game's settings" })
-
-    local Edit = SkinSub:Section({ Name = "Customize", Column = 2, Icon = "palette" })
-    Skins.label = Edit:Label({ Name = "Slot 1: no skin" })
-    Edit:Label({ Name = "Texture colour" }):Colorpicker({ Name = "Texture colour", Flag = "skin_tex_color", Default = WHITE, Alpha = 0 })
-    for _, spec in ipairs(Skins.sliders) do
-        local range = Skins.ranges[spec.group][spec.key]
-        if spec.group == "BrickProperties" then
-            Edit:Label({ Name = "Brick colour" }):Colorpicker({ Name = "Brick colour", Flag = "skin_brick_color", Default = Color3.fromRGB(163, 162, 165) })
-            Edit:Dropdown({ Name = "Material", Flag = "skin_material", Items = Skins.materials(), Default = "SmoothPlastic", Callback = function(value) Skins.edit("BrickProperties", "Material", value) end })
-        end
-        Edit:Slider({ Name = spec.name, Flag = spec.flag, Min = range[1], Max = range[2], Default = spec.default, Decimals = spec.decimals, Suffix = spec.suffix, Tooltip = spec.tip,
-            Callback = function(value) Skins.edit(spec.group, spec.key, value) end })
-    end
-    Edit:Button({ Name = "Reset slot settings", Callback = function() Skins.resetSlot() end })
-    Edit:Button({ Name = "Copy to other slot", Callback = function() Skins.copySlot() end })
-    Skins.syncing = true
-    for flagName, group in pairs({ skin_tex_color = "TextureProperties", skin_brick_color = "BrickProperties" }) do
-        local option = Options[flagName]
-        if option then
-            option:OnChanged(function()
-                Skins.edit(group, "Color", Skins.toRGB(option.Value))
-                if group == "TextureProperties" then Skins.edit(group, "Transparency", Util.alpha(flagName, 0)) end
-            end)
-        end
-    end
-    Skins.syncing = false
-
-    local Presets = SkinSub:Section({ Name = "Presets", Column = 2, Icon = "layers" })
-    Presets:Dropdown({ Name = "Source", Flag = "skin_preset_src", Items = { "Community", "Blueprints", "Saved" }, Default = "Community", Tooltip = "Community: reddit looks. Blueprints: the game's weapon blueprints (skin only, no attachments). Saved: your own", Callback = function() Skins.syncPresets() end })
-    Presets:Dropdown({ Name = "Blueprint weapons", Flag = "skin_preset_weapon", Items = Skins.presetModes, Default = Skins.presetModes[1], Tooltip = "Which weapons' blueprints are listed. Applying a blueprint for another owned weapon switches to that weapon", Callback = function() Skins.syncPresets() end })
-    Presets:Input({ Name = "Search presets", Flag = "skin_preset_search", Placeholder = "preset or weapon name", Callback = function() Skins.syncPresets() end })
-    Presets:Dropdown({ Name = "Preset", Flag = "skin_preset", Items = { "None" }, Default = "None", Searchable = true })
-    Presets:Button({ Name = "Apply preset", Callback = function() Skins.applyPreset() end })
-    Presets:Input({ Name = "Preset name", Flag = "skin_preset_name", Placeholder = "name for this weapon's skin" })
-    Presets:Button({ Name = "Save as preset", Callback = function() Skins.savePreset() end })
-    Presets:Button({ Name = "Delete preset", Callback = function() Skins.deletePreset() end })
-
-    local Cases = SkinSub:Section({ Name = "Cases", Column = 3, Icon = "package" })
-    Skins.gallery = Cases:Gallery({ Flag = "skin_cases", Height = 430, TileSize = 64, Search = true, Placeholder = "Search cases / skins...", Title = "Cases", Items = Skins.galleryItems(),
-        Callback = function(item, _, selected) Skins.setSkin(item.Id, selected) end })
-    if not Skins.gallery then
-        Cases:Label({ Name = "Case gallery is not available in this UI; use the lists below" })
-        Cases:Dropdown({ Name = "Case", Flag = "skin_case", Items = { "None" }, Default = "None", Searchable = true, Callback = function() Skins.syncCaseSkins() end })
-        Cases:Dropdown({ Name = "Skin", Flag = "skin_pick", Items = { "None" }, Default = "None", Searchable = true, Callback = function(value)
-            if Skins.syncing then return end
-            local slot = Skins.current()
-            if value == "None" or value == nil then
-                if slot then Skins.setSkin(slot.Name, false) end
-            else
-                Skins.setSkin(value, true)
-            end
-        end })
-    end
-    Cases:Label({ Name = "Click a skin to apply it to the slot, click it again to remove it" })
-    Skins.refresh()
-    Skins.select(Options.skin_weapon and Options.skin_weapon.Value)
-end
-
-do
-    local function pickColor(popup, label, flagName, default, alpha)
-        popup:Label({ Name = label }):Colorpicker({ Name = label, Flag = flagName, Default = default, Alpha = alpha or 0 })
-    end
-
-    local LocalSub = ESPSubs.Viewmodel
-    local Chams = LocalSub:Section({ Name = "Viewmodel chams", Column = 1, Icon = "palette" })
-    local function chams(label, cat, tooltip, tint)
-        local base = "local_" .. cat
-        local popup = Chams:Toggle({ Name = label, Flag = base, Tooltip = tooltip }):Settings(label, 230)
-        pickColor(popup, "Colour", base .. "_color", tint)
-        popup:Dropdown({ Name = "Material", Flag = base .. "_mat", Items = Local.materials, Default = "ForceField" })
-        popup:Dropdown({ Name = "Texture", Flag = base .. "_tex", Items = Local.names, Default = "None", Tooltip = "Pattern drawn by the ForceField material" })
-        popup:Slider({ Name = "Reflectance", Flag = base .. "_refl", Min = 0, Max = 1, Default = 0, Decimals = 0.01 })
-        if cat == "gun" then popup:Toggle({ Name = "Hide scope glass", Flag = "local_gun_noglass", Default = true, Tooltip = "Makes sight lenses fully clear; they are never recoloured either way" }) end
-    end
-    chams("Arm chams", "arm", "First-person skin parts of your arms (SkinTone)", Color3.fromRGB(255, 120, 160))
-    chams("Glove chams", "glove", "First-person arm parts that are neither sleeve nor skin: gloves and accessories", Color3.fromRGB(120, 200, 255))
-    chams("Clothes chams", "cloth", "First-person sleeves", Color3.fromRGB(170, 120, 255))
-    chams("Gun chams", "gun", "The weapon in your hands: every part of the viewmodel weapon", Color3.fromRGB(120, 255, 170))
-    Chams:Dropdown({ Name = "Cham style", Flag = "local_cham_style", Items = ChamStyle.viewNames, Default = "Classic", Tooltip = "Animates the viewmodel chams above; uses Style colour 2 and Style speed from the player chams settings" })
-    do
-        local Shade = LocalSub:Section({ Name = "Shader chams", Column = 1, Icon = "sparkles" })
-        local function layer(label, cat, tooltip, style, a, b)
-            local base = "local_" .. cat .. "_sh"
-            local popup = Shade:Toggle({ Name = label, Flag = base, Tooltip = tooltip }):Settings(label, 240)
-            popup:Dropdown({ Name = "Style", Flag = base .. "_style", Items = Local.Shader.STYLES, Default = style })
-            pickColor(popup, "Colour", base .. "_a", a)
-            pickColor(popup, "Colour 2", base .. "_b", b)
-            popup:Slider({ Name = "Speed", Flag = base .. "_speed", Min = 0, Max = 5, Default = 1, Decimals = 0.05 })
-            popup:Slider({ Name = "Shading", Flag = base .. "_shade", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01, Tooltip = "Fake lighting from the silhouette's edges; Bevel always uses full shading" })
-            popup:Slider({ Name = "Glow", Flag = base .. "_glow", Min = 0, Max = 24, Default = 8, Decimals = 1, Suffix = " px", Tooltip = "Halo outside the silhouette in Colour; 0 turns it off" })
-            if cat == "gun" then popup:Toggle({ Name = "Hide while aiming", Flag = "local_gun_sh_aim", Default = true, Tooltip = "The mask would also cover the scope lens" }) end
-        end
-        layer("Gun shader", "gun", "Screen-space shader on the weapon in your hands (Potassium only)", "Hologram", Color3.fromRGB(120, 255, 170), Color3.fromRGB(40, 140, 255))
-        layer("Arm shader", "arm", "Screen-space shader on your first-person arms, gloves and sleeves (Potassium only)", "Energy", Color3.fromRGB(255, 120, 160), Color3.fromRGB(255, 220, 120))
-        Shade:Slider({ Name = "Key tolerance", Flag = "local_sh_tol", Min = 0.02, Max = 0.4, Default = 0.08, Decimals = 0.01, Tooltip = "Raise it if colour correction or bloom leaves bare magenta or green pixels on the viewmodel; lower it if other things on screen get painted" })
-        Shade:Toggle({ Name = "Classic fallback", Flag = "local_sh_fallback", Default = true, Tooltip = "Without shader support, an enabled shader layer uses ForceField chams in its first colour instead" })
-    end
-
-    local Remove = LocalSub:Section({ Name = "Remove parts", Column = 2, Icon = "eye" })
-    Remove:Toggle({ Name = "Remove left arm", Flag = "local_rm_larm", Tooltip = "Hides the left arm's skin; sleeve and glove stay" })
-    Remove:Toggle({ Name = "Remove right arm", Flag = "local_rm_rarm", Tooltip = "Hides the right arm's skin; sleeve and glove stay" })
-    Remove:Toggle({ Name = "Remove left sleeve", Flag = "local_rm_lsleeve" })
-    Remove:Toggle({ Name = "Remove right sleeve", Flag = "local_rm_rsleeve" })
-    Remove:Toggle({ Name = "Remove gloves", Flag = "local_rm_gloves", Tooltip = "Both hands' gloves and accessories" })
-    Remove:Toggle({ Name = "Remove gun", Flag = "local_rm_gun", Tooltip = "Hides the viewmodel weapon" })
-    Remove:Toggle({ Name = "Remove scope glass", Flag = "local_noglass", Tooltip = "Hides sight lenses and glass on the weapon in your hands, with or without gun chams; reticles stay visible" })
-    Remove:Toggle({ Name = "Remove scope interior", Flag = "local_noaperture", Tooltip = "Hides the dark eyepiece shadow some magnified scopes draw over the lens (ACOG, C79, VCOG style); the reticle stays" })
-
-    local Changer = LocalSub:Section({ Name = "Viewmodel changer", Column = 3, Icon = "camera" })
-    local Offset = Changer:Toggle({ Name = "Viewmodel offset", Flag = "local_vm", Tooltip = "Moves and tilts the weapon and arms after the game positions them; bullets and your aim are not affected" }):Settings("Viewmodel offset", 230)
-    Offset:Slider({ Name = "X (right)", Flag = "local_vm_x", Min = -2, Max = 2, Default = 0, Decimals = 0.01, Suffix = " studs" })
-    Offset:Slider({ Name = "Y (up)", Flag = "local_vm_y", Min = -2, Max = 2, Default = 0, Decimals = 0.01, Suffix = " studs" })
-    Offset:Slider({ Name = "Z (forward)", Flag = "local_vm_z", Min = -2, Max = 2, Default = 0, Decimals = 0.01, Suffix = " studs" })
-    Offset:Slider({ Name = "Pitch", Flag = "local_vm_pitch", Min = -180, Max = 180, Default = 0, Decimals = 1, Suffix = " deg" })
-    Offset:Slider({ Name = "Yaw", Flag = "local_vm_yaw", Min = -180, Max = 180, Default = 0, Decimals = 1, Suffix = " deg" })
-    Offset:Slider({ Name = "Roll", Flag = "local_vm_roll", Min = -180, Max = 180, Default = 0, Decimals = 1, Suffix = " deg" })
-    Offset:Toggle({ Name = "Fade out while aiming", Flag = "local_vm_aim", Tooltip = "The offset shrinks to nothing as you aim down sights" })
-
-    local Assets = LocalSub:Section({ Name = "Viewmodel assets", Column = 3, Icon = "list" })
-    Assets:Button({ Name = "Print arm assets to console", Callback = function()
+    local Dbg = Tools:Section({ Name = "Debug", Column = 2 })
+    Dbg:Toggle({ Name = "Log kill events", Flag = "misc_debug_kills", Tooltip = "Prints one line per death event to the console (F9): victim, attacker, forced, the game thread identity and which kill features fired" })
+    Dbg:Toggle({ Name = "Log sky loads", Flag = "world_sky_debug", Tooltip = "Prints which loader fetched each sky asset and what was inside it to the console (F9)" })
+    Dbg:Button({ Name = "Print arm assets", Callback = function()
         local lines, cap = {}, 200
         local function add(text)
             if #lines < cap then lines[#lines + 1] = text elseif #lines == cap then lines[cap + 1] = "... (truncated)" end
@@ -15586,24 +16376,105 @@ do
 end
 
 do
-    local Subs = ESPSubs
+    local function pickColor(popup, label, flagName, default, alpha)
+        popup:Label({ Name = label }):Colorpicker({ Name = label, Flag = flagName, Default = default, Alpha = alpha or 0 })
+    end
 
+    Pages.Visuals.Self:Build(function(sub, Page)
+        if sub == "Viewmodel" then
+            local Chams = Page:Section({ Name = "Viewmodel Chams", Column = 1 })
+            local function chams(label, cat, tooltip, tint)
+                local base = "local_" .. cat
+                local popup = Chams:Toggle({ Name = label, Flag = base, Tooltip = tooltip }):Colorpicker({ Name = label, Flag = base .. "_color", Default = tint, Alpha = 0 }):Settings(label, 230)
+                popup:Dropdown({ Name = "Material", Flag = base .. "_mat", Items = Local.materials, Default = "ForceField" })
+                popup:Dropdown({ Name = "Texture", Flag = base .. "_tex", Items = Local.names, Default = "None", Tooltip = "Pattern drawn by the ForceField material" })
+                popup:Slider({ Name = "Reflectance", Flag = base .. "_refl", Min = 0, Max = 1, Default = 0, Decimals = 0.01 })
+                if cat == "gun" then popup:Toggle({ Name = "Hide scope glass", Flag = "local_gun_noglass", Default = true, Tooltip = "Makes sight lenses fully clear; they are never recoloured either way" }) end
+            end
+            chams("Arms", "arm", "First-person skin parts of your arms (SkinTone)", Color3.fromRGB(255, 120, 160))
+            chams("Gloves", "glove", "First-person arm parts that are neither sleeve nor skin: gloves and accessories", Color3.fromRGB(120, 200, 255))
+            chams("Sleeves", "cloth", "First-person sleeves", Color3.fromRGB(170, 120, 255))
+            chams("Gun", "gun", "The weapon in your hands: every part of the viewmodel weapon", Color3.fromRGB(120, 255, 170))
+            do
+                local Shade = Page:Section({ Name = "Shader Chams", Column = 1 })
+                local function layer(label, cat, tooltip, style, a, b)
+                    local base = "local_" .. cat .. "_sh"
+                    local popup = Shade:Toggle({ Name = label, Flag = base, Tooltip = tooltip }):Settings(label, 240)
+                    popup:Dropdown({ Name = "Style", Flag = base .. "_style", Items = Local.Shader.STYLES, Default = style })
+                    pickColor(popup, "Colour", base .. "_a", a)
+                    pickColor(popup, "Colour 2", base .. "_b", b)
+                    popup:Slider({ Name = "Speed", Flag = base .. "_speed", Min = 0, Max = 5, Default = 1, Decimals = 0.05 })
+                    popup:Slider({ Name = "Shading", Flag = base .. "_shade", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01, Tooltip = "Fake lighting from the silhouette's edges; Bevel always uses full shading" })
+                    popup:Slider({ Name = "Glow", Flag = base .. "_glow", Min = 0, Max = 24, Default = 8, Decimals = 1, Suffix = " px", Tooltip = "Halo outside the silhouette in Colour; 0 turns it off" })
+                    if cat == "gun" then popup:Toggle({ Name = "Hide while aiming", Flag = "local_gun_sh_aim", Default = true, Tooltip = "The mask would also cover the scope lens" }) end
+                end
+                layer("Gun shader", "gun", "Screen-space shader on the weapon in your hands (Potassium only)", "Hologram", Color3.fromRGB(120, 255, 170), Color3.fromRGB(40, 140, 255))
+                layer("Arm shader", "arm", "Screen-space shader on your first-person arms, gloves and sleeves (Potassium only)", "Energy", Color3.fromRGB(255, 120, 160), Color3.fromRGB(255, 220, 120))
+                Shade:Slider({ Name = "Key tolerance", Flag = "local_sh_tol", Min = 0.02, Max = 0.4, Default = 0.08, Decimals = 0.01, Tooltip = "Raise it if colour correction or bloom leaves bare magenta or green pixels on the viewmodel; lower it if other things on screen get painted" })
+                Shade:Toggle({ Name = "Classic fallback", Flag = "local_sh_fallback", Default = true, Tooltip = "Without shader support, an enabled shader layer uses ForceField chams in its first colour instead" })
+            end
+
+            local Remove = Page:Section({ Name = "Remove", Column = 2 })
+            Remove:Toggle({ Name = "Left arm", Flag = "local_rm_larm", Tooltip = "Hides the left arm's skin; sleeve and glove stay" })
+            Remove:Toggle({ Name = "Right arm", Flag = "local_rm_rarm", Tooltip = "Hides the right arm's skin; sleeve and glove stay" })
+            Remove:Toggle({ Name = "Left sleeve", Flag = "local_rm_lsleeve" })
+            Remove:Toggle({ Name = "Right sleeve", Flag = "local_rm_rsleeve" })
+            Remove:Toggle({ Name = "Gloves", Flag = "local_rm_gloves", Tooltip = "Both hands' gloves and accessories" })
+            Remove:Toggle({ Name = "Gun", Flag = "local_rm_gun", Tooltip = "Hides the viewmodel weapon" })
+            Remove:Toggle({ Name = "Scope glass", Flag = "local_noglass", Tooltip = "Hides sight lenses and glass on the weapon in your hands, with or without gun chams; reticles stay visible" })
+            Remove:Toggle({ Name = "Scope interior", Flag = "local_noaperture", Tooltip = "Hides the dark eyepiece shadow some magnified scopes draw over the lens (ACOG, C79, VCOG style); the reticle stays" })
+
+            local Changer = Page:Section({ Name = "Offset", Column = 2 })
+            local Offset = Changer:Toggle({ Name = "Enabled", Flag = "local_vm", Tooltip = "Moves and tilts the weapon and arms after the game positions them; bullets and your aim are not affected" }):Settings("Viewmodel offset", 230)
+            Offset:Slider({ Name = "X (right)", Flag = "local_vm_x", Min = -2, Max = 2, Default = 0, Decimals = 0.01, Suffix = " studs" })
+            Offset:Slider({ Name = "Y (up)", Flag = "local_vm_y", Min = -2, Max = 2, Default = 0, Decimals = 0.01, Suffix = " studs" })
+            Offset:Slider({ Name = "Z (forward)", Flag = "local_vm_z", Min = -2, Max = 2, Default = 0, Decimals = 0.01, Suffix = " studs" })
+            Offset:Slider({ Name = "Pitch", Flag = "local_vm_pitch", Min = -180, Max = 180, Default = 0, Decimals = 1, Suffix = " deg" })
+            Offset:Slider({ Name = "Yaw", Flag = "local_vm_yaw", Min = -180, Max = 180, Default = 0, Decimals = 1, Suffix = " deg" })
+            Offset:Slider({ Name = "Roll", Flag = "local_vm_roll", Min = -180, Max = 180, Default = 0, Decimals = 1, Suffix = " deg" })
+            Changer:Depends({ { "local_vm", true } }, function(box)
+                box:Toggle({ Name = "Fade out while aiming", Flag = "local_vm_aim", Tooltip = "The offset shrinks to nothing as you aim down sights" })
+            end)
+        else
+            local Cross = Page:Section({ Name = "Crosshair", Column = 1 })
+            local Ch = Cross:Toggle({ Name = "Enabled", Flag = "cross_on" }):Colorpicker({ Name = "Crosshair", Flag = "cross_color", Default = Color3.fromRGB(120, 255, 170), Alpha = 0 }):Settings("Crosshair", 230)
+            Ch:Toggle({ Name = "Attach to barrel", Flag = "cross_barrel", Tooltip = "Draws the crosshair at the weapon barrel instead of the screen centre" })
+            Ch:Dropdown({ Name = "Attach point", Flag = "cross_barrel_pt", Items = { "Aim hit", "Muzzle" }, Default = "Aim hit", Tooltip = "Aim hit is where the barrel is pointing; Muzzle is the barrel tip" })
+            Cross:Toggle({ Name = "Hide game crosshair", Flag = "cross_hide_game", Tooltip = "Hides Phantom Forces' own hipfire crosshair while the custom crosshair is on; it comes back when either is turned off" })
+            Cross:Toggle({ Name = "Outline", Flag = "cross_outline", Default = true })
+            Cross:Toggle({ Name = "Centre dot", Flag = "cross_dot" })
+            Cross:Toggle({ Name = "T style", Flag = "cross_t", Tooltip = "Leaves out the top arm" })
+
+            local Motion = Page:Section({ Name = "Motion", Column = 1 })
+            local Spin = Motion:Toggle({ Name = "Spin", Flag = "cross_spin" }):Settings("Spin", 200)
+            Spin:Slider({ Name = "Spin speed", Flag = "cross_spin_speed", Min = -360, Max = 360, Default = 90, Decimals = 1, Suffix = " deg/s" })
+            local Pulse = Motion:Toggle({ Name = "Pulse gap", Flag = "cross_pulse" }):Settings("Pulse gap", 230)
+            Pulse:Slider({ Name = "Pulse range", Flag = "cross_pulse_range", Min = 0, Max = 30, Default = 8, Decimals = 1, Suffix = " px" })
+            Pulse:Slider({ Name = "Pulse speed", Flag = "cross_pulse_speed", Min = 0.2, Max = 10, Default = 3, Decimals = 0.1 })
+
+            local Shape = Page:Section({ Name = "Shape", Column = 2 })
+            Shape:Slider({ Name = "Length", Flag = "cross_len", Min = 1, Max = 40, Default = 8, Decimals = 1, Suffix = " px" })
+            Shape:Slider({ Name = "Thickness", Flag = "cross_thick", Min = 1, Max = 6, Default = 2, Decimals = 1, Suffix = " px" })
+            Shape:Slider({ Name = "Gap", Flag = "cross_gap", Min = 0, Max = 30, Default = 5, Decimals = 1, Suffix = " px" })
+        end
+    end)
+end
+
+do
     local function pickColor(popup, label, flagName, default, alpha)
         popup:Label({ Name = label }):Colorpicker({ Name = label, Flag = flagName, Default = default, Alpha = alpha or 0 })
     end
 
     local function buildTeam(sub, prefix, label, tint, hidden, shared)
         local function key(name) return prefix .. name end
-        local Main = sub:Section({ Name = label .. " ESP", Column = 1, Icon = "eye" })
-        local Body = sub:Section({ Name = label .. " body", Column = 2, Icon = "user" })
-        local Marks = sub:Section({ Name = label .. " indicators", Column = 3, Icon = "target" })
-        local On = Main:Toggle({ Name = "Enabled", Flag = key("on"), Tooltip = "Master switch for this tab" }):Settings("Range", 230)
+        local Main = sub:Section({ Name = "Player ESP", Column = 1 })
+        local Models = sub:Section({ Name = "Colored Models", Column = 2 })
+        local Marks = sub:Section({ Name = "Indicators", Column = 2 })
+        local On = Main:Toggle({ Name = "Enabled", Flag = key("on"), Tooltip = "Master switch for " .. string.lower(label) .. " ESP" }):Settings("Range", 230)
         On:Slider({ Name = "Max distance", Flag = key("dist"), Min = 50, Max = 3000, Default = 1500, Decimals = 1, Suffix = " studs", Tooltip = "Players further away are not drawn" })
 
-        local Box = Main:Toggle({ Name = "Boxes", Flag = key("box") }):Settings("Boxes", 230)
-        pickColor(Box, "Box", key("box_color"), tint)
-        Box:Toggle({ Name = "Filled", Flag = key("fill") })
-        pickColor(Box, "Fill", key("fill_color"), tint, 0.85)
+        local Box = Main:Toggle({ Name = "Boxes", Flag = key("box") }):Colorpicker({ Name = "Box", Flag = key("box_color"), Default = tint, Alpha = 0 }):Settings("Boxes", 230)
+        Box:Toggle({ Name = "Filled", Flag = key("fill") }):Colorpicker({ Name = "Fill", Flag = key("fill_color"), Default = tint, Alpha = 0.85 })
         if shared then
             Box:Dropdown({ Name = "Box style", Flag = "esp_box_style", Items = { "Corners", "Full" }, Default = "Corners" })
             Box:Dropdown({ Name = "Box mode", Flag = "esp_box_mode", Items = { "Static", "Dynamic" }, Default = "Static", Tooltip = "Static is a fixed size box; Dynamic wraps the body parts" })
@@ -15612,65 +16483,32 @@ do
             Box:Toggle({ Name = "Outlines", Flag = "esp_outline", Default = true, Tooltip = "Dark outline on the box, dot and arrows" })
         end
 
-        local Name = Main:Toggle({ Name = "Names", Flag = key("name") }):Settings("Names", 230)
-        pickColor(Name, "Name", key("name_color"), WHITE)
+        local Name = Main:Toggle({ Name = "Names", Flag = key("name") }):Colorpicker({ Name = "Name", Flag = key("name_color"), Default = WHITE, Alpha = 0 })
         if shared then
+            Name = Name:Settings("Names", 230)
             Name:Dropdown({ Name = "Font", Flag = "esp_font", Items = { "Plex", "UI", "System", "Monospace" }, Default = "Plex" })
             Name:Slider({ Name = "Size", Flag = "esp_text", Min = 10, Max = 20, Default = 13, Decimals = 1, Suffix = " px" })
             Name:Dropdown({ Name = "Text case", Flag = "esp_case", Items = { "Normal", "lower", "UPPER" }, Default = "Normal" })
         end
 
-        local Hp = Main:Toggle({ Name = "Health", Flag = key("hp") }):Settings("Health", 230)
-        pickColor(Hp, "Low health", key("hp_low"), Color3.fromRGB(255, 60, 60))
-        pickColor(Hp, "Full health", key("hp_full"), Color3.fromRGB(80, 255, 120))
-        Hp:Toggle({ Name = "Health number", Flag = key("hp_num") })
-        pickColor(Hp, "Number", key("hp_num_color"), WHITE)
+        local Hp = Main:Toggle({ Name = "Health", Flag = key("hp") }):Colorpicker({ Name = "Low health", Flag = key("hp_low"), Default = Color3.fromRGB(255, 60, 60), Alpha = 0 }):Colorpicker({ Name = "Full health", Flag = key("hp_full"), Default = Color3.fromRGB(80, 255, 120), Alpha = 0 }):Settings("Health", 230)
+        Hp:Toggle({ Name = "Health number", Flag = key("hp_num") }):Colorpicker({ Name = "Number", Flag = key("hp_num_color"), Default = WHITE, Alpha = 0 })
         if shared then
             Hp:Dropdown({ Name = "Health bar side", Flag = "esp_hp_side", Items = { "Left", "Right" }, Default = "Left" })
             Hp:Toggle({ Name = "Smooth health bar", Flag = "esp_hp_smooth", Default = true })
             pickColor(Hp, "Mid health", "esp_hp_mid", Color3.fromRGB(255, 210, 60))
         end
 
-        local Dist = Main:Toggle({ Name = "Distance", Flag = key("show_dist") }):Settings("Distance", 200)
-        pickColor(Dist, "Distance", key("show_dist_color"), Color3.fromRGB(190, 190, 205))
-
-        local Weapon = Main:Toggle({ Name = "Weapon", Flag = key("weapon") }):Settings("Weapon", 200)
-        pickColor(Weapon, "Weapon", key("weapon_color"), Color3.fromRGB(205, 205, 215))
-        if shared then Weapon:Dropdown({ Name = "Weapon display", Flag = "esp_weapon_display", Items = { "Text", "Icon", "Both" }, Default = "Text", Tooltip = "Icon draws the weapon's silhouette (downloaded on first use) and falls back to text until it loads" }) end
-
-        local Skel = Body:Toggle({ Name = "Skeleton", Flag = key("skeleton") }):Settings("Skeleton", 200)
-        pickColor(Skel, "Skeleton", key("skeleton_color"), WHITE)
+        Main:Toggle({ Name = "Distance", Flag = key("show_dist") }):Colorpicker({ Name = "Distance", Flag = key("show_dist_color"), Default = Color3.fromRGB(190, 190, 205), Alpha = 0 })
+        local Weapon = Main:Toggle({ Name = "Weapon", Flag = key("weapon") }):Colorpicker({ Name = "Weapon", Flag = key("weapon_color"), Default = Color3.fromRGB(205, 205, 215), Alpha = 0 })
+        if shared then Weapon:Settings("Weapon", 200):Dropdown({ Name = "Weapon display", Flag = "esp_weapon_display", Items = { "Text", "Icon", "Both" }, Default = "Text", Tooltip = "Icon draws the weapon's silhouette (downloaded on first use) and falls back to text until it loads" }) end
         if shared then
-            Skel:Slider({ Name = "Skeleton thickness", Flag = "esp_skel_thick", Min = 1, Max = 4, Default = 1, Decimals = 0.1, Suffix = " px" })
-            Skel:Toggle({ Name = "Outline", Flag = "esp_skeleton_outline", Default = true, Tooltip = "Thin dark line under the bones" })
-            Skel:Toggle({ Name = "Joint dots", Flag = "esp_skeleton_joints", Tooltip = "Dots at the shoulders, elbows, hands, hips, knees and feet" })
+            Main:Toggle({ Name = "Colour by visibility", Flag = "esp_vis", Tooltip = "Box, skeleton, snapline, dot, view line and arrows switch between these two colours by line of sight" }):Colorpicker({ Name = "Visible", Flag = "esp_vis_color", Default = Color3.fromRGB(80, 255, 120), Alpha = 0 }):Colorpicker({ Name = "Behind walls", Flag = "esp_occ_color", Default = Color3.fromRGB(255, 80, 80), Alpha = 0 })
         end
 
-        local Dot = Body:Toggle({ Name = "Head dot", Flag = key("dot") }):Settings("Head dot", 200)
-        pickColor(Dot, "Head dot", key("dot_color"), tint)
-
-        local Trace = Marks:Toggle({ Name = "Snaplines", Flag = key("tracer"), Tooltip = "Line from the screen to the player's feet" }):Settings("Snaplines", 200)
-        pickColor(Trace, "Snapline", key("tracer_color"), tint)
+        local Cham = Models:Toggle({ Name = "Chams", Flag = key("chams"), Tooltip = "Adornment chams on each body part" }):Colorpicker({ Name = "Visible", Flag = key("cham_vis"), Default = tint, Alpha = 0.5 }):Colorpicker({ Name = "Behind walls", Flag = key("cham_hid"), Default = hidden, Alpha = 0.5 })
         if shared then
-            Trace:Dropdown({ Name = "Snapline origin", Flag = "esp_tracer_origin", Items = { "Bottom", "Center", "Top", "Mouse" }, Default = "Bottom" })
-            Trace:Slider({ Name = "Snapline thickness", Flag = "esp_tracer_thick", Min = 1, Max = 4, Default = 1, Decimals = 0.1, Suffix = " px" })
-        end
-
-        local View = Marks:Toggle({ Name = "View direction", Flag = key("view"), Tooltip = "Where the player is looking, drawn from the head" }):Settings("View direction", 200)
-        pickColor(View, "View", key("view_color"), Color3.fromRGB(255, 220, 60))
-        if shared then View:Slider({ Name = "View line length", Flag = "esp_view_len", Min = 2, Max = 30, Default = 8, Decimals = 0.1, Suffix = " studs" }) end
-
-        local Arrow = Marks:Toggle({ Name = "Arrows", Flag = key("oov"), Tooltip = "Arrows pointing at players you cannot see on screen" }):Settings("Arrows", 230)
-        pickColor(Arrow, "Arrow", key("oov_color"), tint)
-        if shared then
-            Arrow:Slider({ Name = "Arrow size", Flag = "oov_size", Min = 8, Max = 32, Default = 14, Decimals = 1, Suffix = " px" })
-            Arrow:Slider({ Name = "Arrow distance", Flag = "oov_radius", Min = 5, Max = 100, Default = 40, Decimals = 1, Suffix = " %", Tooltip = "Distance from the screen centre; 100 is the edge" })
-        end
-
-        local Cham = Body:Toggle({ Name = "Chams", Flag = key("chams"), Tooltip = "Adornment chams on each body part" }):Settings("Chams", 230)
-        pickColor(Cham, "Visible", key("cham_vis"), tint, 0.5)
-        pickColor(Cham, "Behind walls", key("cham_hid"), hidden, 0.5)
-        if shared then
+            Cham = Cham:Settings("Chams", 230)
             Cham:Dropdown({ Name = "Mode", Flag = "cham_mode", Items = { "Through walls", "Visible only" }, Default = "Through walls", Tooltip = "Through walls switches between the two colours by line of sight" })
             Cham:Slider({ Name = "Thickness", Flag = "cham_grow", Min = 0, Max = 1, Default = 0.1, Decimals = 0.01, Suffix = " studs" })
             Cham:Toggle({ Name = "Glow", Flag = "cham_glow", Tooltip = "Draws the visible layer on top, brighter and more opaque, so bloom picks it up" })
@@ -15686,244 +16524,235 @@ do
             Cham:Slider({ Name = "Head size", Flag = "cham_head_size", Min = 0.8, Max = 1.6, Default = 1.15, Decimals = 0.01 })
             Cham:Toggle({ Name = "Round head", Flag = "cham_round_head", Default = true })
             Cham:Toggle({ Name = "Remove armor/gear", Flag = "chams_remove_gear", Default = true, Tooltip = "Hides helmets, armor and other cosmetics on players with chams so the body is covered cleanly; restored when chams stop" })
-            Cham:Dropdown({ Name = "Style", Flag = "chams_style", Items = ChamStyle.names, Default = "Classic", Tooltip = "Classic is the adornment chams above. The other styles draw local copies posed to the player; players past the style cap use Classic" })
-            Cham:Depends({ { "chams_style", function(value) return value ~= "Classic" end } }, function(styled)
-                pickColor(styled, "Style colour", "chams_style_color", Color3.fromRGB(0, 220, 255))
-                pickColor(styled, "Style colour 2", "chams_style_color2", Color3.fromRGB(255, 60, 200))
-                styled:Slider({ Name = "Style speed", Flag = "chams_style_speed", Min = 0.1, Max = 4, Default = 1, Decimals = 0.05 })
-                styled:Slider({ Name = "Style intensity", Flag = "chams_style_int", Min = 0.2, Max = 1.5, Default = 1, Decimals = 0.05 })
-                styled:Toggle({ Name = "Style through walls", Flag = "chams_style_walls", Default = true, Tooltip = "Toon, Ghost and Glow shells show through walls; off hides styled players behind cover" })
-                styled:Slider({ Name = "Style cap", Flag = "chams_style_cap", Min = 1, Max = 20, Default = 8, Decimals = 1, Tooltip = "Most players styled at once, nearest first; the rest use Classic" })
-                styled:Toggle({ Name = "Style visibility colours", Flag = "chams_style_vis", Tooltip = "Replaces Style colour with the visible or behind-walls colour below, from the shared visibility check (Visibility check interval)" })
-                styled:Depends({ { "chams_style_vis", true } }, function(box)
-                    pickColor(box, "Style visible", "chams_style_vis_color", Color3.fromRGB(80, 255, 140))
-                    pickColor(box, "Style behind walls", "chams_style_occ_color", Color3.fromRGB(255, 70, 110), 0.25)
-                end)
-            end)
-            Cham:Depends({ { "chams_style", "Toon" } }, function(box)
-                box:Slider({ Name = "Toon outline", Flag = "chams_toon_outline", Min = 0.05, Max = 0.8, Default = 0.3, Decimals = 0.01, Suffix = " studs" })
-                pickColor(box, "Toon outline colour", "chams_toon_outline_color", Color3.fromRGB(12, 12, 18))
-                box:Slider({ Name = "Toon shading", Flag = "chams_toon_shade", Min = 0, Max = 0.9, Default = 0.45, Decimals = 0.01, Tooltip = "How much darker the faces turned away from the light are" })
-                box:Toggle({ Name = "Toon rim light", Flag = "chams_toon_rim", Default = true, Tooltip = "Lights the outline edges facing away from the camera in Style colour 2" })
-            end)
-            Cham:Depends({ { "chams_style", "Ghost" } }, function(box)
-                box:Slider({ Name = "Ghost copies", Flag = "chams_ghost_count", Min = 1, Max = 8, Default = 5, Decimals = 1 })
-                box:Slider({ Name = "Ghost spacing", Flag = "chams_ghost_spacing", Min = 0.3, Max = 4, Default = 1.2, Decimals = 0.1, Suffix = " studs", Tooltip = "A copy is left each time the player moves this far, so standing players leave none" })
-                box:Slider({ Name = "Ghost trail length", Flag = "chams_ghost_length", Min = 0.15, Max = 1.5, Default = 0.6, Decimals = 0.05, Suffix = " s" })
-                box:Toggle({ Name = "Ghost colour gradient", Flag = "chams_ghost_gradient", Default = true, Tooltip = "Copies blend from Style colour to Style colour 2 as they fade" })
-            end)
-            Cham:Depends({ { "chams_style", "Glow shells" } }, function(box)
-                box:Slider({ Name = "Glow shells", Flag = "chams_glow_shells", Min = 1, Max = 3, Default = 3, Decimals = 1 })
-                box:Slider({ Name = "Glow breathing", Flag = "chams_glow_pulse", Min = 0, Max = 1, Default = 0.5, Decimals = 0.05 })
-                box:Toggle({ Name = "Glow outline", Flag = "chams_glow_outline" })
-            end)
         end
+        do
+            local Hl = Models:Toggle({ Name = "Highlight chams", Flag = key("hl"), Tooltip = "Roblox Highlight on the whole model, gear and gun included. Works with or without the adornment chams above" })
+                :Colorpicker({ Name = "Fill", Flag = key("hl_fill"), Default = tint, Alpha = 0.5 })
+                :Colorpicker({ Name = "Outline", Flag = key("hl_line"), Default = WHITE, Alpha = 0 })
+                :Settings("Highlight chams", 230)
+            Hl:Toggle({ Name = "Colour by line of sight", Flag = key("hl_sight"), Tooltip = "Players behind walls use the colours below, from the shared visibility check" })
+            Hl:Depends({ { key("hl_sight"), true } }, function(box)
+                pickColor(box, "Fill behind walls", key("hl_hid_fill"), hidden, 0.5)
+                pickColor(box, "Outline behind walls", key("hl_hid_line"), WHITE)
+            end)
+            if shared then
+                Hl:Dropdown({ Name = "Depth", Flag = "hl_depth", Items = { "Always on top", "Occluded" }, Default = "Always on top", Tooltip = "Occluded only draws the parts you can see" })
+                Hl:Slider({ Name = "Player cap", Flag = "hl_cap", Min = 1, Max = 28, Default = 20, Decimals = 1, Tooltip = "Most players highlighted at once, nearest first. Roblox draws about 31 Highlights; dropped guns and viewmodel shader chams use some" })
+                Hl:Toggle({ Name = "Enemies first", Flag = "hl_enemy_first", Default = true, Tooltip = "Enemies get highlights before teammates when the cap is reached" })
+            end
+        end
+        local Skel = Models:Toggle({ Name = "Skeleton", Flag = key("skeleton") }):Colorpicker({ Name = "Skeleton", Flag = key("skeleton_color"), Default = WHITE, Alpha = 0 })
         if shared then
-            local Vis = Body:Toggle({ Name = "Colour by visibility", Flag = "esp_vis", Tooltip = "Box, skeleton, snapline, dot, view line and arrows use the popup colours" }):Settings("Visibility colours", 200)
-            pickColor(Vis, "Visible", "esp_vis_color", Color3.fromRGB(80, 255, 120))
-            pickColor(Vis, "Behind walls", "esp_occ_color", Color3.fromRGB(255, 80, 80))
-            Body:Toggle({ Name = "Ignore glass", Flag = "vis_ignore_glass", Default = true, Tooltip = "Bullets pass through glass, so visibility checks, aimbot, triggerbot and grenade prediction see through it" })
+            Skel = Skel:Settings("Skeleton", 200)
+            Skel:Slider({ Name = "Skeleton thickness", Flag = "esp_skel_thick", Min = 1, Max = 4, Default = 1, Decimals = 0.1, Suffix = " px" })
+            Skel:Toggle({ Name = "Outline", Flag = "esp_skeleton_outline", Default = true, Tooltip = "Thin dark line under the bones" })
+            Skel:Toggle({ Name = "Joint dots", Flag = "esp_skeleton_joints", Tooltip = "Dots at the shoulders, elbows, hands, hips, knees and feet" })
+        end
+        Models:Toggle({ Name = "Head dot", Flag = key("dot") }):Colorpicker({ Name = "Head dot", Flag = key("dot_color"), Default = tint, Alpha = 0 })
+
+        local Trace = Marks:Toggle({ Name = "Snaplines", Flag = key("tracer"), Tooltip = "Line from the screen to the player's feet" }):Colorpicker({ Name = "Snapline", Flag = key("tracer_color"), Default = tint, Alpha = 0 })
+        if shared then
+            Trace = Trace:Settings("Snaplines", 200)
+            Trace:Dropdown({ Name = "Snapline origin", Flag = "esp_tracer_origin", Items = { "Bottom", "Center", "Top", "Mouse" }, Default = "Bottom" })
+            Trace:Slider({ Name = "Snapline thickness", Flag = "esp_tracer_thick", Min = 1, Max = 4, Default = 1, Decimals = 0.1, Suffix = " px" })
+        end
+        local View = Marks:Toggle({ Name = "View direction", Flag = key("view"), Tooltip = "Where the player is looking, drawn from the head" }):Colorpicker({ Name = "View", Flag = key("view_color"), Default = Color3.fromRGB(255, 220, 60), Alpha = 0 })
+        if shared then View:Settings("View direction", 200):Slider({ Name = "View line length", Flag = "esp_view_len", Min = 2, Max = 30, Default = 8, Decimals = 0.1, Suffix = " studs" }) end
+        local Arrow = Marks:Toggle({ Name = "Arrows", Flag = key("oov"), Tooltip = "Arrows pointing at players you cannot see on screen" }):Colorpicker({ Name = "Arrow", Flag = key("oov_color"), Default = tint, Alpha = 0 })
+        if shared then
+            Arrow = Arrow:Settings("Arrows", 230)
+            Arrow:Slider({ Name = "Arrow size", Flag = "oov_size", Min = 8, Max = 32, Default = 14, Decimals = 1, Suffix = " px" })
+            Arrow:Slider({ Name = "Arrow distance", Flag = "oov_radius", Min = 5, Max = 100, Default = 40, Decimals = 1, Suffix = "%", Tooltip = "Distance from the screen centre; 100 is the edge" })
         end
     end
-    buildTeam(Subs.Enemies, "esp_enemy_", "Enemy", Color3.fromRGB(255, 70, 90), Color3.fromRGB(170, 60, 255), true)
-    buildTeam(Subs.Teammates, "esp_team_", "Teammate", Color3.fromRGB(90, 220, 130), Color3.fromRGB(60, 150, 255))
 
-    local Other = Subs["Items & grenades"]
-    local Drops = Other:Section({ Name = "Dropped items", Column = 1, Icon = "package" })
-    local Item = Drops:Toggle({ Name = "Dropped items", Flag = "item_drops" }):Settings("Dropped items", 230)
-    pickColor(Item, "Weapons", "item_drops_color", Color3.fromRGB(255, 190, 60))
-    Item:Dropdown({ Name = "Display", Flag = "item_drops_display", Items = { "Text", "Icon", "Both" }, Default = "Text", Tooltip = "Icon draws the weapon silhouette, with the distance under it" })
-    Item:Slider({ Name = "Max distance", Flag = "item_dist", Min = 20, Max = 1500, Default = 300, Decimals = 1, Suffix = " studs" })
+    Pages.Visuals.ESP:Build(function(sub, Page)
+        if sub == "Enemies" then
+            buildTeam(Page, "esp_enemy_", "Enemy", Color3.fromRGB(255, 70, 90), Color3.fromRGB(170, 60, 255), true)
+        elseif sub == "Teammates" then
+            buildTeam(Page, "esp_team_", "Teammate", Color3.fromRGB(90, 220, 130), Color3.fromRGB(60, 150, 255))
+        else
+            local Nades = Page:Section({ Name = "Grenades", Column = 1 })
+            local Warn = Nades:Toggle({ Name = "Grenade warning", Flag = "nade_on", Tooltip = "Tracks enemy grenades and your own from the game's throw event" }):Settings("Grenade warning", 230)
+            Nades:Depends({ { "nade_on", true } }, function(box)
+                box:Toggle({ Name = "Enemy grenades", Flag = "nade_enemy", Default = true }):Colorpicker({ Name = "Enemy", Flag = "nade_enemy_color", Default = Color3.fromRGB(255, 90, 60), Alpha = 0 })
+                box:Toggle({ Name = "My grenades", Flag = "nade_own", Default = true }):Colorpicker({ Name = "Mine", Flag = "nade_own_color", Default = Color3.fromRGB(120, 255, 170), Alpha = 0 })
+            end)
+            pickColor(Warn, "Blast ring", "nade_ring_color", Color3.fromRGB(255, 220, 60))
+            pickColor(Warn, "Blast ring (lethal)", "nade_ring_lethal_color", Color3.fromRGB(255, 60, 60))
+            Warn:Toggle({ Name = "Fuse timer", Flag = "nade_timer", Default = true })
+            Warn:Toggle({ Name = "Flight path", Flag = "nade_path", Default = true, Tooltip = "The path from the server's replicated grenade nodes, up to the blast" })
+            Warn:Slider({ Name = "Max distance", Flag = "nade_dist", Min = 50, Max = 1500, Default = 400, Decimals = 1, Suffix = " studs" })
+            local Blast = Nades:Toggle({ Name = "Damage estimate", Flag = "nade_dmg", Default = true, Tooltip = "Torso damage to you at the blast point from the grenade's damage graph, 0 behind map cover" }):Colorpicker({ Name = "Safe", Flag = "nade_safe_color", Default = Color3.fromRGB(90, 255, 130), Alpha = 0 }):Colorpicker({ Name = "Danger", Flag = "nade_danger_color", Default = Color3.fromRGB(255, 60, 60), Alpha = 0 }):Settings("Damage estimate", 200)
+            Blast:Toggle({ Name = "Blast radius ring", Flag = "nade_ring", Default = true, Tooltip = "Ground ring at the damage range of the grenade" })
+            local Pred = Nades:Toggle({ Name = "Predict throw", Flag = "nade_predict", Tooltip = "While the pin is pulled, draws the predicted path, landing and fuse left" }):Colorpicker({ Name = "Path", Flag = "nade_predict_color", Default = Color3.fromRGB(120, 200, 255), Alpha = 0 }):Settings("Throw predictor", 200)
+            Pred:Toggle({ Name = "Show before pin pull", Flag = "nade_predict_pre", Tooltip = "Dimmer preview while the pin is still in" })
+            Pred:Toggle({ Name = "Bounce markers", Flag = "nade_predict_bounce", Default = true })
 
-    local Nades = Other:Section({ Name = "Grenade warning", Column = 2, Icon = "bell" })
-    local Warn = Nades:Toggle({ Name = "Grenade warning", Flag = "nade_on", Tooltip = "Tracks enemy grenades and your own from the game's throw event" }):Settings("Grenade warning", 230)
-    Warn:Toggle({ Name = "Enemy grenades", Flag = "nade_enemy", Default = true })
-    pickColor(Warn, "Enemy", "nade_enemy_color", Color3.fromRGB(255, 90, 60))
-    Warn:Toggle({ Name = "My grenades", Flag = "nade_own", Default = true })
-    pickColor(Warn, "Mine", "nade_own_color", Color3.fromRGB(120, 255, 170))
-    pickColor(Warn, "Blast ring", "nade_ring_color", Color3.fromRGB(255, 220, 60))
-    pickColor(Warn, "Blast ring (lethal)", "nade_ring_lethal_color", Color3.fromRGB(255, 60, 60))
-    Warn:Toggle({ Name = "Fuse timer", Flag = "nade_timer", Default = true })
-    Warn:Toggle({ Name = "Flight path", Flag = "nade_path", Default = true, Tooltip = "The path from the server's replicated grenade nodes, up to the blast" })
-    Warn:Slider({ Name = "Max distance", Flag = "nade_dist", Min = 50, Max = 1500, Default = 400, Decimals = 1, Suffix = " studs" })
-
-    local Blast = Nades:Toggle({ Name = "Damage estimate", Flag = "nade_dmg", Default = true, Tooltip = "Torso damage to you at the blast point from the grenade's damage graph, 0 behind map cover" }):Settings("Damage estimate", 200)
-    pickColor(Blast, "Safe", "nade_safe_color", Color3.fromRGB(90, 255, 130))
-    pickColor(Blast, "Danger", "nade_danger_color", Color3.fromRGB(255, 60, 60))
-    Blast:Toggle({ Name = "Blast radius ring", Flag = "nade_ring", Default = true, Tooltip = "Ground ring at the damage range of the grenade" })
-
-    local Throw = Other:Section({ Name = "Throw predictor", Column = 3, Icon = "target" })
-    local Pred = Throw:Toggle({ Name = "Predict throw", Flag = "nade_predict", Tooltip = "While the pin is pulled, draws the predicted path, landing and fuse left" }):Settings("Throw predictor", 200)
-    pickColor(Pred, "Path", "nade_predict_color", Color3.fromRGB(120, 200, 255))
-    Pred:Toggle({ Name = "Show before pin pull", Flag = "nade_predict_pre", Tooltip = "Dimmer preview while the pin is still in" })
-    Pred:Toggle({ Name = "Bounce markers", Flag = "nade_predict_bounce", Default = true })
+            local Drops = Page:Section({ Name = "Dropped Items", Column = 2 })
+            local Item = Drops:Toggle({ Name = "Enabled", Flag = "item_drops" }):Colorpicker({ Name = "Weapons", Flag = "item_drops_color", Default = Color3.fromRGB(255, 190, 60), Alpha = 0 }):Settings("Dropped items", 230)
+            Drops:Dropdown({ Name = "Display", Flag = "item_drops_display", Items = { "Text", "Icon", "Both" }, Default = "Text", Tooltip = "Icon draws the weapon silhouette, with the distance under it" })
+            Item:Slider({ Name = "Max distance", Flag = "item_dist", Min = 20, Max = 1500, Default = 300, Decimals = 1, Suffix = " studs" })
+        end
+    end)
 end
 
 do
-    local Subs = Pages.World:SubTabs({ { "Environment", "sun" }, { "Sky", "moon" }, { "Weather", "cloud" }, { "Post-processing", "palette" }, { "Crosshair", "crosshair" } })
-
-    local Env = Subs.Environment
     local function pickColor(popup, label, flagName, default, alpha)
         popup:Label({ Name = label }):Colorpicker({ Name = label, Flag = flagName, Default = default, Alpha = alpha or 0 })
     end
 
-    local Light = Env:Section({ Name = "Lighting", Column = 1, Icon = "sun" })
-    local Time = Light:Toggle({ Name = "Time of day", Flag = "world_time" }):Settings("Time of day", 230)
-    Time:Slider({ Name = "Clock time", Flag = "world_time_v", Min = 0, Max = 24, Default = 14, Decimals = 0.1, Suffix = " h" })
-    Time:Toggle({ Name = "Day / night cycle", Flag = "world_cycle", Tooltip = "Runs the clock continuously from the current time" })
-    Time:Slider({ Name = "Cycle speed", Flag = "world_cycle_speed", Min = 0.05, Max = 6, Default = 0.5, Decimals = 0.05, Suffix = " h/s" })
-    Light:Toggle({ Name = "Sun latitude", Flag = "world_lat", Tooltip = "Tilts the sun's path across the sky" }):Settings("Sun latitude", 230):Slider({ Name = "Latitude", Flag = "world_lat_v", Min = -80, Max = 80, Default = 20, Decimals = 1, Suffix = " deg" })
-    Light:Toggle({ Name = "Brightness", Flag = "world_bright" }):Settings("Brightness", 230):Slider({ Name = "Brightness value", Flag = "world_bright_v", Min = 0, Max = 10, Default = 2, Decimals = 0.1 })
-    Light:Toggle({ Name = "Exposure", Flag = "world_exposure" }):Settings("Exposure", 230):Slider({ Name = "Exposure value", Flag = "world_exposure_v", Min = -3, Max = 3, Default = 0, Decimals = 0.1 })
-    local Ambient = Light:Toggle({ Name = "Ambient", Flag = "world_ambient" }):Settings("Ambient", 230)
-    pickColor(Ambient, "Indoor", "world_ambient_in", Color3.fromRGB(150, 150, 170))
-    pickColor(Ambient, "Outdoor", "world_ambient_out", Color3.fromRGB(170, 170, 190))
-    local Shift = Light:Toggle({ Name = "Colour shift", Flag = "world_shift", Tooltip = "Tints the light that hits surfaces facing the sky (top) and the ground (bottom)" }):Settings("Colour shift", 230)
-    pickColor(Shift, "Top", "world_shift_top", Color3.fromRGB(255, 170, 90))
-    pickColor(Shift, "Bottom", "world_shift_bottom", Color3.fromRGB(60, 80, 140))
-    local EnvLight = Light:Toggle({ Name = "Environment light", Flag = "world_env" }):Settings("Environment light", 230)
-    EnvLight:Slider({ Name = "Diffuse", Flag = "world_env_diffuse", Min = 0, Max = 1, Default = 1, Decimals = 0.01 })
-    EnvLight:Slider({ Name = "Specular", Flag = "world_env_specular", Min = 0, Max = 1, Default = 1, Decimals = 0.01 })
+    Pages.World.Environment:Build(function(sub, Page)
+        if sub == "Lighting" then
+            local Light = Page:Section({ Name = "Lighting", Column = 1 })
+            local Time = Light:Toggle({ Name = "Time of day", Flag = "world_time" }):Settings("Time of day", 230)
+            Time:Slider({ Name = "Clock time", Flag = "world_time_v", Min = 0, Max = 24, Default = 14, Decimals = 0.1, Suffix = " h" })
+            Time:Toggle({ Name = "Day / night cycle", Flag = "world_cycle", Tooltip = "Runs the clock continuously from the current time" })
+            Time:Slider({ Name = "Cycle speed", Flag = "world_cycle_speed", Min = 0.05, Max = 6, Default = 0.5, Decimals = 0.05, Suffix = " h/s" })
+            Light:Toggle({ Name = "Sun latitude", Flag = "world_lat", Tooltip = "Tilts the sun's path across the sky" }):Settings("Sun latitude", 230):Slider({ Name = "Latitude", Flag = "world_lat_v", Min = -80, Max = 80, Default = 20, Decimals = 1, Suffix = " deg" })
+            Light:Toggle({ Name = "Brightness", Flag = "world_bright" }):Settings("Brightness", 230):Slider({ Name = "Brightness value", Flag = "world_bright_v", Min = 0, Max = 10, Default = 2, Decimals = 0.1 })
+            Light:Toggle({ Name = "Exposure", Flag = "world_exposure" }):Settings("Exposure", 230):Slider({ Name = "Exposure value", Flag = "world_exposure_v", Min = -3, Max = 3, Default = 0, Decimals = 0.1 })
+            Light:Toggle({ Name = "Ambient", Flag = "world_ambient" }):Colorpicker({ Name = "Indoor", Flag = "world_ambient_in", Default = Color3.fromRGB(150, 150, 170), Alpha = 0 }):Colorpicker({ Name = "Outdoor", Flag = "world_ambient_out", Default = Color3.fromRGB(170, 170, 190), Alpha = 0 })
+            Light:Toggle({ Name = "Colour shift", Flag = "world_shift", Tooltip = "Tints the light that hits surfaces facing the sky (top) and the ground (bottom)" }):Colorpicker({ Name = "Top", Flag = "world_shift_top", Default = Color3.fromRGB(255, 170, 90), Alpha = 0 }):Colorpicker({ Name = "Bottom", Flag = "world_shift_bottom", Default = Color3.fromRGB(60, 80, 140), Alpha = 0 })
+            local EnvLight = Light:Toggle({ Name = "Environment light", Flag = "world_env" }):Settings("Environment light", 230)
+            EnvLight:Slider({ Name = "Diffuse", Flag = "world_env_diffuse", Min = 0, Max = 1, Default = 1, Decimals = 0.01 })
+            EnvLight:Slider({ Name = "Specular", Flag = "world_env_specular", Min = 0, Max = 1, Default = 1, Decimals = 0.01 })
 
-    local Atmo = Env:Section({ Name = "Fog and atmosphere", Column = 2, Icon = "cloud" })
-    local Fog = Atmo:Toggle({ Name = "Custom fog", Flag = "world_fog" }):Settings("Custom fog", 230)
-    pickColor(Fog, "Fog", "world_fog_color", Color3.fromRGB(180, 190, 210))
-    Fog:Slider({ Name = "Fog start", Flag = "world_fog_start", Min = 0, Max = 2000, Default = 0, Decimals = 1, Suffix = " studs" })
-    Fog:Slider({ Name = "Fog end", Flag = "world_fog_end", Min = 10, Max = 5000, Default = 1500, Decimals = 1, Suffix = " studs" })
-    local FogGrad = Atmo:Toggle({ Name = "Fog gradient", Flag = "world_fog_grad", Tooltip = "Fades the fog colour between the fog colour above and this one" }):Settings("Fog gradient", 230)
-    pickColor(FogGrad, "Second fog", "world_fog_color2", Color3.fromRGB(120, 70, 190))
-    FogGrad:Slider({ Name = "Gradient speed", Flag = "world_fog_grad_speed", Min = 0.1, Max = 6, Default = 1, Decimals = 0.1 })
-    local Atmos = Atmo:Toggle({ Name = "Atmosphere", Flag = "world_atmos" }):Settings("Atmosphere", 230)
-    pickColor(Atmos, "Colour", "world_atmos_color", Color3.fromRGB(199, 199, 199))
-    pickColor(Atmos, "Decay", "world_atmos_decay", Color3.fromRGB(106, 112, 125))
-    Atmos:Slider({ Name = "Density", Flag = "world_atmos_density", Min = 0, Max = 1, Default = 0.3, Decimals = 0.01 })
-    Atmos:Slider({ Name = "Glare", Flag = "world_atmos_glare", Min = 0, Max = 10, Default = 0, Decimals = 0.01 })
-    Atmos:Slider({ Name = "Haze", Flag = "world_atmos_haze", Min = 0, Max = 10, Default = 0, Decimals = 0.01 })
-    Atmos:Toggle({ Name = "Override offset", Flag = "world_atmos_offset_on", Tooltip = "Off keeps the map's own offset" })
-    Atmos:Slider({ Name = "Offset", Flag = "world_atmos_offset", Min = 0, Max = 1, Default = 0, Decimals = 0.01 })
-    Atmo:Dropdown({ Name = "Atmosphere preset", Flag = "world_atmos_preset", Items = ATMOS_ORDER, Default = ATMOS_ORDER[1], Tooltip = "Apply copies the preset into the Atmosphere settings and turns it on" })
-    Atmo:Button({ Name = "Apply atmosphere preset", Callback = function() Util.guard("atmos-preset", World.atmosPreset) end })
-    Atmo:Toggle({ Name = "Mood preset", Flag = "world_sky", Tooltip = "Sets the time of day and atmosphere colours together" }):Settings("Mood preset", 200):Dropdown({ Name = "Preset", Flag = "world_sky_preset", Items = { "Night", "Sunset", "Overcast", "Dusk" }, Default = "Night" })
+            local MapLight = Page:Section({ Name = "Map Lighting", Column = 2 })
+            local MapShadow = MapLight:Toggle({ Name = "Map shadows", Flag = "world_map_shadow", Tooltip = "Global shadows and how soft they are; No shadows / Full bright still win" }):Settings("Map shadows", 230)
+            MapShadow:Toggle({ Name = "Shadows enabled", Flag = "world_map_shadow_on", Default = true })
+            MapShadow:Slider({ Name = "Shadow softness", Flag = "world_map_soft", Min = 0, Max = 1, Default = 0.2, Decimals = 0.01 })
+            local MapSurf = MapLight:Toggle({ Name = "Map surfaces", Flag = "world_map", Tooltip = "Recolours and restyles the map's parts; collision and sizes are never touched" }):Settings("Map surfaces", 240)
+            MapSurf:Toggle({ Name = "Colour tint", Flag = "world_map_tint_on" })
+            pickColor(MapSurf, "Tint", "world_map_tint", Color3.fromRGB(120, 170, 255))
+            MapSurf:Slider({ Name = "Tint strength", Flag = "world_map_tint_k", Min = 0, Max = 1, Default = 0.5, Decimals = 0.01 })
+            MapSurf:Dropdown({ Name = "Material", Flag = "world_map_mat", Items = { "Default", "SmoothPlastic", "Plastic", "Metal", "Neon", "Glass", "ForceField" }, Default = "Default" })
+            MapSurf:Toggle({ Name = "Neon map", Flag = "world_map_neon", Tooltip = "Neon material with the tint (at least 60% strength)" })
+            MapSurf:Toggle({ Name = "Transparency", Flag = "world_map_trans_on", Tooltip = "Only affects solid parts; walls still block shots and movement" })
+            MapSurf:Slider({ Name = "Map transparency", Flag = "world_map_trans", Min = 0, Max = 0.9, Default = 0.3, Decimals = 0.01 })
+            MapSurf:Toggle({ Name = "Reflectance", Flag = "world_map_refl_on" })
+            MapSurf:Slider({ Name = "Map reflectance", Flag = "world_map_refl", Min = 0, Max = 1, Default = 0.3, Decimals = 0.01 })
+            local MapLamps = MapLight:Toggle({ Name = "Map lights", Flag = "world_lights", Tooltip = "Scales the map's own point, spot and surface lights; originals come back when off" }):Settings("Map lights", 240)
+            MapLamps:Slider({ Name = "Brightness", Flag = "world_lights_bright", Min = 0, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x" })
+            MapLamps:Slider({ Name = "Range", Flag = "world_lights_range", Min = 0, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x" })
+            MapLamps:Slider({ Name = "Spot angle", Flag = "world_lights_angle", Min = 0.1, Max = 1.5, Default = 1, Decimals = 0.01, Suffix = "x" })
+            MapLamps:Toggle({ Name = "Light colour", Flag = "world_lights_tint_on" })
+            pickColor(MapLamps, "Colour", "world_lights_tint", Color3.fromRGB(255, 170, 90))
+            MapLamps:Slider({ Name = "Colour strength", Flag = "world_lights_tint_k", Min = 0, Max = 1, Default = 0.5, Decimals = 0.01 })
+            MapLamps:Toggle({ Name = "No light shadows", Flag = "world_lights_noshadow" })
+            MapLamps:Toggle({ Name = "Disable lights", Flag = "world_lights_off" })
 
-    local MapLight = Env:Section({ Name = "Map lighting", Column = 3, Icon = "palette" })
-    local MapShadow = MapLight:Toggle({ Name = "Map shadows", Flag = "world_map_shadow", Tooltip = "Global shadows and how soft they are; No shadows / Full bright still win" }):Settings("Map shadows", 230)
-    MapShadow:Toggle({ Name = "Shadows enabled", Flag = "world_map_shadow_on", Default = true })
-    MapShadow:Slider({ Name = "Shadow softness", Flag = "world_map_soft", Min = 0, Max = 1, Default = 0.2, Decimals = 0.01 })
-    local MapSurf = MapLight:Toggle({ Name = "Map surfaces", Flag = "world_map", Tooltip = "Recolours and restyles the map's parts; collision and sizes are never touched" }):Settings("Map surfaces", 240)
-    MapSurf:Toggle({ Name = "Colour tint", Flag = "world_map_tint_on" })
-    pickColor(MapSurf, "Tint", "world_map_tint", Color3.fromRGB(120, 170, 255))
-    MapSurf:Slider({ Name = "Tint strength", Flag = "world_map_tint_k", Min = 0, Max = 1, Default = 0.5, Decimals = 0.01 })
-    MapSurf:Dropdown({ Name = "Material", Flag = "world_map_mat", Items = { "Default", "SmoothPlastic", "Plastic", "Metal", "Neon", "Glass", "ForceField" }, Default = "Default" })
-    MapSurf:Toggle({ Name = "Neon map", Flag = "world_map_neon", Tooltip = "Neon material with the tint (at least 60% strength)" })
-    MapSurf:Toggle({ Name = "Transparency", Flag = "world_map_trans_on", Tooltip = "Only affects solid parts; walls still block shots and movement" })
-    MapSurf:Slider({ Name = "Map transparency", Flag = "world_map_trans", Min = 0, Max = 0.9, Default = 0.3, Decimals = 0.01 })
-    MapSurf:Toggle({ Name = "Reflectance", Flag = "world_map_refl_on" })
-    MapSurf:Slider({ Name = "Map reflectance", Flag = "world_map_refl", Min = 0, Max = 1, Default = 0.3, Decimals = 0.01 })
-    local MapLamps = MapLight:Toggle({ Name = "Map lights", Flag = "world_lights", Tooltip = "Scales the map's own point, spot and surface lights; originals come back when off" }):Settings("Map lights", 240)
-    MapLamps:Slider({ Name = "Brightness", Flag = "world_lights_bright", Min = 0, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x" })
-    MapLamps:Slider({ Name = "Range", Flag = "world_lights_range", Min = 0, Max = 2, Default = 1, Decimals = 0.01, Suffix = "x" })
-    MapLamps:Slider({ Name = "Spot angle", Flag = "world_lights_angle", Min = 0.1, Max = 1.5, Default = 1, Decimals = 0.01, Suffix = "x" })
-    MapLamps:Toggle({ Name = "Light colour", Flag = "world_lights_tint_on" })
-    pickColor(MapLamps, "Colour", "world_lights_tint", Color3.fromRGB(255, 170, 90))
-    MapLamps:Slider({ Name = "Colour strength", Flag = "world_lights_tint_k", Min = 0, Max = 1, Default = 0.5, Decimals = 0.01 })
-    MapLamps:Toggle({ Name = "No light shadows", Flag = "world_lights_noshadow" })
-    MapLamps:Toggle({ Name = "Disable lights", Flag = "world_lights_off" })
+            local Quick = Page:Section({ Name = "Overrides", Column = 2 })
+            Quick:Toggle({ Name = "Full bright", Flag = "world_fullbright", Tooltip = "Overrides lighting values while on" })
+            Quick:Toggle({ Name = "No shadows", Flag = "world_noshadow" })
+            Quick:Toggle({ Name = "No fog", Flag = "world_nofog" })
+            Quick:Toggle({ Name = "Remove sky", Flag = "world_nosky" })
+        elseif sub == "Fog & Atmosphere" then
+            local Atmo = Page:Section({ Name = "Fog & Atmosphere", Column = 1 })
+            local Fog = Atmo:Toggle({ Name = "Custom fog", Flag = "world_fog" }):Colorpicker({ Name = "Fog", Flag = "world_fog_color", Default = Color3.fromRGB(180, 190, 210), Alpha = 0 }):Settings("Custom fog", 230)
+            Fog:Slider({ Name = "Fog start", Flag = "world_fog_start", Min = 0, Max = 2000, Default = 0, Decimals = 1, Suffix = " studs" })
+            Fog:Slider({ Name = "Fog end", Flag = "world_fog_end", Min = 10, Max = 5000, Default = 1500, Decimals = 1, Suffix = " studs" })
+            local FogGrad = Atmo:Toggle({ Name = "Fog gradient", Flag = "world_fog_grad", Tooltip = "Fades the fog colour between the fog colour above and this one" }):Colorpicker({ Name = "Second fog", Flag = "world_fog_color2", Default = Color3.fromRGB(120, 70, 190), Alpha = 0 }):Settings("Fog gradient", 230)
+            FogGrad:Slider({ Name = "Gradient speed", Flag = "world_fog_grad_speed", Min = 0.1, Max = 6, Default = 1, Decimals = 0.1 })
+            local Atmos = Atmo:Toggle({ Name = "Atmosphere", Flag = "world_atmos" }):Settings("Atmosphere", 230)
+            pickColor(Atmos, "Colour", "world_atmos_color", Color3.fromRGB(199, 199, 199))
+            pickColor(Atmos, "Decay", "world_atmos_decay", Color3.fromRGB(106, 112, 125))
+            Atmos:Slider({ Name = "Density", Flag = "world_atmos_density", Min = 0, Max = 1, Default = 0.3, Decimals = 0.01 })
+            Atmos:Slider({ Name = "Glare", Flag = "world_atmos_glare", Min = 0, Max = 10, Default = 0, Decimals = 0.01 })
+            Atmos:Slider({ Name = "Haze", Flag = "world_atmos_haze", Min = 0, Max = 10, Default = 0, Decimals = 0.01 })
+            Atmos:Toggle({ Name = "Override offset", Flag = "world_atmos_offset_on", Tooltip = "Off keeps the map's own offset" })
+            Atmos:Slider({ Name = "Offset", Flag = "world_atmos_offset", Min = 0, Max = 1, Default = 0, Decimals = 0.01 })
+            local Rb = Atmo:Toggle({ Name = "Colour cycle", Flag = "world_rainbow", Tooltip = "Cycles the chosen colours through the rainbow" }):Settings("Colour cycle", 230)
+            Rb:Dropdown({ Name = "Applies to", Flag = "world_rainbow_targets", Items = { "Ambient", "Fog", "Colour shift", "Atmosphere" }, Multi = true, Default = { "Ambient" } })
+            Rb:Slider({ Name = "Speed", Flag = "world_rainbow_speed", Min = 0.01, Max = 1, Default = 0.1, Decimals = 0.01 })
+            Rb:Slider({ Name = "Saturation", Flag = "world_rainbow_sat", Min = 0, Max = 1, Default = 0.7, Decimals = 0.01 })
 
-    local Quick = Env:Section({ Name = "Quick toggles", Column = 3, Icon = "zap" })
-    Quick:Toggle({ Name = "Full bright", Flag = "world_fullbright", Tooltip = "Overrides lighting values while on" })
-    Quick:Toggle({ Name = "No shadows", Flag = "world_noshadow" })
-    Quick:Toggle({ Name = "No fog", Flag = "world_nofog" })
-    Quick:Toggle({ Name = "Remove sky", Flag = "world_nosky" })
+            local Preset = Page:Section({ Name = "Presets", Column = 2 })
+            Preset:Dropdown({ Name = "Atmosphere", Flag = "world_atmos_preset", Items = ATMOS_ORDER, Default = ATMOS_ORDER[1], Tooltip = "Apply copies the preset into the Atmosphere settings and turns it on" })
+            Preset:Button({ Name = "Apply atmosphere", Callback = function() Util.guard("atmos-preset", World.atmosPreset) end })
+            Preset:Toggle({ Name = "Mood", Flag = "world_sky", Tooltip = "Sets the time of day and atmosphere colours together" }):Settings("Mood preset", 200):Dropdown({ Name = "Preset", Flag = "world_sky_preset", Items = { "Night", "Sunset", "Overcast", "Dusk" }, Default = "Night" })
+        else
+            local Wx = Page:Section({ Name = "Weather", Column = 1 })
+            Wx:Toggle({ Name = "Enabled", Flag = "world_weather", Tooltip = "Particles follow you in map-anchored cells and only fall where the sky is open above; Cover whole map replaces that with cells over the whole map" })
+            Wx:Depends({ { "world_weather", true } }, function(box)
+                box:Dropdown({ Name = "Type", Flag = "world_weather_preset", Items = WEATHER_NAMES, Default = "Snow" })
+                box:Slider({ Name = "Density", Flag = "world_weather_amount", Min = 0.1, Max = 3, Default = 1, Decimals = 0.05 })
+                box:Slider({ Name = "Speed", Flag = "world_weather_speed", Min = 0.2, Max = 3, Default = 1, Decimals = 0.05 })
+                box:Slider({ Name = "Particle size", Flag = "world_weather_size", Min = 0.3, Max = 3, Default = 1, Decimals = 0.05 })
+                box:Toggle({ Name = "Custom colour", Flag = "world_weather_custom", Tooltip = "Overrides the colour each weather type comes with" }):Colorpicker({ Name = "Weather", Flag = "world_weather_color", Default = WHITE })
+            end)
 
-    local SkySub = Subs.Sky
-    local Box = SkySub:Section({ Name = "Skybox", Column = 1, Icon = "moon" })
-    local Skybox = Box:Toggle({ Name = "Custom skybox", Flag = "world_skybox", Tooltip = "Replaces the sky textures; the original sky comes back when this is off" }):Settings("Custom skybox", 230)
-    Skybox:Dropdown({ Name = "Skybox", Flag = "world_sky_box", Items = SKY_CHOICES, Default = SKY_CHOICES[1], Searchable = true })
-    Skybox:Toggle({ Name = "Rotate skybox", Flag = "world_sky_spin" })
-    Skybox:Slider({ Name = "Rotation speed", Flag = "world_sky_spin_speed", Min = -60, Max = 60, Default = 6, Decimals = 0.1, Suffix = " deg/s" })
-    local Asset = SkySub:Section({ Name = "Skybox asset", Column = 1, Icon = "link" })
-    Asset:Input({ Name = "Asset ID / store link", Flag = "world_sky_asset", Placeholder = "id or create.roblox.com/store/asset/<id>" })
-    Asset:Button({ Name = "Apply", Callback = function() Util.guard("sky-asset", World.applyAsset) end })
-    Asset:Toggle({ Name = "Apply model lighting", Flag = "world_sky_asset_light", Tooltip = "Also uses the Atmosphere, Bloom, Colour correction and Sun rays inside the sky model; they are undone when this or the skybox is off" })
-    Asset:Button({ Name = "Save", Callback = function() task.spawn(Util.guard, "sky-asset-save", World.saveAsset) end })
-    Asset:Toggle({ Name = "Debug sky loads", Flag = "world_sky_debug", Tooltip = "Prints which loader fetched each sky asset and what was inside it to the console (F9)" })
-    local Cloud = SkySub:Section({ Name = "Clouds", Column = 1, Icon = "cloud" })
-    local Clouds = Cloud:Toggle({ Name = "Clouds", Flag = "world_clouds" }):Settings("Clouds", 230)
-    pickColor(Clouds, "Clouds", "world_clouds_color", WHITE)
-    Clouds:Slider({ Name = "Cover", Flag = "world_clouds_cover", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01 })
-    Clouds:Slider({ Name = "Density", Flag = "world_clouds_density", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01 })
-    local Own = SkySub:Section({ Name = "Custom skybox ids", Column = 2, Icon = "moon" })
-    Own:Toggle({ Name = "Resolve decal ids", Flag = "world_sky_resolve", Default = true, Tooltip = "Decal ids are not image ids; this looks up the image inside the decal (needs GetObjects)" })
-    Own:Input({ Name = "Custom ids (1 or 6)", Flag = "world_sky_custom", Placeholder = "1 or 6 ids: up down front back left right" })
-    Own:Input({ Name = "Single image (all faces)", Flag = "world_sky_single", Placeholder = "id, rbxassetid:// or roblox.com link" })
-    Own:Input({ Name = "Custom sky: Back", Flag = "world_sky_f_bk", Placeholder = "id or link" })
-    Own:Input({ Name = "Custom sky: Down", Flag = "world_sky_f_dn", Placeholder = "id or link" })
-    Own:Input({ Name = "Custom sky: Front", Flag = "world_sky_f_ft", Placeholder = "id or link" })
-    Own:Input({ Name = "Custom sky: Left", Flag = "world_sky_f_lf", Placeholder = "id or link" })
-    Own:Input({ Name = "Custom sky: Right", Flag = "world_sky_f_rt", Placeholder = "id or link" })
-    Own:Input({ Name = "Custom sky: Up", Flag = "world_sky_f_up", Placeholder = "id or link" })
-    local Saved = SkySub:Section({ Name = "Saved skyboxes", Column = 3, Icon = "layers" })
-    Saved:Input({ Name = "Name", Flag = "world_sky_save_name", Placeholder = "name for the current skybox" })
-    Saved:Button({ Name = "Save current skybox", Callback = function() Util.guard("sky-save", World.saveSky) end })
-    Saved:Dropdown({ Name = "Saved set", Flag = "world_sky_saved_pick", Items = { "None" }, Default = "None" })
-    Saved:Button({ Name = "Delete selected", Callback = function() Util.guard("sky-delete", World.deleteSky) end })
-    Saved:Input({ Name = "Stored sets", Flag = "world_sky_saved", Placeholder = "name|6 ids; ..." })
-    local Bodies = SkySub:Section({ Name = "Sun, moon and stars", Column = 3, Icon = "sun" })
-    local Sky = Bodies:Toggle({ Name = "Override", Flag = "world_sky_objects" }):Settings("Sun, moon and stars", 230)
-    Sky:Slider({ Name = "Stars", Flag = "world_sky_stars", Min = 0, Max = 5000, Default = 3000, Decimals = 1 })
-    Sky:Slider({ Name = "Sun size", Flag = "world_sky_sun", Min = 0, Max = 60, Default = 21, Decimals = 1, Suffix = " deg" })
-    Sky:Slider({ Name = "Moon size", Flag = "world_sky_moon", Min = 0, Max = 60, Default = 11, Decimals = 1, Suffix = " deg" })
-    Sky:Toggle({ Name = "Show sun and moon", Flag = "world_sky_bodies", Default = true })
-    local Dyn = SkySub:Section({ Name = "Dynamic sky", Column = 3, Icon = "sparkles" })
-    local DynSet = Dyn:Toggle({ Name = "Dynamic sky", Flag = "world_dsky", Tooltip = "Animated sky layers around the camera on top of any skybox, with slow atmosphere, colour and bloom changes; everything is undone when off" }):Settings("Dynamic sky", 230)
-    DynSet:Slider({ Name = "Speed", Flag = "world_dsky_speed", Min = 0.1, Max = 4, Default = 1, Decimals = 0.05 })
-    DynSet:Slider({ Name = "Intensity", Flag = "world_dsky_int", Min = 0.1, Max = 2, Default = 1, Decimals = 0.05 })
-    DynSet:Slider({ Name = "Star density", Flag = "world_dsky_stars", Min = 0, Max = 3, Default = 1, Decimals = 0.05 })
-    DynSet:Slider({ Name = "Shooting stars", Flag = "world_dsky_shoot", Min = 0, Max = 30, Default = 6, Decimals = 1, Suffix = " /min" })
-    pickColor(DynSet, "Colour tint", "world_dsky_tint", WHITE)
-    Dyn:Dropdown({ Name = "Sky preset", Flag = "world_dsky_preset", Items = DynSky.names, Default = "Aurora" })
+            local Cover = Page:Section({ Name = "Coverage", Column = 2 })
+            local mapGear = Cover:Toggle({ Name = "Cover whole map", Flag = "world_weather_map", Tooltip = "Weather over the whole map only; the cells that follow you are switched off and come back when this is off. Cells grow so the count stays under the cap" }):Settings("Whole map", 200)
+            mapGear:Slider({ Name = "Max cells", Flag = "world_weather_map_cap", Min = 16, Max = 400, Default = 100, Decimals = 1, Tooltip = "More cells = finer roof detection but more emitters" })
+            mapGear:Slider({ Name = "Clear radius around player", Flag = "world_weather_clear_radius", Min = 0, Max = 150, Default = 40, Decimals = 1, Suffix = " studs", Tooltip = "Cells this close to you stay empty so nothing falls on or above you; 0 = off" })
+            Cover:Slider({ Name = "Range", Flag = "world_weather_range", Min = 1, Max = 3, Default = 2, Decimals = 1, Suffix = " cells", Tooltip = "Rings of 28 stud cells around you; unused while Cover whole map is on" })
+            Cover:Slider({ Name = "Spawn height", Flag = "world_weather_height", Min = 10, Max = 80, Default = 35, Decimals = 1, Suffix = " studs" })
 
-    local Wx = Subs.Weather:Section({ Name = "Weather", Column = 1, Icon = "cloud" })
-    Wx:Toggle({ Name = "Enabled", Flag = "world_weather", Tooltip = "Particles follow you in map-anchored cells and only fall where the sky is open above; Cover whole map replaces that with cells over the whole map" })
-    Wx:Dropdown({ Name = "Type", Flag = "world_weather_preset", Items = WEATHER_NAMES, Default = "Snow" })
-    Wx:Slider({ Name = "Density", Flag = "world_weather_amount", Min = 0.1, Max = 3, Default = 1, Decimals = 0.05 })
-    Wx:Slider({ Name = "Speed", Flag = "world_weather_speed", Min = 0.2, Max = 3, Default = 1, Decimals = 0.05 })
-    Wx:Slider({ Name = "Particle size", Flag = "world_weather_size", Min = 0.3, Max = 3, Default = 1, Decimals = 0.05 })
-    local Cover = Subs.Weather:Section({ Name = "Coverage", Column = 2, Icon = "map" })
-    local mapGear = Cover:Toggle({ Name = "Cover whole map", Flag = "world_weather_map", Tooltip = "Weather over the whole map only; the cells that follow you are switched off and come back when this is off. Cells grow so the count stays under the cap" }):Settings("Whole map", 200)
-    mapGear:Slider({ Name = "Max cells", Flag = "world_weather_map_cap", Min = 16, Max = 400, Default = 100, Decimals = 1, Tooltip = "More cells = finer roof detection but more emitters" })
-    mapGear:Slider({ Name = "Clear radius around player", Flag = "world_weather_clear_radius", Min = 0, Max = 150, Default = 40, Decimals = 1, Suffix = " studs", Tooltip = "Cells this close to you stay empty so nothing falls on or above you; 0 = off" })
-    Cover:Slider({ Name = "Range", Flag = "world_weather_range", Min = 1, Max = 3, Default = 2, Decimals = 1, Suffix = " cells", Tooltip = "Rings of 28 stud cells around you; unused while Cover whole map is on" })
-    Cover:Slider({ Name = "Spawn height", Flag = "world_weather_height", Min = 10, Max = 80, Default = 35, Decimals = 1, Suffix = " studs" })
-    local Wind = Subs.Weather:Section({ Name = "Wind and colour", Column = 3, Icon = "cloud" })
-    Wind:Slider({ Name = "Wind strength", Flag = "world_weather_wind", Min = 0, Max = 30, Default = 4, Decimals = 0.1 })
-    Wind:Slider({ Name = "Wind direction", Flag = "world_weather_wind_dir", Min = 0, Max = 360, Default = 0, Decimals = 1, Suffix = " deg" })
-    Wind:Toggle({ Name = "Custom colour", Flag = "world_weather_custom", Tooltip = "Overrides the colour each weather type comes with" }):Colorpicker({ Name = "Weather", Flag = "world_weather_color", Default = WHITE })
+            local Wind = Page:Section({ Name = "Wind", Column = 2 })
+            Wind:Slider({ Name = "Strength", Flag = "world_weather_wind", Min = 0, Max = 30, Default = 4, Decimals = 0.1 })
+            Wind:Slider({ Name = "Direction", Flag = "world_weather_wind_dir", Min = 0, Max = 360, Default = 0, Decimals = 1, Suffix = " deg" })
+        end
+    end)
 
-    local Fx = Subs["Post-processing"]
-    local Screen = Fx:Section({ Name = "Colour correction", Column = 1, Icon = "palette" })
-    local Cc = Screen:Toggle({ Name = "Enabled", Flag = "world_cc" }):Settings("Colour correction", 230)
-    pickColor(Cc, "Tint", "world_cc_tint", WHITE)
-    Cc:Slider({ Name = "Saturation", Flag = "world_cc_sat", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
-    Cc:Slider({ Name = "Contrast", Flag = "world_cc_con", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
-    Cc:Slider({ Name = "Brightness", Flag = "world_cc_bri", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
-    local Bloom = Fx:Section({ Name = "Bloom and sun rays", Column = 2, Icon = "sun" })
-    local Bl = Bloom:Toggle({ Name = "Bloom", Flag = "world_bloom" }):Settings("Bloom", 230)
-    Bl:Slider({ Name = "Intensity", Flag = "world_bloom_i", Min = 0, Max = 3, Default = 0.4, Decimals = 0.01 })
-    Bl:Slider({ Name = "Size", Flag = "world_bloom_s", Min = 0, Max = 56, Default = 24, Decimals = 0.1 })
-    Bl:Slider({ Name = "Threshold", Flag = "world_bloom_t", Min = 0, Max = 2, Default = 0.95, Decimals = 0.01 })
-    local Rays = Bloom:Toggle({ Name = "Sun rays", Flag = "world_rays" }):Settings("Sun rays", 230)
-    Rays:Slider({ Name = "Ray intensity", Flag = "world_rays_i", Min = 0, Max = 1, Default = 0.25, Decimals = 0.01 })
-    Rays:Slider({ Name = "Ray spread", Flag = "world_rays_s", Min = 0, Max = 1, Default = 1, Decimals = 0.01 })
-    local Blur = Fx:Section({ Name = "Depth of field and blur", Column = 3, Icon = "scan" })
-    local Dof = Blur:Toggle({ Name = "Depth of field", Flag = "world_dof" }):Settings("Depth of field", 230)
-    Dof:Slider({ Name = "Focus distance", Flag = "world_dof_focus", Min = 0, Max = 500, Default = 50, Decimals = 1, Suffix = " studs" })
-    Dof:Slider({ Name = "In focus radius", Flag = "world_dof_radius", Min = 0, Max = 200, Default = 30, Decimals = 1, Suffix = " studs" })
-    Dof:Slider({ Name = "Near blur", Flag = "world_dof_near", Min = 0, Max = 1, Default = 0.5, Decimals = 0.01 })
-    Dof:Slider({ Name = "Far blur", Flag = "world_dof_far", Min = 0, Max = 1, Default = 0.5, Decimals = 0.01 })
-    Blur:Toggle({ Name = "Screen blur", Flag = "world_blur" }):Settings("Screen blur", 200):Slider({ Name = "Blur size", Flag = "world_blur_size", Min = 0, Max = 56, Default = 8, Decimals = 0.1 })
+    Pages.World.Sky:Build(function(sub, Page)
+        if sub == "Skybox" then
+            local Box = Page:Section({ Name = "Skybox", Column = 1 })
+            local Skybox = Box:Toggle({ Name = "Custom skybox", Flag = "world_skybox", Tooltip = "Replaces the sky textures; the original sky comes back when this is off" }):Settings("Custom skybox", 230)
+            Box:Depends({ { "world_skybox", true } }, function(sky)
+                sky:Dropdown({ Name = "Skybox", Flag = "world_sky_box", Items = SKY_CHOICES, Default = SKY_CHOICES[1], Searchable = true })
+            end)
+            Skybox:Toggle({ Name = "Rotate skybox", Flag = "world_sky_spin" })
+            Skybox:Slider({ Name = "Rotation speed", Flag = "world_sky_spin_speed", Min = -60, Max = 60, Default = 6, Decimals = 0.1, Suffix = " deg/s" })
+            local Clouds = Box:Toggle({ Name = "Clouds", Flag = "world_clouds" }):Colorpicker({ Name = "Clouds", Flag = "world_clouds_color", Default = WHITE, Alpha = 0 }):Settings("Clouds", 230)
+            Clouds:Slider({ Name = "Cover", Flag = "world_clouds_cover", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01 })
+            Clouds:Slider({ Name = "Density", Flag = "world_clouds_density", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01 })
+            local Sky = Box:Toggle({ Name = "Sun, moon and stars", Flag = "world_sky_objects" }):Settings("Sun, moon and stars", 230)
+            Sky:Slider({ Name = "Stars", Flag = "world_sky_stars", Min = 0, Max = 5000, Default = 3000, Decimals = 1 })
+            Sky:Slider({ Name = "Sun size", Flag = "world_sky_sun", Min = 0, Max = 60, Default = 21, Decimals = 1, Suffix = " deg" })
+            Sky:Slider({ Name = "Moon size", Flag = "world_sky_moon", Min = 0, Max = 60, Default = 11, Decimals = 1, Suffix = " deg" })
+            Sky:Toggle({ Name = "Show sun and moon", Flag = "world_sky_bodies", Default = true })
+
+            local Dyn = Page:Section({ Name = "Dynamic Sky", Column = 2 })
+            local DynSet = Dyn:Toggle({ Name = "Enabled", Flag = "world_dsky", Tooltip = "Animated sky layers around the camera on top of any skybox, with slow atmosphere, colour and bloom changes; everything is undone when off" }):Settings("Dynamic sky", 230)
+            DynSet:Slider({ Name = "Speed", Flag = "world_dsky_speed", Min = 0.1, Max = 4, Default = 1, Decimals = 0.05 })
+            DynSet:Slider({ Name = "Intensity", Flag = "world_dsky_int", Min = 0.1, Max = 2, Default = 1, Decimals = 0.05 })
+            DynSet:Slider({ Name = "Star density", Flag = "world_dsky_stars", Min = 0, Max = 3, Default = 1, Decimals = 0.05 })
+            DynSet:Slider({ Name = "Shooting stars", Flag = "world_dsky_shoot", Min = 0, Max = 30, Default = 6, Decimals = 1, Suffix = " /min" })
+            pickColor(DynSet, "Colour tint", "world_dsky_tint", WHITE)
+            Dyn:Dropdown({ Name = "Preset", Flag = "world_dsky_preset", Items = DynSky.names, Default = "Aurora" })
+        else
+            local Own = Page:Section({ Name = "Custom IDs", Column = 1 })
+            Own:Toggle({ Name = "Resolve decal ids", Flag = "world_sky_resolve", Default = true, Tooltip = "Decal ids are not image ids; this looks up the image inside the decal (needs GetObjects)" })
+            Own:Input({ Name = "Custom ids (1 or 6)", Flag = "world_sky_custom", Placeholder = "1 or 6 ids: up down front back left right" })
+            Own:Input({ Name = "Single image (all faces)", Flag = "world_sky_single", Placeholder = "id, rbxassetid:// or roblox.com link" })
+
+            local Faces = Page:Section({ Name = "Faces", Column = 1 })
+            Faces:Input({ Name = "Up", Flag = "world_sky_f_up", Placeholder = "id or link" })
+            Faces:Input({ Name = "Down", Flag = "world_sky_f_dn", Placeholder = "id or link" })
+            Faces:Input({ Name = "Front", Flag = "world_sky_f_ft", Placeholder = "id or link" })
+            Faces:Input({ Name = "Back", Flag = "world_sky_f_bk", Placeholder = "id or link" })
+            Faces:Input({ Name = "Left", Flag = "world_sky_f_lf", Placeholder = "id or link" })
+            Faces:Input({ Name = "Right", Flag = "world_sky_f_rt", Placeholder = "id or link" })
+
+            local Asset = Page:Section({ Name = "Skybox Asset", Column = 2 })
+            Asset:Input({ Name = "Asset ID / store link", Flag = "world_sky_asset", Placeholder = "id or create.roblox.com/store/asset/<id>" })
+            Asset:Button({ Name = "Apply", Callback = function() Util.guard("sky-asset", World.applyAsset) end })
+            Asset:Toggle({ Name = "Apply model lighting", Flag = "world_sky_asset_light", Tooltip = "Also uses the Atmosphere, Bloom, Colour correction and Sun rays inside the sky model; they are undone when this or the skybox is off" })
+            Asset:Button({ Name = "Save", Callback = function() task.spawn(Util.guard, "sky-asset-save", World.saveAsset) end })
+
+            local Saved = Page:Section({ Name = "Saved Skyboxes", Column = 2 })
+            Saved:Input({ Name = "Name", Flag = "world_sky_save_name", Placeholder = "name for the current skybox" })
+            Saved:Button({ Name = "Save current skybox", Callback = function() Util.guard("sky-save", World.saveSky) end })
+            Saved:Dropdown({ Name = "Saved set", Flag = "world_sky_saved_pick", Items = { "None" }, Default = "None" })
+            Saved:Button({ Name = "Delete selected", Callback = function() Util.guard("sky-delete", World.deleteSky) end })
+            Saved:Input({ Name = "Stored sets", Flag = "world_sky_saved", Placeholder = "name|6 ids; ..." })
+        end
+    end)
+
+    local Post = Pages.World["Post-processing"]
     do
-        local Grading = Fx:Section({ Name = "Colour grading", Column = 1, Icon = "sparkles" })
+        local Grading = Post:Section({ Name = "Colour Grading", Column = 1 })
         local gradeOpts = Grading:Toggle({ Name = "Enabled", Flag = "world_grade", Tooltip = "Full-screen HLSL grade on Potassium; elsewhere it falls back to Roblox colour correction or does nothing" }):Settings("Colour grading", 240)
         gradeOpts:Toggle({ Name = "Roblox fallback", Flag = "world_grade_fallback", Default = true, Tooltip = "Without shader support, approximates exposure, contrast, saturation and white balance with a ColorCorrectionEffect" })
         gradeOpts:Toggle({ Name = "Hide while menu is open", Flag = "world_grade_menu", Tooltip = "The shader also grades Roblox GUI, this menu included" })
@@ -15960,35 +16789,28 @@ do
         Split:Slider({ Name = "Highlight strength", Flag = "world_grade_split_h", Min = 0, Max = 1, Default = 0.2, Decimals = 0.01 })
         Split:Slider({ Name = "Balance", Flag = "world_grade_split_bal", Min = -0.5, Max = 0.5, Default = 0, Decimals = 0.01, Tooltip = "Negative gives the shadow colour more of the image" })
     end
-    local Rainbow = Env:Section({ Name = "Colour cycle", Column = 2, Icon = "palette" })
-    local Rb = Rainbow:Toggle({ Name = "Rainbow", Flag = "world_rainbow", Tooltip = "Cycles the chosen colours through the rainbow" }):Settings("Rainbow", 230)
-    Rb:Dropdown({ Name = "Applies to", Flag = "world_rainbow_targets", Items = { "Ambient", "Fog", "Colour shift", "Atmosphere" }, Multi = true, Default = { "Ambient" } })
-    Rb:Slider({ Name = "Speed", Flag = "world_rainbow_speed", Min = 0.01, Max = 1, Default = 0.1, Decimals = 0.01 })
-    Rb:Slider({ Name = "Saturation", Flag = "world_rainbow_sat", Min = 0, Max = 1, Default = 0.7, Decimals = 0.01 })
 
-    local Cam = Subs.Crosshair
-    local Cross = Cam:Section({ Name = "Crosshair", Column = 1, Icon = "crosshair" })
-    local Ch = Cross:Toggle({ Name = "Custom crosshair", Flag = "cross_on" }):Settings("Crosshair", 230)
-    pickColor(Ch, "Crosshair", "cross_color", Color3.fromRGB(120, 255, 170))
-    Ch:Toggle({ Name = "Hide game crosshair", Flag = "cross_hide_game", Tooltip = "Hides Phantom Forces' own hipfire crosshair while Custom crosshair is on; it comes back when either is turned off" })
-    Ch:Toggle({ Name = "Attach to barrel", Flag = "cross_barrel", Tooltip = "Draws the crosshair at the weapon barrel instead of the screen centre" })
-    Ch:Dropdown({ Name = "Attach point", Flag = "cross_barrel_pt", Items = { "Aim hit", "Muzzle" }, Default = "Aim hit", Tooltip = "Aim hit is where the barrel is pointing; Muzzle is the barrel tip" })
-    Ch:Slider({ Name = "Length", Flag = "cross_len", Min = 1, Max = 40, Default = 8, Decimals = 1, Suffix = " px" })
-    Ch:Slider({ Name = "Thickness", Flag = "cross_thick", Min = 1, Max = 6, Default = 2, Decimals = 1, Suffix = " px" })
-    Ch:Slider({ Name = "Gap", Flag = "cross_gap", Min = 0, Max = 30, Default = 5, Decimals = 1, Suffix = " px" })
-    Ch:Toggle({ Name = "Outline", Flag = "cross_outline", Default = true })
-    Ch:Toggle({ Name = "Centre dot", Flag = "cross_dot" })
-    Ch:Toggle({ Name = "T style", Flag = "cross_t", Tooltip = "Leaves out the top arm" })
-    local Motion = Cam:Section({ Name = "Crosshair motion", Column = 3, Icon = "refresh-cw" })
-    local Spin = Motion:Toggle({ Name = "Spin", Flag = "cross_spin" }):Settings("Spin", 200)
-    Spin:Slider({ Name = "Spin speed", Flag = "cross_spin_speed", Min = -360, Max = 360, Default = 90, Decimals = 1, Suffix = " deg/s" })
-    local Pulse = Motion:Toggle({ Name = "Pulse gap", Flag = "cross_pulse" }):Settings("Pulse gap", 230)
-    Pulse:Slider({ Name = "Pulse range", Flag = "cross_pulse_range", Min = 0, Max = 30, Default = 8, Decimals = 1, Suffix = " px" })
-    Pulse:Slider({ Name = "Pulse speed", Flag = "cross_pulse_speed", Min = 0.2, Max = 10, Default = 3, Decimals = 0.1 })
+    local Effects = Post:Section({ Name = "Effects", Column = 2 })
+    local Cc = Effects:Toggle({ Name = "Colour correction", Flag = "world_cc" }):Colorpicker({ Name = "Tint", Flag = "world_cc_tint", Default = WHITE, Alpha = 0 }):Settings("Colour correction", 230)
+    Cc:Slider({ Name = "Saturation", Flag = "world_cc_sat", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
+    Cc:Slider({ Name = "Contrast", Flag = "world_cc_con", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
+    Cc:Slider({ Name = "Brightness", Flag = "world_cc_bri", Min = -1, Max = 1, Default = 0, Decimals = 0.01 })
+    local Bl = Effects:Toggle({ Name = "Bloom", Flag = "world_bloom" }):Settings("Bloom", 230)
+    Bl:Slider({ Name = "Intensity", Flag = "world_bloom_i", Min = 0, Max = 3, Default = 0.4, Decimals = 0.01 })
+    Bl:Slider({ Name = "Size", Flag = "world_bloom_s", Min = 0, Max = 56, Default = 24, Decimals = 0.1 })
+    Bl:Slider({ Name = "Threshold", Flag = "world_bloom_t", Min = 0, Max = 2, Default = 0.95, Decimals = 0.01 })
+    local Rays = Effects:Toggle({ Name = "Sun rays", Flag = "world_rays" }):Settings("Sun rays", 230)
+    Rays:Slider({ Name = "Ray intensity", Flag = "world_rays_i", Min = 0, Max = 1, Default = 0.25, Decimals = 0.01 })
+    Rays:Slider({ Name = "Ray spread", Flag = "world_rays_s", Min = 0, Max = 1, Default = 1, Decimals = 0.01 })
+    local Dof = Effects:Toggle({ Name = "Depth of field", Flag = "world_dof" }):Settings("Depth of field", 230)
+    Dof:Slider({ Name = "Focus distance", Flag = "world_dof_focus", Min = 0, Max = 500, Default = 50, Decimals = 1, Suffix = " studs" })
+    Dof:Slider({ Name = "In focus radius", Flag = "world_dof_radius", Min = 0, Max = 200, Default = 30, Decimals = 1, Suffix = " studs" })
+    Dof:Slider({ Name = "Near blur", Flag = "world_dof_near", Min = 0, Max = 1, Default = 0.5, Decimals = 0.01 })
+    Dof:Slider({ Name = "Far blur", Flag = "world_dof_far", Min = 0, Max = 1, Default = 0.5, Decimals = 0.01 })
+    Effects:Toggle({ Name = "Screen blur", Flag = "world_blur" }):Settings("Screen blur", 200):Slider({ Name = "Blur size", Flag = "world_blur_size", Min = 0, Max = 56, Default = 8, Decimals = 0.1 })
 end
 
 do
-    local Subs = Pages.FX:SubTabs({ { "Hits", "target" }, { "Kills", "skull" }, { "Bullets", "zap" } })
     local function pickColor(popup, label, flagName, default, alpha)
         popup:Label({ Name = label }):Colorpicker({ Name = label, Flag = flagName, Default = default, Alpha = alpha or 0 })
     end
@@ -16012,183 +16834,190 @@ do
         return option
     end
 
-    local Hits = Subs.Hits
-    local Marker = Hits:Section({ Name = "Hit marker", Column = 1, Icon = "crosshair" })
-    local MarkerMore = Marker:Toggle({ Name = "Hit marker", Flag = "hit_marker", Tooltip = "Drawn at the crosshair whenever the game registers one of your hits" }):Colorpicker({ Name = "Marker", Flag = "hit_marker_color", Default = WHITE, Alpha = 0 }):Colorpicker({ Name = "Headshot", Flag = "hit_marker_head", Default = Color3.fromRGB(255, 70, 70), Alpha = 0 }):Settings("Hit marker", 240)
-    Marker:Dropdown({ Name = "Style", Flag = "hit_marker_style", Items = Feedback.styles, Default = "Classic X" })
-    Marker:Dropdown({ Name = "Animation", Flag = "hit_marker_anim", Items = Feedback.anims, Default = "Expand" })
-    Marker:Slider({ Name = "Size", Flag = "hit_marker_size", Min = 4, Max = 24, Default = 9, Decimals = 1, Suffix = " px" })
-    Marker:Slider({ Name = "Duration", Flag = "hit_marker_time", Min = 0.1, Max = 1.2, Default = 0.4, Decimals = 0.01, Suffix = " s" })
-    Marker:Toggle({ Name = "Kill marker", Flag = "hit_marker_kill", Tooltip = "Bigger marker in its own colour when the hit kills" }):Colorpicker({ Name = "Kill", Flag = "hit_marker_kill_color", Default = Color3.fromRGB(255, 190, 60), Alpha = 0 })
-    Marker:Toggle({ Name = "3D at hit position", Flag = "hit_marker_3d", Tooltip = "Draws each marker where the bullet hit the player instead of at the crosshair" })
-    Marker:Toggle({ Name = "Hide the game's marker", Flag = "hit_hide_game" })
-    MarkerMore:Slider({ Name = "Thickness", Flag = "hit_marker_thick", Min = 1, Max = 5, Default = 1, Decimals = 1, Suffix = " px" })
-    MarkerMore:Slider({ Name = "Gap", Flag = "hit_marker_gap", Min = 0, Max = 20, Default = 3, Decimals = 1, Suffix = " px" })
-    MarkerMore:Toggle({ Name = "Outline", Flag = "hit_marker_outline", Default = true })
-    MarkerMore:Toggle({ Name = "Glow", Flag = "hit_marker_glow", Default = true, Tooltip = "Soft wide pass under each stroke" })
-    MarkerMore:Toggle({ Name = "Headshot and kill ring", Flag = "hit_marker_ring", Default = true })
-    MarkerMore:Depends({ { "hit_marker_kill", true } }, function(box)
-        box:Slider({ Name = "Kill marker size", Flag = "hit_marker_kill_size", Min = 1, Max = 3, Default = 1.5, Decimals = 0.05, Suffix = "x" })
-    end)
-    MarkerMore:Toggle({ Name = "Skull on kill", Flag = "hit_marker_skull", Tooltip = "Replaces the marker with a skull when the hit kills" })
-    local Hc = Hits:Section({ Name = "Hit chams", Column = 1, Icon = "user" })
-    local HcMore = Hc:Toggle({ Name = "Hit chams", Flag = "hit_cham_on", Tooltip = "Flashes a local copy of the body you hit, built from adornments. Only your own bullet hits on enemies" }):Colorpicker({ Name = "Hit cham", Flag = "hit_cham_color", Default = Color3.fromRGB(255, 70, 110), Alpha = 0.35 }):Settings("Hit chams", 240)
-    Hc:Dropdown({ Name = "Look", Flag = "hit_cham_look", Items = { "Solid", "Glow", "Wireframe" }, Default = "Solid" })
-    Hc:Dropdown({ Name = "Fade style", Flag = "hit_cham_fade", Items = { "Linear", "Pop", "Pulse" }, Default = "Linear" })
-    Hc:Slider({ Name = "Duration", Flag = "hit_cham_time", Min = 0.1, Max = 3, Default = 0.8, Decimals = 0.05, Suffix = " s" })
-    Hc:Toggle({ Name = "Hit part only", Flag = "hit_cham_part", Tooltip = "Only the body part the bullet hit instead of the whole body" })
-    Hc:Toggle({ Name = "Follow player", Flag = "hit_cham_follow", Tooltip = "Off keeps the pose from the moment of the hit; on moves with the player while it fades" })
-    HcMore:Toggle({ Name = "Always on top", Flag = "hit_cham_top", Default = true })
-    HcMore:Toggle({ Name = "Outline", Flag = "hit_cham_outline", Tooltip = "A second, slightly larger layer around each part" })
-    HcMore:Depends({ { "hit_cham_outline", true } }, function(box)
-        pickColor(box, "Outline colour", "hit_cham_outline_color", WHITE, 0.4)
-    end)
-    HcMore:Slider({ Name = "Max at once", Flag = "hit_cham_max", Min = 1, Max = 12, Default = 12, Decimals = 1, Tooltip = "The oldest cham is removed first" })
-    hidden("hit_cham_fx", "Dropdown", {}, HitFx.legacy):OnChanged(function(value)
-        if next(value) ~= nil then HitFx.pending = true end
-    end)
-    hidden("hit_cham_fx_amount", "Slider", 1)
-    local HitSnd = Hits:Section({ Name = "Hit sound", Column = 3, Icon = "music" })
-    HitSnd:Toggle({ Name = "Hit sound", Flag = "hit_snd" })
-    HitSnd:Dropdown({ Name = "Sound", Flag = "hit_snd_id", Items = HIT_SOUND_ORDER, Default = "Gamesense", Searchable = true })
-    HitSnd:Slider({ Name = "Volume", Flag = "hit_snd_vol", Min = 0.1, Max = 5, Default = 1.5, Decimals = 0.01 })
-    HitSnd:Slider({ Name = "Pitch", Flag = "hit_snd_pitch", Min = 0.5, Max = 2, Default = 1, Decimals = 0.01 })
-    HitSnd:Toggle({ Name = "Different on headshot", Flag = "hit_snd_head" })
-    HitSnd:Dropdown({ Name = "Headshot sound", Flag = "hit_snd_head_id", Items = HIT_SOUND_ORDER, Default = "Alt Headshot kill", Searchable = true })
-    HitSnd:Slider({ Name = "Max length", Flag = "hit_snd_max", Min = 0, Max = 3, Default = 0.6, Decimals = 0.05, Suffix = " s", Tooltip = "Stops long sounds (Glass Tink is about 4 s) after this long; 0 plays the whole sound" })
-    HitSnd:Input({ Name = "Custom sound id", Flag = "hit_snd_custom", Placeholder = "id or link, used when Sound is Custom" })
-    HitSnd:Button({ Name = "Preview", Callback = function() Util.guard("hit-preview", Feedback.preview, "hit_snd", "Gamesense") end })
-    local HitEffects = Hits:Section({ Name = "Hit effects", Column = 2, Icon = "sparkles" })
-    local HfMore = HitEffects:Toggle({ Name = "Hit effects", Flag = "hit_fx_on", Tooltip = "Local particle effects where your bullets hit enemies, separate from hit chams" }):Colorpicker({ Name = "Hit effect", Flag = "hit_fx_color", Default = Color3.fromRGB(255, 120, 80), Alpha = 0 }):Settings("Hit effects", 240)
-    HitEffects:Dropdown({ Name = "Effects", Flag = "hit_fx_list", Items = HitFx.names, Multi = true, Default = { "Sparks", "Glow burst" }, Tooltip = "Pick several to layer them" })
-    HitEffects:Slider({ Name = "Size", Flag = "hit_fx_size", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x" })
-    HitEffects:Slider({ Name = "Amount", Flag = "hit_fx_amount", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x" })
-    HitEffects:Slider({ Name = "Lifetime", Flag = "hit_fx_time", Min = 0.3, Max = 2.5, Default = 1, Decimals = 0.05, Suffix = "x" })
-    HitEffects:Toggle({ Name = "Headshots only", Flag = "hit_fx_head" })
-    HitEffects:Dropdown({ Name = "Position", Flag = "hit_fx_at", Items = { "Hit point", "Body centre" }, Default = "Hit point" })
-    HfMore:Slider({ Name = "Max at once", Flag = "hit_fx_max", Min = 1, Max = 16, Default = 12, Decimals = 1, Tooltip = "The oldest effect is removed first" })
-    local Dmg = Hits:Section({ Name = "Damage numbers", Column = 2, Icon = "target" })
-    Dmg:Toggle({ Name = "Custom damage numbers", Flag = "dmg_on", Tooltip = "Replaces the game's floating numbers; the game's Damage Numbers setting must be on" })
-    Dmg:Label({ Name = "Head" }):Colorpicker({ Name = "Head", Flag = "dmg_head", Default = Color3.fromRGB(255, 102, 102) })
-    Dmg:Label({ Name = "Torso" }):Colorpicker({ Name = "Torso", Flag = "dmg_torso", Default = Color3.fromRGB(255, 150, 0) })
-    Dmg:Label({ Name = "Limbs" }):Colorpicker({ Name = "Limbs", Flag = "dmg_limb", Default = Color3.fromRGB(255, 255, 0) })
-    Dmg:Slider({ Name = "Size", Flag = "dmg_size", Min = 8, Max = 32, Default = 16, Decimals = 1, Suffix = " px" })
-    Dmg:Slider({ Name = "Rise", Flag = "dmg_rise", Min = 10, Max = 150, Default = 60, Decimals = 1, Suffix = " px" })
-    Dmg:Slider({ Name = "Duration", Flag = "dmg_time", Min = 0.4, Max = 3, Default = 1.1, Decimals = 0.01, Suffix = " s" })
+    Pages.Visuals.Feedback:Build(function(sub, Page)
+        if sub == "Hits" then
+            local Marker = Page:Section({ Name = "Hit Marker", Column = 1 })
+            local MarkerMore = Marker:Toggle({ Name = "Enabled", Flag = "hit_marker", Tooltip = "Drawn at the crosshair whenever the game registers one of your hits" }):Colorpicker({ Name = "Marker", Flag = "hit_marker_color", Default = WHITE, Alpha = 0 }):Colorpicker({ Name = "Headshot", Flag = "hit_marker_head", Default = Color3.fromRGB(255, 70, 70), Alpha = 0 }):Settings("Hit marker", 240)
+            Marker:Dropdown({ Name = "Style", Flag = "hit_marker_style", Items = Feedback.styles, Default = "Classic X" })
+            Marker:Slider({ Name = "Size", Flag = "hit_marker_size", Min = 4, Max = 24, Default = 9, Decimals = 1, Suffix = " px" })
+            Marker:Toggle({ Name = "Kill marker", Flag = "hit_marker_kill", Tooltip = "Bigger marker in its own colour when the hit kills" }):Colorpicker({ Name = "Kill", Flag = "hit_marker_kill_color", Default = Color3.fromRGB(255, 190, 60), Alpha = 0 })
+            Marker:Toggle({ Name = "3D at hit position", Flag = "hit_marker_3d", Tooltip = "Draws each marker where the bullet hit the player instead of at the crosshair" })
+            Marker:Toggle({ Name = "Hide game marker", Flag = "hit_hide_game" })
+            MarkerMore:Dropdown({ Name = "Animation", Flag = "hit_marker_anim", Items = Feedback.anims, Default = "Expand" })
+            MarkerMore:Slider({ Name = "Duration", Flag = "hit_marker_time", Min = 0.1, Max = 1.2, Default = 0.4, Decimals = 0.01, Suffix = " s" })
+            MarkerMore:Slider({ Name = "Thickness", Flag = "hit_marker_thick", Min = 1, Max = 5, Default = 1, Decimals = 1, Suffix = " px" })
+            MarkerMore:Slider({ Name = "Gap", Flag = "hit_marker_gap", Min = 0, Max = 20, Default = 3, Decimals = 1, Suffix = " px" })
+            MarkerMore:Toggle({ Name = "Outline", Flag = "hit_marker_outline", Default = true })
+            MarkerMore:Toggle({ Name = "Glow", Flag = "hit_marker_glow", Default = true, Tooltip = "Soft wide pass under each stroke" })
+            MarkerMore:Toggle({ Name = "Headshot and kill ring", Flag = "hit_marker_ring", Default = true })
+            MarkerMore:Depends({ { "hit_marker_kill", true } }, function(box)
+                box:Slider({ Name = "Kill marker size", Flag = "hit_marker_kill_size", Min = 1, Max = 3, Default = 1.5, Decimals = 0.05, Suffix = "x" })
+            end)
+            MarkerMore:Toggle({ Name = "Skull on kill", Flag = "hit_marker_skull", Tooltip = "Replaces the marker with a skull when the hit kills" })
 
-    local Kills = Subs.Kills
-    local KillSnd = Kills:Section({ Name = "Kill sound", Column = 1, Icon = "music" })
-    KillSnd:Toggle({ Name = "Kill sound", Flag = "kill_snd", Tooltip = "Plays when you kill a player (from the game's death event)" })
-    KillSnd:Dropdown({ Name = "Sound", Flag = "kill_snd_id", Items = KILL_SOUND_ORDER, Default = "Alt Killshot", Searchable = true })
-    KillSnd:Slider({ Name = "Volume", Flag = "kill_snd_vol", Min = 0.1, Max = 5, Default = 1.5, Decimals = 0.01 })
-    KillSnd:Slider({ Name = "Pitch", Flag = "kill_snd_pitch", Min = 0.5, Max = 2, Default = 1, Decimals = 0.01 })
-    KillSnd:Slider({ Name = "Max length", Flag = "kill_snd_max", Min = 0, Max = 6, Default = 2.5, Decimals = 0.05, Suffix = " s", Tooltip = "Stops long sounds (Killer7 Crit is about 5 s) after this long; 0 plays the whole sound" })
-    KillSnd:Input({ Name = "Custom sound id", Flag = "kill_snd_custom", Placeholder = "id or link, used when Sound is Custom" })
-    KillSnd:Button({ Name = "Preview", Callback = function() Util.guard("kill-preview", Feedback.preview, "kill_snd", "Alt Killshot") end })
-    local Kill = Kills:Section({ Name = "Kill effects", Column = 2, Icon = "flame" })
-    local Fx = Kill:Toggle({ Name = "Kill effects", Flag = "kill_fx", Tooltip = "Plays local effects on the corpse of players you kill (from the game's death event). Visual only, nothing is sent to the server" }):Settings("Kill effects", 260)
-    Fx:Dropdown({ Name = "Effects", Flag = "kill_fx_list", Items = KillFx.names, Multi = true, Default = { "Dissolve", "Lightning" } })
-    pickColor(Fx, "Colour", "kill_fx_color", Color3.fromRGB(102, 204, 255))
-    pickColor(Fx, "Secondary", "kill_fx_color2", Color3.fromRGB(235, 248, 255))
-    Fx:Slider({ Name = "Intensity", Flag = "kill_fx_int", Min = 0.3, Max = 3, Default = 1, Decimals = 0.1 })
-    Fx:Slider({ Name = "Duration", Flag = "kill_fx_dur", Min = 0.5, Max = 6, Default = 2.5, Decimals = 0.1, Suffix = " s", Tooltip = "Length of Dissolve, Pillar, Tombstone, Crystallize and Holo-scan" })
-    Fx:Slider({ Name = "Screen flash only near", Flag = "kill_fx_flash_dist", Min = 20, Max = 500, Default = 150, Decimals = 1, Suffix = " studs" })
-    Fx:Toggle({ Name = "Play sound", Flag = "kill_fx_sound" })
-    Fx:Depends({ { "kill_fx_sound", true } }, function(box)
-        box:Input({ Name = "Sound id", Flag = "kill_fx_sound_id", Placeholder = "rbxassetid or number" })
-    end)
-    Kill:Dropdown({ Name = "Corpse effects", Flag = "kill_fx_corpse", Items = KillFx.corpseNames, Multi = true, Tooltip = "Act on the body itself, locally. Only one movement effect (everything except Disintegrate, Ghost, Freeze, Confetti and Vaporize) runs per corpse: the first one in this list" })
-    Kill:Slider({ Name = "Corpse effect time", Flag = "kill_fx_corpse_dur", Min = 1, Max = 8, Default = 3, Decimals = 0.1, Suffix = " s" })
-    Kill:Slider({ Name = "Corpse particles", Flag = "kill_fx_corpse_int", Min = 0.3, Max = 3, Default = 1, Decimals = 0.1 })
-    Kill:Slider({ Name = "Float height", Flag = "kill_fx_corpse_height", Min = 2, Max = 30, Default = 10, Decimals = 1, Suffix = " studs", Tooltip = "How high Zero-G float, Ascend, Ghost, Ragdoll launch, Balloon and Puppet carry the body" })
-    local Dead = Kills:Section({ Name = "Corpse chams", Column = 3, Icon = "ghost" })
-    local Cham = Dead:Toggle({ Name = "Corpse chams", Flag = "chams_dead", Tooltip = "Restyles the ragdoll left behind when a player dies by changing its material, colour and transparency. The game removes corpses after about 30 seconds" }):Settings("Corpse chams", 260)
-    Cham:Toggle({ Name = "Enemy corpses", Flag = "chams_dead_enemy", Default = true, Tooltip = "Corpses whose owner could not be matched count as enemy" })
-    pickColor(Cham, "Enemy", "chams_dead_enemy_color", Color3.fromRGB(255, 70, 90))
-    Cham:Toggle({ Name = "Team corpses", Flag = "chams_dead_team" })
-    pickColor(Cham, "Team", "chams_dead_team_color", Color3.fromRGB(90, 220, 130))
-    Cham:Toggle({ Name = "My corpse", Flag = "chams_dead_local" })
-    pickColor(Cham, "Mine", "chams_dead_local_color", Color3.fromRGB(120, 200, 255))
-    Cham:Dropdown({ Name = "Material", Flag = "chams_dead_mat", Items = Local.materials, Default = "ForceField" })
-    Cham:Dropdown({ Name = "Texture", Flag = "chams_dead_tex", Items = Local.names, Default = "None", Tooltip = "Pattern drawn by the ForceField material" })
-    Cham:Slider({ Name = "Reflectance", Flag = "chams_dead_refl", Min = 0, Max = 1, Default = 0, Decimals = 0.01 })
-    Cham:Toggle({ Name = "Hide clothing/accessories", Flag = "chams_dead_hide", Tooltip = "Hides everything on the corpse except the six body parts" })
-    Cham:Slider({ Name = "Fade out time", Flag = "chams_dead_fade", Min = 0, Max = 15, Default = 0, Decimals = 0.1, Suffix = " s", Tooltip = "Fades the corpse out over the last seconds before the game removes it; 0 is off" })
-    local Run = Kills:Section({ Name = "Kill streak", Column = 3, Icon = "flame" })
-    local RunMore = Run:Toggle({ Name = "Kill streak", Flag = "streak_on", Tooltip = "Banner and announcer for kills in quick succession: each kill within the window of the previous one raises the count" }):Colorpicker({ Name = "Streak", Flag = "streak_color", Default = Color3.fromRGB(255, 80, 90), Alpha = 0 }):Colorpicker({ Name = "Peak", Flag = "streak_color2", Default = Color3.fromRGB(255, 200, 70), Alpha = 0 }):Settings("Kill streak", 250)
-    Run:Dropdown({ Name = "Style", Flag = "streak_style", Items = Streak.styles, Default = "Valorant bars" })
-    Run:Slider({ Name = "Window", Flag = "streak_window", Min = 1, Max = 15, Default = 4, Decimals = 0.1, Suffix = " s", Tooltip = "Longest gap between two kills that still continues the streak" })
-    Run:Dropdown({ Name = "Streak sound set", Flag = "streak_snd_set", Items = STREAK_SET_ORDER, Default = "Valorant", Searchable = true, Tooltip = "Counts past the end of a set repeat its last line. Spree sets (UT Spree, Halo, CoD) follow kills since your last death and only play on their thresholds" })
-    Run:Slider({ Name = "Streak volume", Flag = "streak_snd_vol", Min = 0.1, Max = 5, Default = 1.5, Decimals = 0.01 })
-    Run:Toggle({ Name = "Mute kill sound", Flag = "streak_mute_kill", Default = true, Tooltip = "Skips the normal kill sound when a streak sound plays for that kill" })
-    Run:Button({ Name = "Test streak", Callback = function() Util.guard("streak-test", Streak.test) end })
-    RunMore:Toggle({ Name = "Reset on death", Flag = "streak_reset_death", Default = true })
-    RunMore:Slider({ Name = "Scale", Flag = "streak_scale", Min = 0.5, Max = 2, Default = 1, Decimals = 0.05, Suffix = "x" })
-    RunMore:Slider({ Name = "Position Y", Flag = "streak_y", Min = 0.1, Max = 0.95, Default = 0.72, Decimals = 0.01, Tooltip = "Fraction of the screen height" })
-    RunMore:Slider({ Name = "Duration", Flag = "streak_time", Min = 0.5, Max = 5, Default = 2.2, Decimals = 0.1, Suffix = " s" })
-    RunMore:Toggle({ Name = "Show total streak", Flag = "streak_total", Default = true, Tooltip = "Kills since your last death, under the banner" })
-    RunMore:Toggle({ Name = "Milestone notifications", Flag = "streak_milestone" })
-    RunMore:Depends({ { "streak_milestone", true } }, function(box)
-        box:Slider({ Name = "Milestone every", Flag = "streak_milestone_every", Min = 2, Max = 25, Default = 5, Decimals = 1, Suffix = " kills" })
-    end)
-    local Notice = Kills:Section({ Name = "Killcam", Column = 2, Icon = "eye" })
-    Notice:Toggle({ Name = "Killcam notice", Flag = "killcam_notify", Default = true, Tooltip = "Estimate: the player you kill watches you on their killcam for up to 5 s, but they may skip it after 0.5 s and the game does not tell us. Closes early when they respawn, you die, they leave or the round ends" })
-    Notice:Toggle({ Name = "Notice sound", Flag = "killcam_sound" })
-    Notice:Toggle({ Name = "Debug kill events", Flag = "misc_debug_kills", Tooltip = "Prints one line per death event to the console (F9): victim, attacker, forced, the game thread identity and which kill features fired" })
-    do
-        local Pulse = Kills:Section({ Name = "Screen pulse", Column = 3, Icon = "zap" })
-        local function pulse(label, kind, tooltip, color, strength, time, chroma)
-            local base = "fx_pulse_" .. kind
-            local popup = Pulse:Toggle({ Name = label, Flag = base, Tooltip = tooltip }):Settings(label, 230)
-            pickColor(popup, "Edge colour", base .. "_color", color)
-            popup:Slider({ Name = "Strength", Flag = base .. "_str", Min = 0.05, Max = 1, Default = strength, Decimals = 0.01 })
-            popup:Slider({ Name = "Duration", Flag = base .. "_time", Min = 0.05, Max = 1.5, Default = time, Decimals = 0.05, Suffix = " s" })
-            popup:Slider({ Name = "Colour split", Flag = base .. "_chroma", Min = 0, Max = 24, Default = chroma, Decimals = 1, Suffix = " px", Tooltip = "Chromatic aberration at the screen edge" })
+            local Hc = Page:Section({ Name = "Hit Chams", Column = 1 })
+            local HcMore = Hc:Toggle({ Name = "Enabled", Flag = "hit_cham_on", Tooltip = "Flashes a local copy of the body you hit, built from adornments. Only your own bullet hits on enemies" }):Colorpicker({ Name = "Hit cham", Flag = "hit_cham_color", Default = Color3.fromRGB(255, 70, 110), Alpha = 0.35 }):Settings("Hit chams", 240)
+            Hc:Dropdown({ Name = "Look", Flag = "hit_cham_look", Items = { "Solid", "Glow", "Wireframe" }, Default = "Solid" })
+            Hc:Slider({ Name = "Duration", Flag = "hit_cham_time", Min = 0.1, Max = 3, Default = 0.8, Decimals = 0.05, Suffix = " s" })
+            Hc:Toggle({ Name = "Hit part only", Flag = "hit_cham_part", Tooltip = "Only the body part the bullet hit instead of the whole body" })
+            HcMore:Dropdown({ Name = "Fade style", Flag = "hit_cham_fade", Items = { "Linear", "Pop", "Pulse" }, Default = "Linear" })
+            HcMore:Toggle({ Name = "Follow player", Flag = "hit_cham_follow", Tooltip = "Off keeps the pose from the moment of the hit; on moves with the player while it fades" })
+            HcMore:Toggle({ Name = "Always on top", Flag = "hit_cham_top", Default = true })
+            HcMore:Toggle({ Name = "Outline", Flag = "hit_cham_outline", Tooltip = "A second, slightly larger layer around each part" })
+            HcMore:Depends({ { "hit_cham_outline", true } }, function(box)
+                pickColor(box, "Outline colour", "hit_cham_outline_color", WHITE, 0.4)
+            end)
+            HcMore:Slider({ Name = "Max at once", Flag = "hit_cham_max", Min = 1, Max = 12, Default = 12, Decimals = 1, Tooltip = "The oldest cham is removed first" })
+            hidden("hit_cham_fx", "Dropdown", {}, HitFx.legacy):OnChanged(function(value)
+                if next(value) ~= nil then HitFx.pending = true end
+            end)
+            hidden("hit_cham_fx_amount", "Slider", 1)
+
+            local Dmg = Page:Section({ Name = "Damage Numbers", Column = 1 })
+            local DmgMore = Dmg:Toggle({ Name = "Enabled", Flag = "dmg_on", Tooltip = "Replaces the game's floating numbers; the game's Damage Numbers setting must be on. Colours: head, torso, limbs" }):Colorpicker({ Name = "Head", Flag = "dmg_head", Default = Color3.fromRGB(255, 102, 102) }):Colorpicker({ Name = "Torso", Flag = "dmg_torso", Default = Color3.fromRGB(255, 150, 0) }):Colorpicker({ Name = "Limbs", Flag = "dmg_limb", Default = Color3.fromRGB(255, 255, 0) }):Settings("Damage numbers", 200)
+            Dmg:Slider({ Name = "Size", Flag = "dmg_size", Min = 8, Max = 32, Default = 16, Decimals = 1, Suffix = " px" })
+            DmgMore:Slider({ Name = "Rise", Flag = "dmg_rise", Min = 10, Max = 150, Default = 60, Decimals = 1, Suffix = " px" })
+            DmgMore:Slider({ Name = "Duration", Flag = "dmg_time", Min = 0.4, Max = 3, Default = 1.1, Decimals = 0.01, Suffix = " s" })
+
+            local HitSnd = Page:Section({ Name = "Hit Sound", Column = 2 })
+            local HitSndMore = HitSnd:Toggle({ Name = "Enabled", Flag = "hit_snd" }):Settings("Hit sound", 230)
+            HitSnd:Dropdown({ Name = "Sound", Flag = "hit_snd_id", Items = HIT_SOUND_ORDER, Default = "Gamesense", Searchable = true })
+            HitSnd:Slider({ Name = "Volume", Flag = "hit_snd_vol", Min = 0.1, Max = 5, Default = 1.5, Decimals = 0.01 })
+            HitSnd:Toggle({ Name = "Separate headshot sound", Flag = "hit_snd_head" })
+            HitSnd:Depends({ { "hit_snd_head", true } }, function(box)
+                box:Dropdown({ Name = "Headshot sound", Flag = "hit_snd_head_id", Items = HIT_SOUND_ORDER, Default = "Alt Headshot kill", Searchable = true })
+            end)
+            HitSnd:Button({ Name = "Preview", Callback = function() Util.guard("hit-preview", Feedback.preview, "hit_snd", "Gamesense") end })
+            HitSndMore:Slider({ Name = "Pitch", Flag = "hit_snd_pitch", Min = 0.5, Max = 2, Default = 1, Decimals = 0.01 })
+            HitSndMore:Slider({ Name = "Max length", Flag = "hit_snd_max", Min = 0, Max = 3, Default = 0.6, Decimals = 0.05, Suffix = " s", Tooltip = "Stops long sounds (Glass Tink is about 4 s) after this long; 0 plays the whole sound" })
+            HitSndMore:Input({ Name = "Custom sound id", Flag = "hit_snd_custom", Placeholder = "id or link, used when Sound is Custom" })
+
+            local HitEffects = Page:Section({ Name = "Hit Effects", Column = 2 })
+            local HfMore = HitEffects:Toggle({ Name = "Enabled", Flag = "hit_fx_on", Tooltip = "Local particle effects where your bullets hit enemies, separate from hit chams" }):Colorpicker({ Name = "Hit effect", Flag = "hit_fx_color", Default = Color3.fromRGB(255, 120, 80), Alpha = 0 }):Settings("Hit effects", 240)
+            HitEffects:Dropdown({ Name = "Effects", Flag = "hit_fx_list", Items = HitFx.names, Multi = true, Default = { "Sparks", "Glow burst" }, Tooltip = "Pick several to layer them" })
+            HitEffects:Slider({ Name = "Size", Flag = "hit_fx_size", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x" })
+            HitEffects:Toggle({ Name = "Headshots only", Flag = "hit_fx_head" })
+            HfMore:Slider({ Name = "Amount", Flag = "hit_fx_amount", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x" })
+            HfMore:Slider({ Name = "Lifetime", Flag = "hit_fx_time", Min = 0.3, Max = 2.5, Default = 1, Decimals = 0.05, Suffix = "x" })
+            HfMore:Dropdown({ Name = "Position", Flag = "hit_fx_at", Items = { "Hit point", "Body centre" }, Default = "Hit point" })
+            HfMore:Slider({ Name = "Max at once", Flag = "hit_fx_max", Min = 1, Max = 16, Default = 12, Decimals = 1, Tooltip = "The oldest effect is removed first" })
+        elseif sub == "Kills" then
+            local Kill = Page:Section({ Name = "Kill Effects", Column = 1 })
+            local Fx = Kill:Toggle({ Name = "Enabled", Flag = "kill_fx", Tooltip = "Plays local effects on the corpse of players you kill (from the game's death event). Visual only, nothing is sent to the server" }):Settings("Kill effects", 260)
+            Fx:Dropdown({ Name = "Effects", Flag = "kill_fx_list", Items = KillFx.names, Multi = true, Default = { "Dissolve", "Lightning" } })
+            pickColor(Fx, "Colour", "kill_fx_color", Color3.fromRGB(102, 204, 255))
+            pickColor(Fx, "Secondary", "kill_fx_color2", Color3.fromRGB(235, 248, 255))
+            Fx:Slider({ Name = "Intensity", Flag = "kill_fx_int", Min = 0.3, Max = 3, Default = 1, Decimals = 0.1 })
+            Fx:Slider({ Name = "Duration", Flag = "kill_fx_dur", Min = 0.5, Max = 6, Default = 2.5, Decimals = 0.1, Suffix = " s", Tooltip = "Length of Dissolve, Pillar, Tombstone, Crystallize and Holo-scan" })
+            Fx:Slider({ Name = "Screen flash only near", Flag = "kill_fx_flash_dist", Min = 20, Max = 500, Default = 150, Decimals = 1, Suffix = " studs" })
+            Fx:Toggle({ Name = "Play sound", Flag = "kill_fx_sound" })
+            Fx:Depends({ { "kill_fx_sound", true } }, function(box)
+                box:Input({ Name = "Sound id", Flag = "kill_fx_sound_id", Placeholder = "rbxassetid or number" })
+            end)
+            Kill:Dropdown({ Name = "Corpse effects", Flag = "kill_fx_corpse", Items = KillFx.corpseNames, Multi = true, Tooltip = "Act on the body itself, locally. Only one movement effect (everything except Disintegrate, Ghost, Freeze, Confetti and Vaporize) runs per corpse: the first one in this list" })
+            Kill:Slider({ Name = "Corpse effect time", Flag = "kill_fx_corpse_dur", Min = 1, Max = 8, Default = 3, Decimals = 0.1, Suffix = " s" })
+            Kill:Slider({ Name = "Corpse particles", Flag = "kill_fx_corpse_int", Min = 0.3, Max = 3, Default = 1, Decimals = 0.1 })
+            Kill:Slider({ Name = "Float height", Flag = "kill_fx_corpse_height", Min = 2, Max = 30, Default = 10, Decimals = 1, Suffix = " studs", Tooltip = "How high Zero-G float, Ascend, Ghost, Ragdoll launch, Balloon and Puppet carry the body" })
+
+            local Dead = Page:Section({ Name = "Corpse Chams", Column = 1 })
+            local Cham = Dead:Toggle({ Name = "Enabled", Flag = "chams_dead", Tooltip = "Restyles the ragdoll left behind when a player dies by changing its material, colour and transparency. The game removes corpses after about 30 seconds" }):Settings("Corpse chams", 260)
+            Dead:Toggle({ Name = "Enemy corpses", Flag = "chams_dead_enemy", Default = true, Tooltip = "Corpses whose owner could not be matched count as enemy" }):Colorpicker({ Name = "Enemy", Flag = "chams_dead_enemy_color", Default = Color3.fromRGB(255, 70, 90), Alpha = 0 })
+            Dead:Toggle({ Name = "Team corpses", Flag = "chams_dead_team" }):Colorpicker({ Name = "Team", Flag = "chams_dead_team_color", Default = Color3.fromRGB(90, 220, 130), Alpha = 0 })
+            Dead:Toggle({ Name = "My corpse", Flag = "chams_dead_local" }):Colorpicker({ Name = "Mine", Flag = "chams_dead_local_color", Default = Color3.fromRGB(120, 200, 255), Alpha = 0 })
+            Cham:Dropdown({ Name = "Material", Flag = "chams_dead_mat", Items = Local.materials, Default = "ForceField" })
+            Cham:Dropdown({ Name = "Texture", Flag = "chams_dead_tex", Items = Local.names, Default = "None", Tooltip = "Pattern drawn by the ForceField material" })
+            Cham:Slider({ Name = "Reflectance", Flag = "chams_dead_refl", Min = 0, Max = 1, Default = 0, Decimals = 0.01 })
+            Cham:Toggle({ Name = "Hide clothing/accessories", Flag = "chams_dead_hide", Tooltip = "Hides everything on the corpse except the six body parts" })
+            Cham:Slider({ Name = "Fade out time", Flag = "chams_dead_fade", Min = 0, Max = 15, Default = 0, Decimals = 0.1, Suffix = " s", Tooltip = "Fades the corpse out over the last seconds before the game removes it; 0 is off" })
+
+            local Notice = Page:Section({ Name = "Other", Column = 1 })
+            Notice:Toggle({ Name = "Killcam notice", Flag = "killcam_notify", Default = true, Tooltip = "Estimate: the player you kill watches you on their killcam for up to 5 s, but they may skip it after 0.5 s and the game does not tell us. Closes early when they respawn, you die, they leave or the round ends" })
+            Notice:Toggle({ Name = "Notice sound", Flag = "killcam_sound" })
+            do
+            local Pulse = Notice
+                local function pulse(label, kind, tooltip, color, strength, time, chroma)
+                    local base = "fx_pulse_" .. kind
+                    local popup = Pulse:Toggle({ Name = label, Flag = base, Tooltip = tooltip }):Settings(label, 230)
+                    pickColor(popup, "Edge colour", base .. "_color", color)
+                    popup:Slider({ Name = "Strength", Flag = base .. "_str", Min = 0.05, Max = 1, Default = strength, Decimals = 0.01 })
+                    popup:Slider({ Name = "Duration", Flag = base .. "_time", Min = 0.05, Max = 1.5, Default = time, Decimals = 0.05, Suffix = " s" })
+                    popup:Slider({ Name = "Colour split", Flag = base .. "_chroma", Min = 0, Max = 24, Default = chroma, Decimals = 1, Suffix = " px", Tooltip = "Chromatic aberration at the screen edge" })
+                end
+                pulse("Kill pulse", "kill", "Colour split and edge flash on your kills (Potassium only)", Color3.fromRGB(255, 60, 60), 0.7, 0.45, 10)
+                pulse("Hit pulse", "hit", "A smaller pulse on every hit (Potassium only)", WHITE, 0.25, 0.15, 3)
+            end
+
+            local KillSnd = Page:Section({ Name = "Kill Sound", Column = 2 })
+            local KillSndMore = KillSnd:Toggle({ Name = "Enabled", Flag = "kill_snd", Tooltip = "Plays when you kill a player (from the game's death event)" }):Settings("Kill sound", 230)
+            KillSnd:Dropdown({ Name = "Sound", Flag = "kill_snd_id", Items = KILL_SOUND_ORDER, Default = "Alt Killshot", Searchable = true })
+            KillSnd:Slider({ Name = "Volume", Flag = "kill_snd_vol", Min = 0.1, Max = 5, Default = 1.5, Decimals = 0.01 })
+            KillSnd:Button({ Name = "Preview", Callback = function() Util.guard("kill-preview", Feedback.preview, "kill_snd", "Alt Killshot") end })
+            KillSndMore:Slider({ Name = "Pitch", Flag = "kill_snd_pitch", Min = 0.5, Max = 2, Default = 1, Decimals = 0.01 })
+            KillSndMore:Slider({ Name = "Max length", Flag = "kill_snd_max", Min = 0, Max = 6, Default = 2.5, Decimals = 0.05, Suffix = " s", Tooltip = "Stops long sounds (Killer7 Crit is about 5 s) after this long; 0 plays the whole sound" })
+            KillSndMore:Input({ Name = "Custom sound id", Flag = "kill_snd_custom", Placeholder = "id or link, used when Sound is Custom" })
+
+            local Run = Page:Section({ Name = "Kill Streak", Column = 2 })
+            local RunMore = Run:Toggle({ Name = "Enabled", Flag = "streak_on", Tooltip = "Banner and announcer for kills in quick succession: each kill within the window of the previous one raises the count" }):Colorpicker({ Name = "Streak", Flag = "streak_color", Default = Color3.fromRGB(255, 80, 90), Alpha = 0 }):Colorpicker({ Name = "Peak", Flag = "streak_color2", Default = Color3.fromRGB(255, 200, 70), Alpha = 0 }):Settings("Kill streak", 250)
+            Run:Dropdown({ Name = "Style", Flag = "streak_style", Items = Streak.styles, Default = "Valorant bars" })
+            Run:Slider({ Name = "Window", Flag = "streak_window", Min = 1, Max = 15, Default = 4, Decimals = 0.1, Suffix = " s", Tooltip = "Longest gap between two kills that still continues the streak" })
+            local Sounds = Run:Section({ Name = "Sounds" })
+            Sounds:Dropdown({ Name = "Sound set", Flag = "streak_snd_set", Items = STREAK_SET_ORDER, Default = "Valorant", Searchable = true, Tooltip = "Counts past the end of a set repeat its last line. Spree sets (UT Spree, Halo, CoD) follow kills since your last death and only play on their thresholds" })
+            Sounds:Slider({ Name = "Volume", Flag = "streak_snd_vol", Min = 0.1, Max = 5, Default = 1.5, Decimals = 0.01 })
+            Sounds:Toggle({ Name = "Mute kill sound", Flag = "streak_mute_kill", Default = true, Tooltip = "Skips the normal kill sound when a streak sound plays for that kill" })
+            Run:Button({ Name = "Test streak", Callback = function() Util.guard("streak-test", Streak.test) end })
+            RunMore:Toggle({ Name = "Reset on death", Flag = "streak_reset_death", Default = true })
+            RunMore:Slider({ Name = "Scale", Flag = "streak_scale", Min = 0.5, Max = 2, Default = 1, Decimals = 0.05, Suffix = "x" })
+            RunMore:Slider({ Name = "Position Y", Flag = "streak_y", Min = 0.1, Max = 0.95, Default = 0.72, Decimals = 0.01, Tooltip = "Fraction of the screen height" })
+            RunMore:Slider({ Name = "Duration", Flag = "streak_time", Min = 0.5, Max = 5, Default = 2.2, Decimals = 0.1, Suffix = " s" })
+            RunMore:Toggle({ Name = "Show total streak", Flag = "streak_total", Default = true, Tooltip = "Kills since your last death, under the banner" })
+            RunMore:Toggle({ Name = "Milestone notifications", Flag = "streak_milestone" })
+            RunMore:Depends({ { "streak_milestone", true } }, function(box)
+                box:Slider({ Name = "Milestone every", Flag = "streak_milestone_every", Min = 2, Max = 25, Default = 5, Decimals = 1, Suffix = " kills" })
+            end)
+        else
+            local Trace = Page:Section({ Name = "Bullet Tracers", Column = 1 })
+            Trace:Toggle({ Name = "Own bullets", Flag = "trace_on", Tooltip = "Draws a tracer from your barrel to where the shot lands" }):Colorpicker({ Name = "Tracer", Flag = "trace_color", Default = Color3.fromRGB(255, 94, 94) })
+            Trace:Toggle({ Name = "Enemy bullets", Flag = "trace_enemy_on" }):Colorpicker({ Name = "Tracer", Flag = "trace_enemy_color", Default = Color3.fromRGB(94, 160, 255) })
+            Trace:Toggle({ Name = "Team bullets", Flag = "trace_team_on" }):Colorpicker({ Name = "Tracer", Flag = "trace_team_color", Default = Color3.fromRGB(90, 220, 130) })
+            local traceItems = { "Obelus", "Lightning", "DNA", "Beam", "Bolt", "Trail", "Zigzag", "Heartrate", "Chain", "Glitch", "Swirl" }
+            for _, name in ipairs(Tracers.particleNames) do traceItems[#traceItems + 1] = name end
+            Trace:Dropdown({ Name = "Texture", Flag = "trace_texture", Items = traceItems, Default = "Lightning", Tooltip = "Comet to Void are particle tracers that follow the bullet's real path" })
+            Trace:Slider({ Name = "Lifetime", Flag = "trace_time", Min = 0.5, Max = 10, Default = 4, Decimals = 0.1, Suffix = " s" })
+            Trace:Slider({ Name = "Width", Flag = "trace_width", Min = 0.2, Max = 3, Default = 1, Decimals = 0.1, Suffix = "x" })
+            Trace:Toggle({ Name = "Hide game beam", Flag = "trace_hide_beam", Default = true, Tooltip = "Turns off the game's own tracer beam on bullets that get a custom tracer" })
+            Trace:Toggle({ Name = "Travel animation", Flag = "trace_travel", Default = true, Tooltip = "Draws the tracer out at bullet speed" })
+            Trace:Slider({ Name = "Taper", Flag = "trace_taper", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01, Tooltip = "Thinner and fainter toward the muzzle" })
+            Trace:Slider({ Name = "Fade time", Flag = "trace_fade_time", Min = 0.1, Max = 2, Default = 0.6, Decimals = 0.05, Suffix = " s" })
+
+            local Style = Page:Section({ Name = "Tracer Style", Column = 2 })
+            local Glow = Style:Toggle({ Name = "Glow", Flag = "trace_glow", Tooltip = "Full-bright beam plus a wider additive halo behind it" }):Settings("Tracer glow", 230)
+            Glow:Slider({ Name = "Glow strength", Flag = "trace_glow_strength", Min = 0, Max = 10, Default = 4, Decimals = 0.1 })
+            Glow:Toggle({ Name = "Glow uses tracer colour", Flag = "trace_glow_same", Default = true })
+            Glow:Depends({ { "trace_glow_same", false } }, function(box)
+                box:Label({ Name = "Glow colour" }):Colorpicker({ Name = "Glow colour", Flag = "trace_glow_color", Default = Color3.fromRGB(255, 255, 255) })
+            end)
+            local Grad = Style:Toggle({ Name = "Gradient", Flag = "trace_gradient", Tooltip = "Colours the tracer from start to end along its whole length, replacing the single tracer colour" }):Settings("Tracer gradient", 230)
+            Grad:Label({ Name = "Gradient start" }):Colorpicker({ Name = "Gradient start", Flag = "trace_grad_start", Default = Color3.fromRGB(255, 94, 94) })
+            Grad:Label({ Name = "Gradient end" }):Colorpicker({ Name = "Gradient end", Flag = "trace_grad_end", Default = Color3.fromRGB(94, 160, 255) })
+            Grad:Slider({ Name = "Gradient fade", Flag = "trace_grad_fade", Min = 0, Max = 1, Default = 0, Decimals = 0.01, Tooltip = "Fades the tracer toward its far end" })
+            Grad:Toggle({ Name = "Rainbow", Flag = "trace_rainbow", Tooltip = "Cycles hue along the tracer instead of the two colours" })
+            Style:Depends({ { "trace_texture", Tracers.particleNames } }, function(box)
+                box:Slider({ Name = "Particle size", Flag = "trace_fx_size", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Particle tracers only; Tracer width sets their core beam" })
+                box:Slider({ Name = "Particle density", Flag = "trace_fx_density", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Particle tracers only" })
+                box:Toggle({ Name = "Particle impact burst", Flag = "trace_fx_impact", Default = true, Tooltip = "Particle tracers burst where the bullet hits" })
+            end)
+
+            local Imp = Page:Section({ Name = "Bullet Impacts", Column = 2 })
+            local ImpMore = Imp:Toggle({ Name = "Enabled", Flag = "impact_on", Tooltip = "Local effects where your bullets hit the world, at the same hit point the tracers use" }):Colorpicker({ Name = "Impact", Flag = "impact_color", Default = Color3.fromRGB(120, 200, 255), Alpha = 0 }):Settings("Bullet impacts", 240)
+            Imp:Toggle({ Name = "Enemy bullets too", Flag = "impact_enemy", Tooltip = "Same bullets the enemy tracers use; teammates are skipped" })
+            Imp:Dropdown({ Name = "Effects", Flag = "impact_list", Items = Impacts.names, Multi = true, Default = { "Spark burst", "Glow ring" }, Tooltip = "Pick several to layer them" })
+            Imp:Slider({ Name = "Size", Flag = "impact_size", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x" })
+            Imp:Slider({ Name = "Lifetime", Flag = "impact_time", Min = 0.2, Max = 5, Default = 1.2, Decimals = 0.05, Suffix = " s" })
+            ImpMore:Slider({ Name = "Particle density", Flag = "impact_density", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x" })
+            ImpMore:Toggle({ Name = "Surface aligned", Flag = "impact_align", Default = true, Tooltip = "Lays the effect on the surface using the hit normal; off keeps it flat" })
+            ImpMore:Slider({ Name = "Max at once", Flag = "impact_max", Min = 1, Max = 30, Default = 30, Decimals = 1, Tooltip = "The oldest impact is removed first" })
         end
-        pulse("Kill pulse", "kill", "Colour split and edge flash on your kills (Potassium only)", Color3.fromRGB(255, 60, 60), 0.7, 0.45, 10)
-        pulse("Hit pulse", "hit", "A smaller pulse on every hit (Potassium only)", WHITE, 0.25, 0.15, 3)
-    end
-
-    local Bullets = Subs.Bullets
-    local Trace = Bullets:Section({ Name = "Bullet tracers", Column = 1, Icon = "zap" })
-    Trace:Toggle({ Name = "Own bullets", Flag = "trace_on", Tooltip = "Draws a tracer from your barrel to where the shot lands" }):Colorpicker({ Name = "Tracer", Flag = "trace_color", Default = Color3.fromRGB(255, 94, 94) })
-    Trace:Toggle({ Name = "Enemy bullets", Flag = "trace_enemy_on" }):Colorpicker({ Name = "Tracer", Flag = "trace_enemy_color", Default = Color3.fromRGB(94, 160, 255) })
-    Trace:Toggle({ Name = "Team bullets", Flag = "trace_team_on" }):Colorpicker({ Name = "Tracer", Flag = "trace_team_color", Default = Color3.fromRGB(90, 220, 130) })
-    local traceItems = { "Obelus", "Lightning", "DNA", "Beam", "Bolt", "Trail", "Zigzag", "Heartrate", "Chain", "Glitch", "Swirl" }
-    for _, name in ipairs(Tracers.particleNames) do traceItems[#traceItems + 1] = name end
-    Trace:Dropdown({ Name = "Tracer texture", Flag = "trace_texture", Items = traceItems, Default = "Lightning", Tooltip = "Comet to Void are particle tracers that follow the bullet's real path" })
-    Trace:Slider({ Name = "Tracer lifetime", Flag = "trace_time", Min = 0.5, Max = 10, Default = 4, Decimals = 0.1, Suffix = " s" })
-    Trace:Slider({ Name = "Tracer width", Flag = "trace_width", Min = 0.2, Max = 3, Default = 1, Decimals = 0.1, Suffix = "x" })
-    Trace:Toggle({ Name = "Hide the game's beam", Flag = "trace_hide_beam", Default = true, Tooltip = "Turns off the game's own tracer beam on bullets that get a custom tracer" })
-    Trace:Toggle({ Name = "Travel animation", Flag = "trace_travel", Default = true, Tooltip = "Draws the tracer out at bullet speed" })
-    Trace:Slider({ Name = "Taper", Flag = "trace_taper", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01, Tooltip = "Thinner and fainter toward the muzzle" })
-    Trace:Slider({ Name = "Fade time", Flag = "trace_fade_time", Min = 0.1, Max = 2, Default = 0.6, Decimals = 0.05, Suffix = " s" })
-    local Style = Bullets:Section({ Name = "Tracer style", Column = 2, Icon = "sparkles" })
-    local Glow = Style:Toggle({ Name = "Tracer glow", Flag = "trace_glow", Tooltip = "Full-bright beam plus a wider additive halo behind it" }):Settings("Tracer glow", 230)
-    Glow:Slider({ Name = "Glow strength", Flag = "trace_glow_strength", Min = 0, Max = 10, Default = 4, Decimals = 0.1 })
-    Glow:Toggle({ Name = "Glow uses tracer colour", Flag = "trace_glow_same", Default = true })
-    Glow:Depends({ { "trace_glow_same", false } }, function(box)
-        box:Label({ Name = "Glow colour" }):Colorpicker({ Name = "Glow colour", Flag = "trace_glow_color", Default = Color3.fromRGB(255, 255, 255) })
     end)
-    local Grad = Style:Toggle({ Name = "Tracer gradient", Flag = "trace_gradient", Tooltip = "Colours the tracer from start to end along its whole length, replacing the single tracer colour" }):Settings("Tracer gradient", 230)
-    Grad:Label({ Name = "Gradient start" }):Colorpicker({ Name = "Gradient start", Flag = "trace_grad_start", Default = Color3.fromRGB(255, 94, 94) })
-    Grad:Label({ Name = "Gradient end" }):Colorpicker({ Name = "Gradient end", Flag = "trace_grad_end", Default = Color3.fromRGB(94, 160, 255) })
-    Grad:Slider({ Name = "Gradient fade", Flag = "trace_grad_fade", Min = 0, Max = 1, Default = 0, Decimals = 0.01, Tooltip = "Fades the tracer toward its far end" })
-    Grad:Toggle({ Name = "Rainbow", Flag = "trace_rainbow", Tooltip = "Cycles hue along the tracer instead of the two colours" })
-    Style:Depends({ { "trace_texture", Tracers.particleNames } }, function(box)
-        box:Slider({ Name = "Particle size", Flag = "trace_fx_size", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Particle tracers only; Tracer width sets their core beam" })
-        box:Slider({ Name = "Particle density", Flag = "trace_fx_density", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Particle tracers only" })
-        box:Toggle({ Name = "Particle impact burst", Flag = "trace_fx_impact", Default = true, Tooltip = "Particle tracers burst where the bullet hits" })
-    end)
-    local Imp = Bullets:Section({ Name = "Bullet impacts", Column = 3, Icon = "flame" })
-    local ImpMore = Imp:Toggle({ Name = "Bullet impacts", Flag = "impact_on", Tooltip = "Local effects where your bullets hit the world, at the same hit point the tracers use" }):Colorpicker({ Name = "Impact", Flag = "impact_color", Default = Color3.fromRGB(120, 200, 255), Alpha = 0 }):Settings("Bullet impacts", 240)
-    Imp:Toggle({ Name = "Enemy bullets too", Flag = "impact_enemy", Tooltip = "Same bullets the enemy tracers use; teammates are skipped" })
-    Imp:Dropdown({ Name = "Effects", Flag = "impact_list", Items = Impacts.names, Multi = true, Default = { "Spark burst", "Glow ring" }, Tooltip = "Pick several to layer them" })
-    Imp:Slider({ Name = "Size", Flag = "impact_size", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x" })
-    Imp:Slider({ Name = "Lifetime", Flag = "impact_time", Min = 0.2, Max = 5, Default = 1.2, Decimals = 0.05, Suffix = " s" })
-    ImpMore:Slider({ Name = "Particle density", Flag = "impact_density", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x" })
-    ImpMore:Toggle({ Name = "Surface aligned", Flag = "impact_align", Default = true, Tooltip = "Lays the effect on the surface using the hit normal; off keeps it flat" })
-    ImpMore:Slider({ Name = "Max at once", Flag = "impact_max", Min = 1, Max = 30, Default = 30, Decimals = 1, Tooltip = "The oldest impact is removed first" })
 end
 
 do
@@ -16357,6 +17186,7 @@ function Loop.step()
     Util.guard("aim", Legit.stepAim, dt, cam, now, records, center)
     Util.guard("recoil", Legit.stepRecoil, now)
     Util.guard("trigger", Legit.stepTrigger, cam, now, records)
+    Util.guard("autosemi", Legit.stepAutoSemi, now)
     Util.guard("esp", ESP.step, cam, now, records)
     Util.guard("items", Items.step, cam, now)
     Util.guard("feedback", Feedback.step, cam, center, now)

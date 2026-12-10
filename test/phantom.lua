@@ -6282,6 +6282,871 @@ Tracers.particle.Void = function(rec, ctx)
     return math.max(finish, 1.4)
 end
 
+-- vfx2 shared kit: instance pool, leases, followers, streams, lightning, beam rings, capped lights.
+-- Paste after Tracers.particle.Void, before the Util.onUnload that drops Tracers.list/Tracers.fx.
+-- Only reads locals declared above that point (Util, Tracers, WHITE, BLACK, SMOKE, SPARK, propGet, propSet, Workspace).
+
+Tracers.Theme = {
+    order = { "Storm", "Void", "Inferno", "Frost", "Divine", "Spirit", "Cyber" },
+    -- [1] main colour, [2] secondary (Void: the dark core)
+    palette = {
+        Storm = { Color3.fromRGB(110, 180, 255), Color3.fromRGB(230, 242, 255) },
+        Void = { Color3.fromRGB(150, 70, 255), Color3.fromRGB(16, 5, 30) },
+        Inferno = { Color3.fromRGB(255, 110, 30), Color3.fromRGB(255, 214, 120) },
+        Frost = { Color3.fromRGB(140, 215, 255), Color3.fromRGB(236, 250, 255) },
+        Divine = { Color3.fromRGB(255, 198, 80), Color3.fromRGB(255, 248, 222) },
+        Spirit = { Color3.fromRGB(100, 255, 205), Color3.fromRGB(190, 225, 255) },
+        Cyber = { Color3.fromRGB(255, 45, 190), Color3.fromRGB(40, 235, 255) },
+    },
+    pool = {}, poolCap = 320, open = {},
+    caps = { auras = 6, bolts = 18, lights = 8 }, live = { auras = 0, bolts = 0, lights = 0 },
+    auraOf = setmetatable({}, { __mode = "k" }), lifeOf = setmetatable({}, { __mode = "k" }),
+    shard = "rbxassetid://6772766413",
+}
+
+-- Every property a caller relies on, so a pooled instance never keeps the last owner's look.
+Tracers.Theme.defaults = {
+    Part = {
+        Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false, Transparency = 1, Reflectance = 0,
+        Shape = Enum.PartType.Block, Material = Enum.Material.SmoothPlastic, Color = WHITE, Size = Vector3.new(0.2, 0.2, 0.2),
+    },
+    Attachment = { CFrame = CFrame.new() },
+    Beam = {
+        Enabled = true, Color = ColorSequence.new(WHITE), Transparency = NumberSequence.new(0), Width0 = 0.2, Width1 = 0.2, LightEmission = 1, LightInfluence = 0,
+        FaceCamera = true, Segments = 1, CurveSize0 = 0, CurveSize1 = 0, Texture = "", TextureLength = 1, TextureMode = Enum.TextureMode.Stretch, TextureSpeed = 0,
+        ZOffset = 0, Brightness = 1,
+    },
+    ParticleEmitter = {
+        Texture = SPARK, LightEmission = 1, LightInfluence = 0, Rate = 0, Enabled = false, SpreadAngle = Vector2.new(180, 180), Rotation = NumberRange.new(0, 360),
+        RotSpeed = NumberRange.new(0, 0), Speed = NumberRange.new(0, 0), Lifetime = NumberRange.new(0.5, 0.5), Acceleration = Vector3.new(), Drag = 0,
+        Size = NumberSequence.new(0.3), Transparency = NumberSequence.new(0, 1), Color = ColorSequence.new(WHITE), Orientation = Enum.ParticleOrientation.FacingCamera,
+        EmissionDirection = Enum.NormalId.Top, LockedToPart = false, ZOffset = 0, VelocityInheritance = 0, Brightness = 1,
+        Shape = Enum.ParticleEmitterShape.Box, ShapeStyle = Enum.ParticleEmitterShapeStyle.Volume, ShapeInOut = Enum.ParticleEmitterShapeInOut.Outward,
+    },
+    PointLight = { Enabled = true, Color = WHITE, Brightness = 0, Range = 8, Shadows = false },
+    Trail = {
+        Enabled = true, FaceCamera = true, Color = ColorSequence.new(WHITE), Transparency = NumberSequence.new(0, 1), WidthScale = NumberSequence.new(1, 0),
+        Lifetime = 0.3, MinLength = 0.05, LightEmission = 1, LightInfluence = 0, Texture = "", Brightness = 1,
+    },
+    SelectionBox = { Visible = true, Color3 = WHITE, LineThickness = 0.03, Transparency = 0, SurfaceTransparency = 1, SurfaceColor3 = WHITE },
+}
+
+function Tracers.Theme.root()
+    return propGet(Workspace, "CurrentCamera")
+end
+
+function Tracers.Theme.apply(object, class, props)
+    -- Shape first: a Ball keeps forcing a uniform Size until it is a Block again.
+    if class == "Part" then propSet(object, "Shape", props.Shape or Enum.PartType.Block) end
+    for key, value in pairs(Tracers.Theme.defaults[class] or {}) do
+        if props[key] == nil then propSet(object, key, value) end
+    end
+    for key, value in pairs(props) do propSet(object, key, value) end
+end
+
+-- Parent: the given one, Terrain for loose attachments, else the camera.
+function Tracers.Theme.take(bag, class, props, parent)
+    local T = Tracers.Theme
+    local list = T.pool[class]
+    local object = list and list[#list]
+    if object then list[#list] = nil end
+    props = props or {}
+    local home = parent or (class == "Attachment" and Workspace.Terrain) or T.root()
+    if object then
+        T.apply(object, class, props)
+        -- A pooled instance whose old parent was destroyed has a locked Parent; replace it.
+        if not pcall(function() object.Parent = home end) then
+            pcall(object.Destroy, object)
+            object = nil
+        end
+    end
+    if not object then
+        object = Instance.new(class)
+        object.Name = Util.randomName()
+        T.apply(object, class, props)
+        object.Parent = home
+    end
+    if class == "Trail" then pcall(object.Clear, object) end
+    bag.items[#bag.items + 1] = object
+    return object
+end
+
+function Tracers.Theme.park(object)
+    local T = Tracers.Theme
+    local ok, class = pcall(function() return object.ClassName end)
+    local list = ok and T.pool[class]
+    if ok and not list and T.defaults[class] then
+        list = {}
+        T.pool[class] = list
+    end
+    if not list or #list >= T.poolCap then
+        pcall(object.Destroy, object)
+        return
+    end
+    local parked = pcall(function()
+        if class == "Beam" or class == "Trail" then
+            object.Enabled = false
+            object.Attachment0, object.Attachment1 = nil, nil
+        elseif class == "ParticleEmitter" then
+            object.Enabled = false
+            object:Clear()
+        elseif class == "PointLight" then
+            object.Enabled = false
+        elseif class == "SelectionBox" then
+            object.Adornee = nil
+        end
+        object.Parent = nil
+    end)
+    if parked then list[#list + 1] = object else pcall(object.Destroy, object) end
+end
+
+-- Puts a proxy into an owner list that the existing cleanup paths walk with `pcall(object.Destroy, object)`
+-- (HitFx/Tracers rec.objects via Tracers.dropFx, KillFx ev.group via KillFx.free), so those paths return the
+-- instances to the pool. Only the current owner's proxy releases: an aura handed to a newer hit survives the old one.
+function Tracers.Theme.hold(owner, bag)
+    bag.owner = owner
+    owner[#owner + 1] = { Destroy = function()
+        if bag.owner == owner then Tracers.Theme.release(bag) end
+    end }
+end
+
+-- rec (optional): the Tracers/HitFx record whose quietAt each burst pushes out, as Tracers.burst does for Tracers.settled
+function Tracers.Theme.lease(owner, scale, rec)
+    local bag = { items = {}, streams = {}, follow = {}, bolts = {}, lights = 0, quiet = 0, alive = true, scale = scale or 1, rec = rec }
+    Tracers.Theme.open[bag] = true
+    Tracers.Theme.hold(owner, bag)
+    return bag
+end
+
+function Tracers.Theme.release(bag)
+    local T = Tracers.Theme
+    if not bag.alive then return end
+    bag.alive = false
+    T.open[bag] = nil
+    for index = #bag.items, 1, -1 do
+        T.park(bag.items[index])
+        bag.items[index] = nil
+    end
+    T.live.bolts = math.max(0, T.live.bolts - #bag.bolts)
+    T.live.lights = math.max(0, T.live.lights - bag.lights)
+    if bag.aura then
+        T.live.auras = math.max(0, T.live.auras - 1)
+        local per = bag.victim and T.auraOf[bag.victim]
+        if per and per[bag.key] == bag then per[bag.key] = nil end
+    end
+    bag.streams, bag.follow, bag.bolts, bag.lights = {}, {}, {}, 0
+end
+
+Util.onUnload(function()
+    local T = Tracers.Theme
+    for bag in pairs(T.open) do T.release(bag) end
+    T.poolCap = 0
+    for class, list in pairs(T.pool) do
+        for _, object in ipairs(list) do pcall(object.Destroy, object) end
+        T.pool[class] = {}
+    end
+end)
+
+function Tracers.Theme.frameOf(part)
+    local ok, frame = pcall(function() return part.CFrame end)
+    if ok and typeof(frame) == "CFrame" then return frame end
+    return nil
+end
+
+-- Theme colours: the palette unless custom colours are on.
+function Tracers.Theme.resolve(name, custom, color1, color2, int)
+    local pal = Tracers.Theme.palette[name] or Tracers.Theme.palette.Storm
+    local c1 = custom and typeof(color1) == "Color3" and color1 or pal[1]
+    local c2 = custom and typeof(color2) == "Color3" and color2 or pal[2]
+    return { name = name, c1 = c1, c2 = c2, hot = Util.lerpColor(c1, WHITE, 0.55), int = math.clamp(type(int) == "number" and int or 1, 0.2, 3) }
+end
+
+-- Sizes scale with camera distance like Tracers.emitter, but with a low floor so small sparks stay small up close.
+function Tracers.Theme.emitter(bag, parent, props, scale)
+    scale = scale or bag.scale or 1
+    if props.Size ~= nil and scale > 1 then props.Size = Tracers.sized(props.Size, scale, 0.05) end
+    local emitter = Tracers.Theme.take(bag, "ParticleEmitter", props, parent)
+    Tracers.Theme.lifeOf[emitter] = props.Lifetime and props.Lifetime.Max or 0.5
+    return emitter
+end
+
+function Tracers.Theme.burst(bag, emitter, count)
+    if not emitter or not (count > 0) then return end
+    if pcall(emitter.Emit, emitter, math.min(math.max(1, math.floor(count + 0.5)), 40)) then
+        local quiet = os.clock() + (Tracers.Theme.lifeOf[emitter] or 1)
+        bag.quiet = math.max(bag.quiet, quiet)
+        if bag.rec then bag.rec.quietAt = math.max(bag.rec.quietAt or 0, quiet) end
+    end
+end
+
+-- Emission is driven by T.drive with Emit (as Tracers.stream does); set stream.rate every frame to ramp it.
+function Tracers.Theme.stream(bag, emitter, rate)
+    local stream = { emitter = emitter, rate = rate or 0, acc = math.random() }
+    if emitter then bag.streams[#bag.streams + 1] = stream end
+    return stream
+end
+
+function Tracers.Theme.follow(bag, part, size, offset)
+    local frame = Tracers.Theme.frameOf(part) or CFrame.new()
+    local anchor = Tracers.Theme.take(bag, "Part", { Size = size or Vector3.new(0.2, 0.2, 0.2), CFrame = offset and frame * offset or frame })
+    local entry = { part = part, anchor = anchor, offset = offset, size = size or Vector3.new(0.2, 0.2, 0.2) }
+    bag.follow[#bag.follow + 1] = entry
+    return anchor, entry
+end
+
+function Tracers.Theme.anchor(bag, position, size)
+    return Tracers.Theme.take(bag, "Part", { Size = size or Vector3.new(0.2, 0.2, 0.2), CFrame = CFrame.new(position) })
+end
+
+function Tracers.Theme.inside(anchor, size)
+    local frame = Tracers.Theme.frameOf(anchor) or CFrame.new()
+    return frame * Vector3.new((math.random() - 0.5) * size.X, (math.random() - 0.5) * size.Y, (math.random() - 0.5) * size.Z)
+end
+
+-- Per frame: followers, emission streams, bolt regeneration. Returns dt.
+function Tracers.Theme.drive(bag, now)
+    local dt = bag.last and math.clamp(now - bag.last, 0, 0.1) or 0
+    bag.last = now
+    for _, entry in ipairs(bag.follow) do
+        local frame = Tracers.Theme.frameOf(entry.part)
+        if frame then
+            if entry.offset then frame = frame * entry.offset end
+            if entry.jitter then frame = frame + entry.jitter end
+            entry.anchor.CFrame = frame
+        end
+    end
+    for _, stream in ipairs(bag.streams) do
+        if stream.rate > 0 then
+            stream.acc = stream.acc + stream.rate * dt
+            if stream.acc >= 1 then
+                local count = math.floor(stream.acc)
+                stream.acc = stream.acc - count
+                Tracers.Theme.burst(bag, stream.emitter, count)
+            end
+        end
+    end
+    for _, bolt in ipairs(bag.bolts) do
+        if bolt.spec.every and now >= bolt.next and bolt.alpha < 1 then
+            bolt.next = now + bolt.spec.every
+            Tracers.Theme.reshape(bolt)
+        end
+    end
+    return dt
+end
+
+function Tracers.Theme.perp(direction)
+    local side = direction:Cross(Vector3.new(math.random() - 0.5, math.random() - 0.5, math.random() - 0.5))
+    if side.Magnitude < 1e-4 then side = direction:Cross(Vector3.new(0, 1, 0)) end
+    if side.Magnitude < 1e-4 then return Vector3.new(1, 0, 0) end
+    return side.Unit
+end
+
+-- Midpoint displacement: each pass splits every segment and pushes the new midpoint sideways, halving the spread.
+function Tracers.Theme.zigzag(from, to, depth, rough)
+    local points, spread = { from, to }, (to - from).Magnitude * rough
+    for _ = 1, depth do
+        local split = { points[1] }
+        for index = 1, #points - 1 do
+            local a, b = points[index], points[index + 1]
+            split[#split + 1] = (a + b) * 0.5 + Tracers.Theme.perp(b - a) * (spread * (math.random() * 2 - 1))
+            split[#split + 1] = b
+        end
+        points, spread = split, spread * 0.5
+    end
+    return points
+end
+
+-- spec: from, to (Vector3 or function), depth (2^depth segments), rough, width, color, core, taper, every (regen period).
+-- Each segment is a wide soft glow beam plus a thin hot core. Returns nil at the bolt cap.
+function Tracers.Theme.bolt(bag, spec)
+    local T = Tracers.Theme
+    if T.live.bolts >= T.caps.bolts then return nil end
+    T.live.bolts = T.live.bolts + 1
+    local count = math.floor(2 ^ spec.depth + 0.5)
+    local bolt = { spec = spec, points = {}, beams = {}, alpha = -1, next = 0 }
+    bag.bolts[#bag.bolts + 1] = bolt
+    for index = 1, count + 1 do bolt.points[index] = T.take(bag, "Attachment", {}) end
+    local taper = spec.taper or 0.6
+    for index = 1, count do
+        local w0, w1 = spec.width * (1 - taper * (index - 1) / count), spec.width * (1 - taper * index / count)
+        local a0, a1 = bolt.points[index], bolt.points[index + 1]
+        bolt.beams[#bolt.beams + 1] = { base = 0.72, beam = T.take(bag, "Beam", {
+            Attachment0 = a0, Attachment1 = a1, Width0 = w0 * 3.2, Width1 = w1 * 3.2, Color = ColorSequence.new(spec.color), ZOffset = -0.05, Brightness = 1.5,
+        }) }
+        bolt.beams[#bolt.beams + 1] = { base = 0, beam = T.take(bag, "Beam", {
+            Attachment0 = a0, Attachment1 = a1, Width0 = w0, Width1 = w1, Color = ColorSequence.new(spec.core or WHITE), Brightness = 3,
+        }) }
+    end
+    T.reshape(bolt)
+    T.fadeBolt(bolt, 1)
+    return bolt
+end
+
+function Tracers.Theme.reshape(bolt)
+    local spec = bolt.spec
+    local from = type(spec.from) == "function" and spec.from() or spec.from
+    local to = type(spec.to) == "function" and spec.to() or spec.to
+    local points = Tracers.Theme.zigzag(from, to, spec.depth, spec.rough or 0.25)
+    for index, attachment in ipairs(bolt.points) do attachment.WorldPosition = points[index] end
+    bolt.path = points
+end
+
+-- Quantised so a steady alpha does not rebuild NumberSequences every frame.
+function Tracers.Theme.fadeBolt(bolt, alpha)
+    if not bolt then return end
+    alpha = math.floor(math.clamp(alpha, 0, 1) * 50 + 0.5) / 50
+    if alpha == bolt.alpha then return end
+    bolt.alpha = alpha
+    for _, item in ipairs(bolt.beams) do item.beam.Transparency = NumberSequence.new(item.base + (1 - item.base) * alpha) end
+end
+
+function Tracers.Theme.light(bag, parent, color, range)
+    local T = Tracers.Theme
+    if T.live.lights >= T.caps.lights then return nil end
+    T.live.lights = T.live.lights + 1
+    bag.lights = bag.lights + 1
+    return T.take(bag, "PointLight", { Color = color, Range = range or 12, Brightness = 0 }, parent)
+end
+
+function Tracers.Theme.shine(light, brightness)
+    if light then light.Brightness = math.max(0, brightness) end
+end
+
+-- Smooth circle from four Bezier quarter arcs (kappa 0.5523): 4 attachments and 4 beams, in the holder's local space.
+function Tracers.Theme.circle(bag, holder, color, width, alpha)
+    local ring = { points = {}, beams = {}, alpha = -1 }
+    for index = 1, 4 do ring.points[index] = Tracers.Theme.take(bag, "Attachment", {}, holder) end
+    for index = 1, 4 do
+        ring.beams[index] = Tracers.Theme.take(bag, "Beam", {
+            Attachment0 = ring.points[index], Attachment1 = ring.points[index % 4 + 1], Width0 = width, Width1 = width, Segments = 12,
+            Color = ColorSequence.new(color), Transparency = NumberSequence.new(alpha or 0), Brightness = 2,
+        })
+    end
+    return ring
+end
+
+-- radius, centre (local Vector3), tilt (CFrame rotation), spin (radians), width.
+function Tracers.Theme.shape(ring, radius, centre, tilt, spin, width)
+    local k = radius * 0.5523
+    tilt = tilt or CFrame.new()
+    local up = tilt.UpVector
+    for index, attachment in ipairs(ring.points) do
+        local angle = (index - 1) * math.pi / 2 + (spin or 0)
+        local out = tilt * Vector3.new(math.cos(angle), 0, math.sin(angle))
+        local tangent = tilt * Vector3.new(-math.sin(angle), 0, math.cos(angle))
+        attachment.CFrame = CFrame.fromMatrix((centre or Vector3.new()) + out * radius, tangent, up)
+    end
+    for _, beam in ipairs(ring.beams) do
+        beam.CurveSize0, beam.CurveSize1 = k, -k
+        if width then beam.Width0, beam.Width1 = width, width end
+    end
+end
+
+function Tracers.Theme.fadeRing(ring, alpha)
+    alpha = math.floor(math.clamp(alpha, 0, 1) * 50 + 0.5) / 50
+    if alpha == ring.alpha then return end
+    ring.alpha = alpha
+    local value = NumberSequence.new(alpha)
+    for _, beam in ipairs(ring.beams) do beam.Transparency = value end
+end
+
+-- vfx2 tracers. Paste right after vfx2/kit.lua (after Tracers.particle.Void, before the Tracers unload hook).
+-- They are Tracers.particle builders, so Tracers.spawnFx gives them the real bullet path and timing (ctx.path, ctx.nodes,
+-- ctx.travel from bullet speed), enemy bullets still use Tracers.cheap, and Tracers.evict caps them by rec.beams.
+-- Beams and attachments come from the Tracers.Theme pool through a lease in rec.objects (Tracers.dropFx returns them).
+
+Tracers.Theme.tracers = { "Smooth beam", "Ribbon", "Comet trail", "Pulse", "Minimal laser" }
+Tracers.Theme.themedTracers = { "Storm arc", "Void ribbon", "Ember trail", "Frost lance", "Divine ray", "Spirit wisp", "Cyber glitch" }
+for _, list in ipairs({ Tracers.Theme.tracers, Tracers.Theme.themedTracers }) do
+    for _, name in ipairs(list) do
+        if not table.find(Tracers.particleNames, name) then Tracers.particleNames[#Tracers.particleNames + 1] = name end
+    end
+end
+
+-- Lease plus the shared travel/taper settings. "Travel animation" off draws the tracer at once.
+function Tracers.Theme.prep(rec, ctx)
+    if not flag("trace_travel", true) then ctx.travel = 0.03 end
+    ctx.taper = math.clamp(flag("trace_taper", 0.6), 0, 1)
+    ctx.fadeLength = math.clamp(flag("trace_fade_time", 0.6), 0.1, 2)
+    local chord = ctx.chord.Unit
+    local side = chord:Cross(Vector3.new(0, 1, 0))
+    if side.Magnitude < 1e-3 then side = chord:Cross(Vector3.new(1, 0, 0)) end
+    ctx.side = side.Unit
+    ctx.up = ctx.side:Cross(chord).Unit
+    return Tracers.Theme.lease(rec.objects, rec.sizeScale, rec)
+end
+
+-- Themed tracers use their palette unless "Theme tracer colours" is off; then the tracer colour/gradient applies.
+function Tracers.Theme.traceTheme(ctx, name)
+    local th = Tracers.Theme.resolve(name, false)
+    if flag("trace_fx2_theme", true) then
+        function ctx.colorAt() return th.c1 end
+    else
+        th.c1 = ctx.colorAt(0.5)
+        th.hot = Util.lerpColor(th.c1, WHITE, 0.55)
+    end
+    return th
+end
+
+-- One beam per path segment with its own base and travelling tip. spec: width, alpha, tint, bright, z, emission,
+-- texture (props), offset(t, age) -> Vector3 (animated shape), vis(t, age) -> 0..1 (per-frame visibility, Comet tail).
+function Tracers.Theme.strip(bag, rec, ctx, spec)
+    local T = Tracers.Theme
+    local nodes, taper = ctx.nodes, ctx.taper or 0
+    local strip = { segs = {}, spec = spec }
+    for index = 1, #nodes - 1 do
+        local t0, t1 = ctx.t[index], ctx.t[index + 1]
+        local base, tip = T.take(bag, "Attachment", {}), T.take(bag, "Attachment", {})
+        base.WorldPosition, tip.WorldPosition = nodes[index], nodes[index]
+        local w0, w1 = spec.width * (1 - taper * 0.75 * (1 - t0)), spec.width * (1 - taper * 0.75 * (1 - t1))
+        local props = {
+            Attachment0 = base, Attachment1 = tip, Width0 = w0, Width1 = w1, Transparency = NumberSequence.new(1), LightEmission = spec.emission or 1,
+            Color = ColorSequence.new((spec.tint or Tracers.plain)(ctx.colorAt(t0)), (spec.tint or Tracers.plain)(ctx.colorAt(t1))),
+            Brightness = (spec.bright or 2) * rec.bright, ZOffset = spec.z or 0,
+        }
+        for key, value in pairs(spec.texture or {}) do props[key] = value end
+        local function alphaAt(t) return spec.alpha + (1 - spec.alpha) * math.clamp(ctx.fade * t + taper * 0.55 * (1 - t), 0, 1) end
+        strip.segs[index] = { index = index, base = base, tip = tip, beam = T.take(bag, "Beam", props), t0 = t0, t1 = t1, w0 = w0, w1 = w1, a0 = alphaAt(t0), a1 = alphaAt(t1), shown = -1 }
+        rec.beams = rec.beams + 1
+    end
+    return strip
+end
+
+-- u: head 0..1 along the path, fade: 0..1 fade progress (the muzzle end dissolves first), moving: re-place every frame.
+function Tracers.Theme.stripAt(strip, ctx, u, fade, age, moving)
+    local spec, nodes = strip.spec, ctx.nodes
+    local offset, vis = spec.offset, spec.vis
+    for _, seg in ipairs(strip.segs) do
+        local open = u > seg.t0
+        if open and (moving or not seg.placed) then
+            local tipT = math.min(u, seg.t1)
+            local tip = tipT >= seg.t1 and nodes[seg.index + 1] or (Tracers.at(ctx, tipT))
+            seg.base.WorldPosition = offset and nodes[seg.index] + offset(seg.t0, age) or nodes[seg.index]
+            seg.tip.WorldPosition = offset and tip + offset(tipT, age) or tip
+            seg.placed = u >= seg.t1
+        end
+        local k = math.clamp((fade - seg.t0 * 0.35) / 0.65, 0, 1)
+        if vis and open then
+            local e = Util.ease.inOutSine(k)
+            local v0, v1 = vis(seg.t0, age) * (1 - e), vis(seg.t1, age) * (1 - e)
+            seg.beam.Transparency = NumberSequence.new(1 - (1 - seg.a0) * v0, 1 - (1 - seg.a1) * v1)
+        else
+            local key = open and math.floor(k * 40 + 0.5) or -1
+            if key ~= seg.shown then
+                seg.shown = key
+                if key < 0 then
+                    seg.beam.Transparency = NumberSequence.new(1)
+                else
+                    local e = Util.ease.inOutSine(key / 40)
+                    seg.beam.Transparency = NumberSequence.new(seg.a0 + (1 - seg.a0) * e, seg.a1 + (1 - seg.a1) * e)
+                    local shrink = 1 - 0.7 * e
+                    seg.beam.Width0, seg.beam.Width1 = seg.w0 * shrink, seg.w1 * shrink
+                end
+            end
+        end
+    end
+end
+
+-- Soft glowing blob for heads and packets: a short flare-textured beam stretched along the path.
+function Tracers.Theme.head(bag, rec, color, width, length)
+    local T = Tracers.Theme
+    local a0, a1 = T.take(bag, "Attachment", {}), T.take(bag, "Attachment", {})
+    rec.beams = rec.beams + 1
+    return { a0 = a0, a1 = a1, length = length, alpha = -1, beam = T.take(bag, "Beam", {
+        Attachment0 = a0, Attachment1 = a1, Width0 = width, Width1 = width, Texture = Tracers.flare, Color = ColorSequence.new(color), Brightness = 3 * rec.bright,
+        Transparency = NumberSequence.new(1),
+    }) }
+end
+
+function Tracers.Theme.place(head, ctx, u, alpha, back)
+    local at, direction = Tracers.at(ctx, u)
+    head.a0.WorldPosition = at - direction * (back or head.length)
+    head.a1.WorldPosition = at + direction * (head.length * 0.3)
+    alpha = math.floor(math.clamp(alpha, 0, 1) * 40 + 0.5) / 40
+    if alpha ~= head.alpha then
+        head.alpha = alpha
+        head.beam.Transparency = NumberSequence.new(alpha)
+    end
+end
+
+function Tracers.Theme.impact(bag, rec, ctx, specs)
+    if not ctx.hit then return end
+    local T = Tracers.Theme
+    local point = T.take(bag, "Attachment", {})
+    point.WorldPosition = ctx.hit
+    local scale, list = Tracers.distScale(ctx.hit), {}
+    for _, spec in ipairs(specs) do list[#list + 1] = { emitter = T.emitter(bag, point, spec.props, scale), count = spec.count } end
+    rec.ticks[#rec.ticks + 1] = function(age)
+        if age < ctx.travel then return false end
+        for _, item in ipairs(list) do T.burst(bag, item.emitter, item.count * ctx.density) end
+        return true
+    end
+end
+
+-- Emitters spaced along the path; each bursts once as the head passes it. build(t) -> props.
+function Tracers.Theme.along(bag, ctx, every, build)
+    local T, list = Tracers.Theme, {}
+    for index = 1, #ctx.nodes, every do
+        local point = T.take(bag, "Attachment", {})
+        point.WorldPosition = ctx.nodes[index]
+        list[#list + 1] = { emitter = T.emitter(bag, point, build(ctx.t[index]), ctx.scales[index]), t = ctx.t[index], fired = false }
+    end
+    return list
+end
+
+function Tracers.Theme.sweep(bag, list, u, count)
+    for _, item in ipairs(list) do
+        if not item.fired and u >= item.t then
+            item.fired = true
+            Tracers.Theme.burst(bag, item.emitter, count)
+        end
+    end
+end
+
+-- Shared timing: travel, hold for "Lifetime", eased fade over "Fade time". Returns the builder's life after travel.
+function Tracers.Theme.run(rec, ctx, bag, strips, opts, step)
+    local T = Tracers.Theme
+    local length = ctx.fadeLength
+    local hold = opts.hold or ctx.keep
+    local from = ctx.travel + hold
+    rec.ticks[#rec.ticks + 1] = function(age)
+        if not bag.alive then return true end
+        T.drive(bag, os.clock())
+        local u = math.clamp(age / ctx.travel, 0, 1)
+        local fade = math.clamp((age - from) / length, 0, 1)
+        local moving = opts.moving and fade < 1
+        for _, strip in ipairs(strips) do T.stripAt(strip, ctx, u, fade, age, moving) end
+        if step then step(u, fade, age) end
+        return age >= from + length
+    end
+    return hold + length + (opts.tail or 0)
+end
+
+function Tracers.Theme.sparks(color, p, count)
+    return { count = count, props = {
+        Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.15, 0.4), Speed = NumberRange.new(8, 18), Drag = 3,
+        Acceleration = Vector3.new(0, -30, 0), Size = Tracers.curve(0, 0.14 * p, 1, 0), Color = ColorSequence.new(WHITE, color),
+    } }
+end
+
+function Tracers.Theme.flash(color, p, size)
+    return { count = 1, props = {
+        Texture = Tracers.flare, Lifetime = NumberRange.new(0.18, 0.22), Size = Tracers.curve(0, (size or 2) * p, 1, 0), Transparency = Tracers.curve(0, 0.1, 1, 1),
+        Color = ColorSequence.new(WHITE, color),
+    } }
+end
+
+-- Head fades out over 0.15 s once it lands.
+function Tracers.Theme.landed(age, travel)
+    return Util.ease.outCubic(math.clamp((age - travel) / 0.15, 0, 1))
+end
+
+-- GENERAL ---------------------------------------------------------------------------------------------
+
+-- Three stacked widths read as a soft falloff (plain beams have hard edges), plus an eased glowing head.
+Tracers.particle["Smooth beam"] = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local glow = flag("trace_glow", false) and 1.4 or 1
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 0.9 * s * glow, alpha = 0.9, z = -0.1, bright = 1 }),
+        T.strip(bag, rec, ctx, { width = 0.38 * s * glow, alpha = 0.7, z = -0.05, bright = 1.5 }),
+        T.strip(bag, rec, ctx, { width = 0.08 * s, alpha = 0, tint = Tracers.whiten(0.7), bright = 3 }),
+    }
+    local head = T.head(bag, rec, Util.lerpColor(ctx.colorAt(1), WHITE, 0.5), 0.9 * s * glow, 1.2 * s)
+    T.impact(bag, rec, ctx, { T.flash(ctx.colorAt(1), p, 2), T.sparks(ctx.colorAt(1), p, 8) })
+    return T.run(rec, ctx, bag, strips, {}, function(u, _, age)
+        T.place(head, ctx, u, T.landed(age, ctx.travel))
+    end)
+end
+
+-- Two strands twisted around the path (one turn per ~6 studs) that keep spinning slowly until they fade.
+Tracers.particle.Ribbon = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local turns, radius = math.clamp(ctx.total / 6, 1, 30), 0.22 * s
+    local function strand(shift)
+        return function(t, age)
+            local phase = t * turns * math.pi * 2 + age * 3 + shift
+            local fall = math.min(t * 8, 1) * math.min((1 - t) * 8, 1)
+            return (ctx.side * math.cos(phase) + ctx.up * math.sin(phase)) * (radius * fall)
+        end
+    end
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 0.1 * s, alpha = 0.1, offset = strand(0), bright = 2.5 }),
+        T.strip(bag, rec, ctx, { width = 0.1 * s, alpha = 0.1, offset = strand(math.pi), tint = Tracers.whiten(0.45), bright = 2.5 }),
+        T.strip(bag, rec, ctx, { width = 0.5 * s, alpha = 0.88, z = -0.05, bright = 1 }),
+    }
+    T.impact(bag, rec, ctx, { T.flash(ctx.colorAt(1), p, 1.6), T.sparks(ctx.colorAt(1), p, 6) })
+    return T.run(rec, ctx, bag, strips, { moving = true })
+end
+
+-- Bright head with a tail that trails it and drains into the hit point; a faint line stays for the hold.
+Tracers.particle["Comet trail"] = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local tail = math.clamp(8 / math.max(ctx.total, 1), 0.08, 0.5)
+    local function vis(t, age)
+        local u = age / ctx.travel
+        if t > u then return 0 end
+        return math.clamp(1 - (u - t) / tail, 0, 1) ^ 1.5
+    end
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 0.42 * s, alpha = 0.15, vis = vis, tint = Tracers.whiten(0.25), bright = 3 }),
+        T.strip(bag, rec, ctx, { width = 0.12 * s, alpha = 0.82, bright = 1.5 }),
+    }
+    local head = T.head(bag, rec, Util.lerpColor(ctx.colorAt(1), WHITE, 0.6), 1.3 * s, 1 * s)
+    T.impact(bag, rec, ctx, { T.flash(ctx.colorAt(1), p, 3), T.sparks(ctx.colorAt(1), p, 14) })
+    return T.run(rec, ctx, bag, strips, {}, function(u, _, age)
+        T.place(head, ctx, u, T.landed(age, ctx.travel))
+    end)
+end
+
+-- Faint guide line with energy packets that run the path at bullet speed and keep looping during the hold.
+Tracers.particle.Pulse = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local strips = { T.strip(bag, rec, ctx, { width = 0.06 * s, alpha = 0.7, bright = 1.5 }) }
+    local period = math.max(ctx.travel, 0.15)
+    local span = math.clamp(2.5 / math.max(ctx.total, 1), 0.02, 0.2)
+    local packets = {}
+    for index = 1, 3 do
+        packets[index] = { glow = T.head(bag, rec, ctx.colorAt(1), 0.55 * s, 0.6 * s), core = T.head(bag, rec, Util.lerpColor(ctx.colorAt(1), WHITE, 0.7), 0.16 * s, 0.3 * s), lag = (index - 1) / 3 }
+    end
+    local hold = math.max(ctx.keep, period)
+    T.impact(bag, rec, ctx, { T.flash(ctx.colorAt(1), p, 1.8) })
+    local back = span * ctx.total
+    return T.run(rec, ctx, bag, strips, { hold = hold }, function(_, _, age)
+        for _, packet in ipairs(packets) do
+            local cycle = age / period - packet.lag
+            local alpha = (cycle >= 0 and age < ctx.travel + hold) and 0.05 or 1
+            T.place(packet.glow, ctx, cycle % 1, alpha, back)
+            T.place(packet.core, ctx, cycle % 1, alpha, back * 0.6)
+        end
+    end)
+end
+
+-- Instant, crisp and thin: a hot core over a barely-there halo, no particles along the path.
+Tracers.particle["Minimal laser"] = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    ctx.travel = 0.03
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 0.14 * s, alpha = 0.86, z = -0.05, bright = 1.5 }),
+        T.strip(bag, rec, ctx, { width = 0.035 * s, alpha = 0, tint = Tracers.whiten(0.6), bright = 4 }),
+    }
+    T.impact(bag, rec, ctx, { T.flash(ctx.colorAt(1), p, 0.9) })
+    return T.run(rec, ctx, bag, strips, {})
+end
+
+-- THEMED ----------------------------------------------------------------------------------------------
+
+-- Jagged channel: per-node sideways offsets re-rolled ~16 times a second while it crackles, then settling.
+Tracers.particle["Storm arc"] = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local th = T.traceTheme(ctx, "Storm")
+    local count, jolt, rolled = #ctx.nodes, {}, -1
+    local function offset(t, age)
+        local roll = math.floor(age / 0.06)
+        if roll ~= rolled then
+            rolled = roll
+            local amp = (age < ctx.travel + 0.3 and 0.4 or 0.12) * s
+            for index = 2, count - 1 do jolt[index] = T.perp(ctx.chord) * (amp * (math.random() * 2 - 1)) end
+            jolt[1], jolt[count] = Vector3.new(), Vector3.new()
+        end
+        local at = t * (count - 1) + 1
+        local low = math.floor(at)
+        local high = math.min(low + 1, count)
+        return (jolt[low] or Vector3.new()):Lerp(jolt[high] or Vector3.new(), at - low)
+    end
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 0.38 * s, alpha = 0.65, z = -0.05, offset = offset, bright = 1.5 }),
+        T.strip(bag, rec, ctx, { width = 0.07 * s, alpha = 0, tint = function() return th.c2 end, offset = offset, bright = 3.5 }),
+    }
+    local flicker = T.along(bag, ctx, 3, function()
+        return { Texture = Tracers.bolt, Lifetime = NumberRange.new(0.06, 0.12), Size = Tracers.curve(0, 1 * p, 1, 0.4 * p), Color = ColorSequence.new(WHITE, th.c1) }
+    end)
+    T.impact(bag, rec, ctx, {
+        { count = 2, props = { Texture = Tracers.bolt, Lifetime = NumberRange.new(0.1, 0.2), Size = Tracers.curve(0, 1.8 * p, 1, 0.6 * p), Color = ColorSequence.new(WHITE, th.c1) } },
+        T.flash(th.c1, p, 2.2), T.sparks(th.c1, p, 14),
+    })
+    return T.run(rec, ctx, bag, strips, { moving = true }, function(u, fade, age)
+        if fade <= 0 and age < ctx.travel + ctx.keep and math.random() < 0.25 then
+            local item = flicker[math.random(#flicker)]
+            if item and u >= item.t then T.burst(bag, item.emitter, 1) end
+        end
+    end)
+end
+
+-- Dark core band between two purple strands that twist slowly, shedding dark wisps.
+Tracers.particle["Void ribbon"] = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local th = T.traceTheme(ctx, "Void")
+    local turns, radius = math.clamp(ctx.total / 10, 1, 18), 0.2 * s
+    local function strand(shift)
+        return function(t, age)
+            local phase = t * turns * math.pi * 2 + age * 1.5 + shift
+            return (ctx.side * math.cos(phase) + ctx.up * math.sin(phase)) * (radius * math.min(t * 8, 1))
+        end
+    end
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 0.3 * s, alpha = 0.1, emission = 0, bright = 1, tint = function() return th.c2 end }),
+        T.strip(bag, rec, ctx, { width = 0.08 * s, alpha = 0.1, offset = strand(0), bright = 2.5 }),
+        T.strip(bag, rec, ctx, { width = 0.08 * s, alpha = 0.1, offset = strand(math.pi), bright = 2.5, tint = function() return th.hot end }),
+    }
+    local wisps = T.along(bag, ctx, 2, function()
+        return {
+            Texture = SMOKE, LightEmission = 0, Lifetime = NumberRange.new(0.6, 1.1), Speed = NumberRange.new(0.5, 1.5), Drag = 2, RotSpeed = NumberRange.new(-60, 60),
+            Size = Tracers.curve(0, 0.3 * p, 1, 0.9 * p), Transparency = Tracers.curve(0, 0.4, 1, 1), Color = ColorSequence.new(th.c2),
+        }
+    end)
+    T.impact(bag, rec, ctx, {
+        { count = 12, props = {
+            Lifetime = NumberRange.new(0.3, 0.35), Speed = NumberRange.new(5, 6), Size = Tracers.curve(0, 0.2 * p, 1, 0), Color = ColorSequence.new(th.hot, th.c1),
+            Shape = Enum.ParticleEmitterShape.Sphere, ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface, ShapeInOut = Enum.ParticleEmitterShapeInOut.Inward,
+        } },
+        T.flash(th.c1, p, 1.8),
+    })
+    return T.run(rec, ctx, bag, strips, { moving = true, tail = 1 }, function(u)
+        T.sweep(bag, wisps, u, 3 * ctx.density)
+    end)
+end
+
+Tracers.particle["Ember trail"] = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local th = T.traceTheme(ctx, "Inferno")
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 0.42 * s, alpha = 0.72, z = -0.05, bright = 1.5 }),
+        T.strip(bag, rec, ctx, { width = 0.1 * s, alpha = 0, tint = function() return th.c2 end, bright = 3 }),
+    }
+    local head = T.head(bag, rec, th.c2, 0.8 * s, 1 * s)
+    local embers = T.along(bag, ctx, 2, function()
+        return {
+            Lifetime = NumberRange.new(0.8, 1.4), Speed = NumberRange.new(0.5, 2), Drag = 1, Acceleration = Vector3.new(0, 4, 0),
+            Size = Tracers.curve(0, 0.14 * p, 1, 0), Color = ColorSequence.new(th.c2, th.c1),
+        }
+    end)
+    T.impact(bag, rec, ctx, {
+        { count = 3, props = { Texture = Tracers.fire, LightEmission = 0.9, Lifetime = NumberRange.new(0.3, 0.45), Speed = NumberRange.new(1, 3), Size = Tracers.curve(0, 0.8 * p, 1, 2 * p), Transparency = Tracers.curve(0, 0.3, 1, 1), Color = ColorSequence.new(th.c2, th.c1) } },
+        T.sparks(th.c1, p, 16),
+    })
+    return T.run(rec, ctx, bag, strips, { tail = 1.4 }, function(u, _, age)
+        T.place(head, ctx, u, T.landed(age, ctx.travel))
+        T.sweep(bag, embers, u, 4 * ctx.density)
+    end)
+end
+
+Tracers.particle["Frost lance"] = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local th = T.traceTheme(ctx, "Frost")
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 0.36 * s, alpha = 0.7, z = -0.05, bright = 1.5 }),
+        T.strip(bag, rec, ctx, { width = 0.07 * s, alpha = 0, tint = function() return th.c2 end, bright = 3 }),
+    }
+    local head = T.head(bag, rec, th.c2, 0.7 * s, 1.4 * s)
+    local crystals = T.along(bag, ctx, 2, function()
+        return {
+            Texture = T.shard, LightEmission = 0.6, Lifetime = NumberRange.new(1, 1.6), Speed = NumberRange.new(0.2, 0.8), Drag = 1.5,
+            Acceleration = Vector3.new(0, -2, 0), RotSpeed = NumberRange.new(-30, 30), Size = Tracers.curve(0, 0.2 * p, 1, 0.05 * p), Color = ColorSequence.new(th.c2, th.c1),
+        }
+    end)
+    T.impact(bag, rec, ctx, {
+        { count = 10, props = { Lifetime = NumberRange.new(0.4, 0.8), Speed = NumberRange.new(6, 12), Acceleration = Vector3.new(0, -25, 0), Size = Tracers.curve(0, 0.22 * p, 1, 0), Color = ColorSequence.new(th.c2, th.c1) } },
+        T.flash(th.c1, p, 2),
+    })
+    return T.run(rec, ctx, bag, strips, { tail = 1.6 }, function(u, _, age)
+        T.place(head, ctx, u, T.landed(age, ctx.travel))
+        T.sweep(bag, crystals, u, 3 * ctx.density)
+    end)
+end
+
+Tracers.particle["Divine ray"] = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local th = T.traceTheme(ctx, "Divine")
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 1.1 * s, alpha = 0.9, z = -0.1, bright = 1 }),
+        T.strip(bag, rec, ctx, { width = 0.45 * s, alpha = 0.7, z = -0.05, bright = 1.5, tint = function() return Util.lerpColor(th.c1, th.c2, 0.4) end }),
+        T.strip(bag, rec, ctx, { width = 0.08 * s, alpha = 0, tint = function() return th.c2 end, bright = 3 }),
+    }
+    local motes = T.along(bag, ctx, 2, function()
+        return { Lifetime = NumberRange.new(0.6, 1.2), Speed = NumberRange.new(0.3, 1), Acceleration = Vector3.new(0, 1.5, 0), Size = Tracers.curve(0, 0.18 * p, 1, 0), Color = ColorSequence.new(th.c2, th.c1) }
+    end)
+    T.impact(bag, rec, ctx, {
+        { count = 1, props = { Texture = Tracers.flare, Lifetime = NumberRange.new(0.3, 0.3), Rotation = NumberRange.new(0, 0), Size = Tracers.curve(0, 0.5 * p, 0.2, 3 * p, 1, 0), Color = ColorSequence.new(th.c2, th.c1) } },
+        { count = 1, props = { Texture = Tracers.flare, Lifetime = NumberRange.new(0.3, 0.3), Rotation = NumberRange.new(45, 45), Size = Tracers.curve(0, 0.5 * p, 0.2, 2.2 * p, 1, 0), Color = ColorSequence.new(th.c2, th.c1) } },
+    })
+    return T.run(rec, ctx, bag, strips, { tail = 1.2 }, function(u)
+        T.sweep(bag, motes, u, 3 * ctx.density)
+    end)
+end
+
+-- One ghostly strand riding a travelling wave, shedding soft wisps.
+Tracers.particle["Spirit wisp"] = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local th = T.traceTheme(ctx, "Spirit")
+    local waves, amp = math.clamp(ctx.total / 8, 1, 20), 0.3 * s
+    local function offset(t, age)
+        local phase = t * waves * math.pi * 2 - age * 8
+        return (ctx.side * math.sin(phase) + ctx.up * (0.5 * math.cos(phase))) * (amp * math.min(t * 6, 1))
+    end
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 0.35 * s, alpha = 0.75, z = -0.05, offset = offset, bright = 1.5 }),
+        T.strip(bag, rec, ctx, { width = 0.08 * s, alpha = 0.1, offset = offset, tint = function() return th.c2 end, bright = 2.5 }),
+    }
+    local wisps = T.along(bag, ctx, 2, function()
+        return {
+            Texture = SMOKE, LightEmission = 1, Lifetime = NumberRange.new(0.8, 1.3), Speed = NumberRange.new(0.2, 0.6), Acceleration = Vector3.new(0, 1, 0),
+            RotSpeed = NumberRange.new(-30, 30), Size = Tracers.curve(0, 0.3 * p, 1, 1 * p), Transparency = Tracers.curve(0, 0.65, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+        }
+    end)
+    T.impact(bag, rec, ctx, {
+        { count = 1, props = { Texture = Tracers.ring, Lifetime = NumberRange.new(0.35, 0.35), Rotation = NumberRange.new(0, 0), Size = Tracers.curve(0, 0.3 * p, 1, 2.6 * p), Transparency = Tracers.curve(0, 0.3, 1, 1), Color = ColorSequence.new(th.c2, th.c1) } },
+    })
+    return T.run(rec, ctx, bag, strips, { moving = true, tail = 1.3 }, function(u)
+        T.sweep(bag, wisps, u, 2 * ctx.density)
+    end)
+end
+
+-- Alternating magenta/cyan segments that snap sideways in grid steps, with a scan packet riding the line.
+Tracers.particle["Cyber glitch"] = function(rec, ctx)
+    local T, s, p = Tracers.Theme, ctx.scale, ctx.psize
+    local bag = T.prep(rec, ctx)
+    local th = T.traceTheme(ctx, "Cyber")
+    local count = #ctx.nodes
+    if flag("trace_fx2_theme", true) then
+        function ctx.colorAt(t) return math.floor(t * (count - 1) + 0.001) % 2 == 0 and th.c1 or th.c2 end
+    end
+    local snap, rolled = {}, -1
+    local function offset(t, age)
+        local roll = math.floor(age / 0.05)
+        if roll ~= rolled then
+            rolled = roll
+            local live = age < ctx.travel + ctx.keep
+            for index = 1, count do
+                snap[index] = (live and index > 1 and index < count and math.random() < 0.3) and ctx.side * (math.floor(math.random() * 5 - 2) * 0.08 * s) or Vector3.new()
+            end
+        end
+        return snap[math.clamp(math.floor(t * (count - 1) + 0.5) + 1, 1, count)]
+    end
+    local strips = {
+        T.strip(bag, rec, ctx, { width = 0.3 * s, alpha = 0.78, z = -0.05, offset = offset, bright = 1.5 }),
+        T.strip(bag, rec, ctx, { width = 0.06 * s, alpha = 0, offset = offset, tint = Tracers.whiten(0.5), bright = 3 }),
+    }
+    local scan = T.head(bag, rec, th.c2, 0.5 * s, 0.4 * s)
+    T.impact(bag, rec, ctx, { T.flash(th.c2, p, 1.6), T.sparks(th.c1, p, 8) })
+    return T.run(rec, ctx, bag, strips, { moving = true }, function(u, fade, age)
+        local loop = age < ctx.travel and u or (age - ctx.travel) / math.max(ctx.travel * 2, 0.3) % 1
+        T.place(scan, ctx, loop, (math.random() < 0.15 and 1) or (0.1 + 0.9 * fade))
+    end)
+end
+
+
 Util.onUnload(function()
     for _, record in ipairs(Tracers.list) do Tracers.drop(record) end
     Tracers.list = {}
@@ -8870,6 +9735,375 @@ HitFx.build["Damage flash"] = function(rec, ctx)
     return life
 end
 
+-- vfx2 themed hit effects. Paste after HitFx.build["Damage flash"] (its `end`), before function HitFx.onHit.
+-- Needs vfx2/kit.lua (Tracers.Theme). Signature as every HitFx.build entry: (rec, ctx) -> lifetime before ctx.time scaling.
+-- Nothing is parented under the victim's model: auras live on pooled anchor parts in the camera that copy the
+-- body part CFrames every frame (see CHAMS_RESEARCH.md, DescendantAdded check on the third-person model).
+
+HitFx.themed = {
+    { theme = "Storm", name = "Storm aura" }, { theme = "Void", name = "Void aura" }, { theme = "Inferno", name = "Inferno aura" },
+    { theme = "Frost", name = "Frost aura" }, { theme = "Divine", name = "Divine halo" }, { theme = "Spirit", name = "Spirit wisp" },
+    { theme = "Cyber", name = "Cyber glitch" },
+}
+for _, entry in ipairs(HitFx.themed) do
+    if not table.find(HitFx.names, entry.name) then HitFx.names[#HitFx.names + 1] = entry.name end
+end
+
+function HitFx.theme(name)
+    return Tracers.Theme.resolve(name, flag("hit_fx2_custom", false), flag("hit_fx2_color1", nil), flag("hit_fx2_color2", nil), flag("hit_fx2_int", 1))
+end
+
+-- Pooled holder at the hit point for the one-shot accent particles.
+function HitFx.accent(rec, ctx, size)
+    local bag = Tracers.Theme.lease(rec.objects, rec.sizeScale, rec)
+    bag.holder = Tracers.Theme.anchor(bag, ctx.pos, size)
+    return bag
+end
+
+-- One aura per victim and effect: a new hit takes the running aura over (and restarts its fade) instead of stacking
+-- another, so sustained fire costs one aura. `life` is already scaled by ctx.time; `tail` is fixed seconds of ticking after it.
+-- Keyed by victim: the not-rendered fallback of HitCham.victim hands back a fresh hash table on every hit.
+function HitFx.aura(rec, ctx, key, life, tail, build, update)
+    local T = Tracers.Theme
+    local now = os.clock()
+    local victim = ctx.victim or ctx.hash
+    local per = T.auraOf[victim] or {}
+    T.auraOf[victim] = per
+    local bag = per[key]
+    -- A fresh hash with other parts (respawn, model swap) needs new followers.
+    if bag and bag.alive and bag.hash ~= ctx.hash and ctx.hash[bag.parts[1].name] ~= bag.parts[1].part then T.release(bag) end
+    if bag and bag.alive then
+        T.hold(rec.objects, bag)
+    else
+        if T.live.auras >= T.caps.auras then return nil end
+        bag = T.lease(rec.objects, 1 + 0.3 * ((rec.sizeScale or 1) - 1), rec)
+        bag.aura, bag.victim, bag.hash, bag.key, bag.born, bag.parts = true, victim, ctx.hash, key, now, {}
+        T.live.auras = T.live.auras + 1
+        per[key] = bag
+        for _, name in ipairs(CHAM_PARTS) do
+            local part = ctx.hash[name]
+            if part then
+                local size = HitCham.sizeOf(part, name)
+                local anchor, entry = T.follow(bag, part, size)
+                local item = { name = name, part = part, anchor = anchor, size = size, entry = entry }
+                bag.parts[#bag.parts + 1], bag[name] = item, item
+            end
+        end
+        if #bag.parts == 0 then
+            T.release(bag)
+            return nil
+        end
+        bag.Torso = bag.Torso or bag.parts[1]
+        build(bag)
+    end
+    bag.hitAt, bag.rec = now, rec
+    rec.ticks[#rec.ticks + 1] = function()
+        if bag.owner ~= rec.objects or not bag.alive then return true end
+        local clock = os.clock()
+        local dt = T.drive(bag, clock)
+        local t = clock - bag.hitAt
+        local level = math.min((clock - bag.born) / 0.08, 1) * (1 - Util.ease.inCubic(math.clamp((t - life * 0.35) / (life * 0.65), 0, 1)))
+        update(bag, level, t, clock - bag.born, dt)
+        return t >= life + tail
+    end
+    return bag
+end
+
+function HitFx.anyPoint(bag, grow)
+    local item = bag.parts[math.random(#bag.parts)]
+    return Tracers.Theme.inside(item.anchor, item.size * (grow or 1))
+end
+
+HitFx.build["Storm aura"] = function(rec, ctx)
+    local T, th, s = Tracers.Theme, HitFx.theme("Storm"), ctx.size
+    local a = ctx.amount * th.int
+    local accent = HitFx.accent(rec, ctx)
+    T.burst(accent, T.emitter(accent, accent.holder, {
+        Texture = Tracers.flare, Lifetime = NumberRange.new(0.1, 0.12), Size = Tracers.curve(0, 0.5 * s, 0.25, 1.4 * s, 1, 0), Transparency = Tracers.curve(0, 0.15, 1, 1),
+        Color = ColorSequence.new(WHITE, th.c1),
+    }), 1)
+    T.burst(accent, T.emitter(accent, accent.holder, {
+        Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.12, 0.3), Speed = NumberRange.new(10 * s, 20 * s), Drag = 6,
+        Size = Tracers.curve(0, 0.08 * s, 1, 0), Color = ColorSequence.new(WHITE, th.c1),
+    }), 10 * a)
+    local life = 0.5 * ctx.time
+    HitFx.aura(rec, ctx, "Storm aura", life, 0.3, function(bag)
+        bag.arcs = {}
+        for index = 1, 2 do
+            bag.arcs[index] = T.bolt(bag, {
+                from = function() return HitFx.anyPoint(bag, 1.1) end, to = function() return HitFx.anyPoint(bag, 1.1) end,
+                depth = 2, rough = 0.45, width = 0.045 * s, color = th.c1, core = th.c2, every = 0.06,
+            })
+        end
+        bag.sparks = T.stream(bag, T.emitter(bag, bag.Torso.anchor, {
+            Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.12, 0.25), Speed = NumberRange.new(5, 11), Drag = 4,
+            Size = Tracers.curve(0, 0.07 * s, 1, 0), Color = ColorSequence.new(WHITE, th.c1), ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface,
+        }))
+        bag.light = T.light(bag, bag.Torso.anchor, th.c1, 10)
+    end, function(bag, level)
+        for _, arc in ipairs(bag.arcs) do T.fadeBolt(arc, math.random() < 0.3 and 1 or 1 - 0.85 * level) end
+        bag.sparks.rate = 40 * level * a
+        T.shine(bag.light, 2.2 * th.int * level * (0.5 + 0.5 * math.random()))
+    end)
+    return 0.8
+end
+
+HitFx.build["Void aura"] = function(rec, ctx)
+    local T, th, s = Tracers.Theme, HitFx.theme("Void"), ctx.size
+    local a = ctx.amount * th.int
+    local accent = HitFx.accent(rec, ctx, Vector3.new(3, 3, 3) * s)
+    local pull = T.emitter(accent, accent.holder, {
+        Lifetime = NumberRange.new(0.3, 0.38), Speed = NumberRange.new(6, 8), Size = Tracers.curve(0, 0.14 * s, 1, 0), Color = ColorSequence.new(th.hot, th.c1),
+        Shape = Enum.ParticleEmitterShape.Sphere, ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface, ShapeInOut = Enum.ParticleEmitterShapeInOut.Inward,
+    })
+    T.burst(accent, pull, 14 * a)
+    T.burst(accent, T.emitter(accent, accent.holder, {
+        Texture = SMOKE, LightEmission = 0, Lifetime = NumberRange.new(0.3, 0.4), Size = Tracers.curve(0, 1.1 * s, 1, 0), Transparency = Tracers.curve(0, 0.3, 1, 1),
+        Color = ColorSequence.new(th.c2), Shape = Enum.ParticleEmitterShape.Sphere, ShapeStyle = Enum.ParticleEmitterShapeStyle.Volume,
+    }), 2)
+    local life = 0.55 * ctx.time
+    HitFx.aura(rec, ctx, "Void aura", life, 0.7, function(bag)
+        bag.smoke = {}
+        for _, item in ipairs(bag.parts) do
+            bag.smoke[#bag.smoke + 1] = T.stream(bag, T.emitter(bag, item.anchor, {
+                Texture = SMOKE, LightEmission = 0, LightInfluence = 0, Lifetime = NumberRange.new(0.4, 0.7), Speed = NumberRange.new(0.2, 0.6), LockedToPart = true,
+                RotSpeed = NumberRange.new(-40, 40), Size = Tracers.curve(0, 0.5, 1, 1.3), Transparency = Tracers.curve(0, 1, 0.25, 0.6, 1, 1), Color = ColorSequence.new(th.c2),
+                ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface,
+            }))
+        end
+        bag.rim = T.stream(bag, T.emitter(bag, bag.Torso.anchor, {
+            Texture = Tracers.flare, Lifetime = NumberRange.new(0.25, 0.4), Speed = NumberRange.new(0.2, 0.5), LockedToPart = true,
+            Size = Tracers.curve(0, 0, 0.3, 0.3, 1, 0), Transparency = Tracers.curve(0, 0.2, 1, 1), Color = ColorSequence.new(th.hot, th.c1),
+            ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface,
+        }))
+        bag.light = T.light(bag, bag.Torso.anchor, th.c1, 8)
+    end, function(bag, level)
+        for _, stream in ipairs(bag.smoke) do stream.rate = 9 * level * a end
+        bag.rim.rate = 24 * level * a
+        T.shine(bag.light, 1.2 * th.int * level)
+    end)
+    return 1.25
+end
+
+HitFx.build["Inferno aura"] = function(rec, ctx)
+    local T, th, s = Tracers.Theme, HitFx.theme("Inferno"), ctx.size
+    local a = ctx.amount * th.int
+    local ember = Util.lerpColor(th.c1, BLACK, 0.55)
+    local accent = HitFx.accent(rec, ctx)
+    T.burst(accent, T.emitter(accent, accent.holder, {
+        Texture = Tracers.fire, LightEmission = 0.9, Lifetime = NumberRange.new(0.25, 0.35), Speed = NumberRange.new(1, 3), Size = Tracers.curve(0, 0.5 * s, 1, 1.4 * s),
+        Transparency = Tracers.curve(0, 0.3, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+    }), 3)
+    T.burst(accent, T.emitter(accent, accent.holder, {
+        Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.3, 0.6), Speed = NumberRange.new(6 * s, 14 * s), Drag = 4,
+        Acceleration = Vector3.new(0, 6, 0), Size = Tracers.curve(0, 0.08 * s, 1, 0), Color = ColorSequence.new(th.c2, th.c1),
+    }), 12 * a)
+    local life = 0.55 * ctx.time
+    HitFx.aura(rec, ctx, "Inferno aura", life, 0.6, function(bag)
+        bag.fire = {}
+        for _, item in ipairs(bag.parts) do
+            bag.fire[#bag.fire + 1] = T.stream(bag, T.emitter(bag, item.anchor, {
+                Texture = Tracers.fire, LightEmission = 0.9, Lifetime = NumberRange.new(0.35, 0.55), Speed = NumberRange.new(1, 2), EmissionDirection = Enum.NormalId.Top,
+                SpreadAngle = Vector2.new(15, 15), Acceleration = Vector3.new(0, 6, 0), Size = Tracers.curve(0, 0.45, 1, 0.1), Transparency = Tracers.curve(0, 0.6, 0.4, 0.65, 1, 1),
+                Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, th.c2), ColorSequenceKeypoint.new(0.5, th.c1), ColorSequenceKeypoint.new(1, ember) }),
+            }))
+        end
+        bag.embers = T.stream(bag, T.emitter(bag, bag.Torso.anchor, {
+            Lifetime = NumberRange.new(0.5, 0.9), Speed = NumberRange.new(2, 5), Acceleration = Vector3.new(0, 7, 0), Drag = 1,
+            Size = Tracers.curve(0, 0.08, 1, 0), Color = ColorSequence.new(th.c2, th.c1),
+        }))
+        bag.light = T.light(bag, bag.Torso.anchor, th.c1, 10)
+    end, function(bag, level)
+        for _, stream in ipairs(bag.fire) do stream.rate = 10 * level * a end
+        bag.embers.rate = 14 * level * a
+        T.shine(bag.light, 2 * th.int * level * (0.75 + 0.25 * math.random()))
+    end)
+    return 1.15
+end
+
+HitFx.build["Frost aura"] = function(rec, ctx)
+    local T, th, s = Tracers.Theme, HitFx.theme("Frost"), ctx.size
+    local a = ctx.amount * th.int
+    local accent = HitFx.accent(rec, ctx)
+    T.burst(accent, T.emitter(accent, accent.holder, {
+        Texture = Tracers.flare, Lifetime = NumberRange.new(0.12, 0.15), Size = Tracers.curve(0, 0.4 * s, 0.3, 1.2 * s, 1, 0), Transparency = Tracers.curve(0, 0.2, 1, 1),
+        Color = ColorSequence.new(th.c2, th.c1),
+    }), 1)
+    T.burst(accent, T.emitter(accent, accent.holder, {
+        Texture = Impacts.shard, LightEmission = 0.6, Lifetime = NumberRange.new(0.35, 0.6), Speed = NumberRange.new(6 * s, 10 * s), Acceleration = Vector3.new(0, -35, 0),
+        RotSpeed = NumberRange.new(-300, 300), Size = Tracers.curve(0, 0.22 * s, 1, 0.08 * s), Color = ColorSequence.new(th.c2, th.c1),
+    }), 8 * a)
+    local life = 0.65 * ctx.time
+    HitFx.aura(rec, ctx, "Frost aura", life, 0.7, function(bag)
+        bag.crystals = {}
+        for _, item in ipairs(bag.parts) do
+            bag.crystals[#bag.crystals + 1] = T.stream(bag, T.emitter(bag, item.anchor, {
+                Texture = Impacts.shard, LightEmission = 0.6, Lifetime = NumberRange.new(0.45, 0.7), LockedToPart = true, RotSpeed = NumberRange.new(-20, 20),
+                Size = Tracers.curve(0, 0, 0.3, 0.3, 1, 0), Transparency = Tracers.curve(0, 0.25, 0.7, 0.35, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+                ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface,
+            }))
+        end
+        bag.mist = T.stream(bag, T.emitter(bag, bag.Torso.anchor, {
+            Texture = SMOKE, LightEmission = 0.3, Lifetime = NumberRange.new(0.6, 0.9), Speed = NumberRange.new(0.3, 0.8), Acceleration = Vector3.new(0, -0.5, 0),
+            Size = Tracers.curve(0, 0.8, 1, 2), Transparency = Tracers.curve(0, 1, 0.3, 0.8, 1, 1), Color = ColorSequence.new(th.c1),
+        }))
+        bag.light = T.light(bag, bag.Torso.anchor, th.c1, 8)
+    end, function(bag, level)
+        for _, stream in ipairs(bag.crystals) do stream.rate = 8 * level * a end
+        bag.mist.rate = 5 * level * a
+        T.shine(bag.light, 1.2 * th.int * level)
+    end)
+    return 1.35
+end
+
+HitFx.build["Divine halo"] = function(rec, ctx)
+    local T, th, s = Tracers.Theme, HitFx.theme("Divine"), ctx.size
+    local a = ctx.amount * th.int
+    local accent = HitFx.accent(rec, ctx)
+    for _, turn in ipairs({ 0, 45 }) do
+        T.burst(accent, T.emitter(accent, accent.holder, {
+            Texture = Tracers.flare, Lifetime = NumberRange.new(0.22, 0.26), Rotation = NumberRange.new(turn, turn), Size = Tracers.curve(0, 0.3 * s, 0.2, 1.6 * s, 1, 0),
+            Transparency = Tracers.curve(0, 0.2, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+        }), 1)
+    end
+    local life = 0.7 * ctx.time
+    HitFx.aura(rec, ctx, "Divine halo", life, 0.5, function(bag)
+        local head = bag.Head or bag.Torso
+        bag.crown = T.follow(bag, head.part, nil, CFrame.new(0, head.size.Y * 0.5 + 0.55, 0))
+        bag.halo = T.circle(bag, bag.crown, th.c1, 0.08 * s, 1)
+        bag.soft = T.circle(bag, bag.crown, th.c2, 0.3 * s, 1)
+        T.shape(bag.halo, 0.6 * s)
+        T.shape(bag.soft, 0.6 * s)
+        bag.rays = {}
+        local origin = T.take(bag, "Attachment", { CFrame = CFrame.new(0, 0.4, 0) }, bag.Torso.anchor)
+        for index = 1, 6 do
+            local tip = T.take(bag, "Attachment", {}, bag.Torso.anchor)
+            bag.rays[index] = { tip = tip, beam = T.take(bag, "Beam", {
+                Attachment0 = origin, Attachment1 = tip, Width0 = 0.05 * s, Width1 = 0.7 * s, Texture = Tracers.flare, Color = ColorSequence.new(th.c2, th.c1), Transparency = NumberSequence.new(1),
+            }) }
+        end
+        bag.motes = T.stream(bag, T.emitter(bag, bag.Torso.anchor, {
+            Lifetime = NumberRange.new(0.6, 1), Speed = NumberRange.new(0.3, 0.8), Acceleration = Vector3.new(0, 2.5, 0), Size = Tracers.curve(0, 0.1, 1, 0),
+            Color = ColorSequence.new(th.c2, th.c1),
+        }))
+        bag.light = T.light(bag, bag.Torso.anchor, th.c1, 10)
+        bag.shown = -1
+    end, function(bag, level, _, age)
+        T.fadeRing(bag.halo, 1 - 0.9 * level)
+        T.fadeRing(bag.soft, 1 - 0.35 * level)
+        T.shape(bag.halo, 0.6 * s, nil, nil, age * 1.5)
+        local shown = math.floor(level * 25 + 0.5) / 25
+        for index, ray in ipairs(bag.rays) do
+            local angle = index / #bag.rays * math.pi * 2 + age * 0.8
+            ray.tip.CFrame = CFrame.new(math.cos(angle) * 2.4 * s, 0.4 + math.sin(angle) * 2.4 * s, 0)
+            if shown ~= bag.shown then ray.beam.Transparency = NumberSequence.new(1 - 0.5 * shown, 1) end
+        end
+        bag.shown = shown
+        bag.motes.rate = 10 * level * a
+        T.shine(bag.light, 1.6 * th.int * level)
+    end)
+    return 1.2
+end
+
+HitFx.build["Spirit wisp"] = function(rec, ctx)
+    local T, th, s = Tracers.Theme, HitFx.theme("Spirit"), ctx.size
+    local a = ctx.amount * th.int
+    local accent = HitFx.accent(rec, ctx)
+    T.burst(accent, T.emitter(accent, accent.holder, {
+        Texture = Tracers.ring, Lifetime = NumberRange.new(0.32, 0.36), Rotation = NumberRange.new(0, 0), Size = Tracers.curve(0, 0.4 * s, 1, 2.4 * s),
+        Transparency = Tracers.curve(0, 0.4, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+    }), 1)
+    T.burst(accent, T.emitter(accent, accent.holder, {
+        Lifetime = NumberRange.new(0.5, 0.8), Speed = NumberRange.new(1, 3), Drag = 2, Acceleration = Vector3.new(0, 3, 0), Size = Tracers.curve(0, 0.12 * s, 1, 0),
+        Color = ColorSequence.new(th.c2, th.c1),
+    }), 6 * a)
+    local life = 0.65 * ctx.time
+    HitFx.aura(rec, ctx, "Spirit wisp", life, 0.9, function(bag)
+        bag.wisps = {}
+        for _, item in ipairs(bag.parts) do
+            bag.wisps[#bag.wisps + 1] = T.stream(bag, T.emitter(bag, item.anchor, {
+                Texture = SMOKE, LightEmission = 1, Lifetime = NumberRange.new(0.6, 0.9), Speed = NumberRange.new(0.2, 0.5), Acceleration = Vector3.new(0, 1.2, 0),
+                RotSpeed = NumberRange.new(-30, 30), Size = Tracers.curve(0, 0.5, 1, 1.4), Transparency = Tracers.curve(0, 1, 0.2, 0.72, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+            }))
+        end
+        local top = T.take(bag, "Attachment", { CFrame = CFrame.new(0, 0.9, 0) }, bag.Torso.anchor)
+        local bottom = T.take(bag, "Attachment", { CFrame = CFrame.new(0, -0.9, 0) }, bag.Torso.anchor)
+        bag.trail = T.take(bag, "Trail", {
+            Attachment0 = top, Attachment1 = bottom, Lifetime = 0.35, Color = ColorSequence.new(th.c2, th.c1), Transparency = NumberSequence.new(0.6, 1), WidthScale = NumberSequence.new(1, 0.3),
+        }, bag.Torso.anchor)
+        bag.light = T.light(bag, bag.Torso.anchor, th.c1, 8)
+    end, function(bag, level)
+        for _, stream in ipairs(bag.wisps) do stream.rate = 6 * level * a end
+        bag.trail.Enabled = level > 0.05
+        T.shine(bag.light, 1 * th.int * level)
+    end)
+    return 1.55
+end
+
+HitFx.build["Cyber glitch"] = function(rec, ctx)
+    local T, th, s = Tracers.Theme, HitFx.theme("Cyber"), ctx.size
+    local accent = HitFx.accent(rec, ctx)
+    T.burst(accent, T.emitter(accent, accent.holder, {
+        Texture = Tracers.flare, Lifetime = NumberRange.new(0.08, 0.1), Size = Tracers.curve(0, 0.6 * s, 1, 0.2 * s), Transparency = Tracers.curve(0, 0.2, 1, 1), Color = ColorSequence.new(th.c2),
+    }), 1)
+    local bits = {}
+    for index = 1, math.clamp(math.floor(6 * ctx.amount * th.int + 0.5), 2, 12) do
+        local size = (0.1 + 0.08 * math.random()) * s
+        local direction = T.perp(Vector3.new(0, 1, 0)) + Vector3.new(0, math.random() - 0.3, 0)
+        bits[index] = { part = T.take(accent, "Part", { Material = Enum.Material.Neon, Transparency = 0, Size = Vector3.new(size, size, size), Color = index % 2 == 0 and th.c1 or th.c2, CFrame = CFrame.new(ctx.pos) }),
+            v = direction.Unit * (4 + 4 * math.random()) * s }
+    end
+    local burst = 0.35 * ctx.time
+    rec.ticks[#rec.ticks + 1] = function(age)
+        local k = math.clamp(age / burst, 0, 1)
+        for _, bit in ipairs(bits) do
+            -- Snap to a 0.15 stud grid so the pieces step like pixels instead of gliding.
+            local at = ctx.pos + bit.v * Util.ease.outCubic(k) * burst
+            bit.part.CFrame = CFrame.new(math.floor(at.X / 0.15 + 0.5) * 0.15, math.floor(at.Y / 0.15 + 0.5) * 0.15, math.floor(at.Z / 0.15 + 0.5) * 0.15)
+            bit.part.Transparency = (k > 0.5 and math.random() < 0.35) and 1 or k
+        end
+        return k >= 1
+    end
+    local life = 0.45 * ctx.time
+    HitFx.aura(rec, ctx, "Cyber glitch", life, 0.1, function(bag)
+        bag.boxes = {}
+        for _, item in ipairs(bag.parts) do
+            bag.boxes[#bag.boxes + 1] = { item = item, box = T.take(bag, "SelectionBox", { Adornee = item.anchor, Color3 = th.c1, LineThickness = 0.02 * s, Transparency = 1 }, item.anchor) }
+        end
+        bag.left = T.take(bag, "Attachment", {}, bag.Torso.anchor)
+        bag.right = T.take(bag, "Attachment", {}, bag.Torso.anchor)
+        bag.scan = T.take(bag, "Beam", { Attachment0 = bag.left, Attachment1 = bag.right, Width0 = 0.06 * s, Width1 = 0.06 * s, Color = ColorSequence.new(th.c2), Brightness = 3, Transparency = NumberSequence.new(1) })
+        bag.pixels = {}
+        for index = 1, 6 do
+            bag.pixels[index] = T.take(bag, "Part", { Material = Enum.Material.Neon, Size = Vector3.new(0.14, 0.14, 0.14) * s, Color = index % 2 == 0 and th.c1 or th.c2 })
+        end
+        bag.light = T.light(bag, bag.Torso.anchor, th.c1, 8)
+        bag.step = -1
+    end, function(bag, level, _, age)
+        local step = math.floor(age / 0.05)
+        if step == bag.step then return end
+        bag.step = step
+        for _, entry in ipairs(bag.boxes) do
+            entry.item.entry.jitter = math.random() < 0.3 * level and T.perp(Vector3.new(0, 1, 0)) * (0.12 * s) or nil
+            entry.box.Color3 = math.random() < 0.15 and th.c2 or th.c1
+            entry.box.Transparency = 1 - level * (0.6 + 0.3 * math.random())
+        end
+        local y = -3 + (age * 2.2 % 1) * 5.5
+        bag.left.CFrame, bag.right.CFrame = CFrame.new(-1.3, y, 0), CFrame.new(1.3, y, 0)
+        bag.scan.Transparency = NumberSequence.new(1 - 0.6 * level)
+        for _, pixel in ipairs(bag.pixels) do
+            if math.random() < 0.5 * level then
+                pixel.CFrame = CFrame.new(HitFx.anyPoint(bag, 1.3))
+                pixel.Transparency = 0.2
+            else
+                pixel.Transparency = 1
+            end
+        end
+        T.shine(bag.light, th.int * level * (math.random() < 0.2 and 0.3 or 1))
+    end)
+    return 0.6
+end
+
 function HitFx.onHit(player, position, partName)
     if player == nil or player == LocalPlayer or not flag("hit_fx_on", false) then return end
     local head = partName == "Head"
@@ -8890,7 +10124,7 @@ function HitFx.onHit(player, position, partName)
     if not spot then return end
     local ctx = {
         color = flag("hit_fx_color", Color3.fromRGB(255, 120, 80)), alpha = Util.alpha("hit_fx_color", 0), size = math.clamp(flag("hit_fx_size", 1), 0.25, 3),
-        amount = math.clamp(flag("hit_fx_amount", 1), 0.25, 3), time = math.clamp(flag("hit_fx_time", 1), 0.3, 2.5), hash = hash, camera = camera, pos = spot, head = head,
+        amount = math.clamp(flag("hit_fx_amount", 1), 0.25, 3), time = math.clamp(flag("hit_fx_time", 1), 0.3, 2.5), hash = hash, victim = player, camera = camera, pos = spot, head = head,
     }
     local now = os.clock()
     local cap = math.clamp(math.floor(flag("hit_fx_max", 12)), 1, HitFx.cap)
@@ -11447,7 +12681,9 @@ end)
 -- reads the frame behind it (t0), finds the key pixels and repaints them per layer.
 Local.Shader = { shader = nil, failed = nil, told = false, sent = {}, rect = {}, lights = {}, home = nil, shown = false,
     -- reused every frame: step() runs per frame while a layer is on
-    cfg = { gun = {}, arm = {} }, found = { gun = {}, arm = {} }, box = {}, anchors = {}, used = {} }
+    cfg = { gun = {}, arm = {} }, found = { gun = {}, arm = {} }, box = {}, anchors = {}, used = {}, alpha = { gun = 1, arm = 1 },
+    -- aim spring of the active weapon (0 hip .. 1 aimed); lensPass: Local.styleRec is styling with the sight glass cleared
+    aim = 0, clear = false, lensPass = false }
 
 Local.Shader.VERTEX = [[
 // Fullscreen triangle over the shader's own rect, as in the Potassium blur example.
@@ -11465,10 +12701,12 @@ VSOut main(uint id : SV_VertexID)
 
 Local.Shader.PIXEL = [[
 // Viewmodel shader chams.
-// The weapon and the arms are filled by Highlights in two flat key colours. This pass finds
+// The weapon and the arms are filled by Highlights in two key colours. This pass finds
 // those keys in the scene copy (t0) and repaints them; every other pixel is passed through,
 // so the output is opaque and does not depend on the overlay's blend state.
-// Modes: 0 off, 1 Gradient, 2 Hologram, 3 Energy, 4 Rim glow, 5 Chromatic, 6 Bevel.
+// Paint modes (key fill opaque, alpha 1): 1 Gradient, 2 Hologram, 3 Energy, 4 Rim glow, 5 Chromatic, 6 Bevel.
+// Overlay modes (key fill at opacity alpha < 1, the real colour is unmixed back out of the tint):
+// 7 Light sweep, 8 Glint, 9 Aurora, 10 Pulse, 11 Scanlines, 12 Caustics, 13 Holo foil. Blend: 1 Add, 2 Screen, 3 Soft light.
 
 #define RING   8
 #define RIM_PX 3.0
@@ -11504,6 +12742,19 @@ cbuffer User : register(b1)
     float  armShade;
     float2 armAnchor;
     float  armGlow;
+    float  gunAlpha;
+    float  gunMix;
+    float  gunScale;
+    float  gunAngle;
+    int    gunBlend;
+    float  gunRim;
+    float  armAlpha;
+    float  armMix;
+    float  armScale;
+    float  armAngle;
+    int    armBlend;
+    float  armRim;
+    float  linearMix;
 };
 
 static const float2 DIRS[RING] =
@@ -11512,16 +12763,44 @@ static const float2 DIRS[RING] =
     float2(-1.0,     0.0), float2(-0.7071, -0.7071), float2(0.0, -1.0), float2( 0.7071, -0.7071)
 };
 
-float keyed(float3 c, float3 key)
+float3 toLinear(float3 c)
 {
-    float3 d = abs(c - key);
+    c = saturate(c);
+    return lerp(c / 12.92, pow((c + 0.055) / 1.055, 2.4), step(0.04045, c));
+}
+
+float3 toGamma(float3 c)
+{
+    c = saturate(c);
+    return lerp(c * 12.92, 1.055 * pow(c, 1.0 / 2.4) - 0.055, step(0.0031308, c));
+}
+
+// A Highlight at fill opacity alpha leaves c = lerp(real, key, alpha) for some real in 0..1, so the
+// key pixels fill the box key*alpha + (1 - alpha)*[0,1]^3; at alpha 1 that is the key itself.
+float keyed(float3 c, float3 key, float alpha)
+{
+    if (alpha < 0.99 && linearMix > 0.5)
+    {
+        c = toLinear(c);
+        key = toLinear(key);
+    }
+    float3 lo = key * alpha;
+    float3 d = max(lo - c, c - lo - (1.0 - alpha));
     return 1.0 - smoothstep(tolerance * 0.5, tolerance, max(d.r, max(d.g, d.b)));
+}
+
+// HLSL evaluates both sides of a ?:, so the callers' alpha < 0.99 test does not keep this from dividing by zero
+float3 unmix(float3 c, float3 key, float alpha)
+{
+    float rest = max(1.0 - alpha, 1e-3);
+    if (linearMix > 0.5) return toGamma((toLinear(c) - toLinear(key) * alpha) / rest);
+    return saturate((c - key * alpha) / rest);
 }
 
 float2 masksAt(float2 uv)
 {
     float3 c = Scene.SampleLevel(Linear, uv, 0).rgb;
-    return float2(gunMode > 0 ? keyed(c, gunKey) : 0.0, armMode > 0 ? keyed(c, armKey) : 0.0);
+    return float2(gunMode > 0 ? keyed(c, gunKey, gunAlpha) : 0.0, armMode > 0 ? keyed(c, armKey, armAlpha) : 0.0);
 }
 
 float hash21(float2 p)
@@ -11601,6 +12880,134 @@ float3 styleColor(int mode, float3 a, float3 b, float t, float2 s, float2 p, flo
     return lerp(c, c * lit + b * spec * 0.6, shade);
 }
 
+float2 turn(float2 p, float angle)
+{
+    float c = cos(angle);
+    float s = sin(angle);
+    return float2(c * p.x + s * p.y, -s * p.x + c * p.y);
+}
+
+float luma(float3 c)
+{
+    return dot(c, float3(0.299, 0.587, 0.114));
+}
+
+float3 rainbow(float h)
+{
+    return saturate(abs(frac(h + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0);
+}
+
+// Light added over the real colour. p: px from the layer's origin, sc: Width / scale, real: unmixed pixel.
+float3 overlayLight(int mode, float3 a, float3 b, float t, float2 p, float2 anchor, float edge, float3 n, float sc, float angle, float3 real)
+{
+    sc = max(sc, 0.05);
+    float2 q = turn(p, angle);
+    float reach = 0.5 * length(rectSize);
+    float3 L = 0.0;
+    if (mode == 7)
+    {
+        // one pass across the whole viewmodel, then a short pause
+        float centre = lerp(-reach - 60.0 * sc, reach + 60.0 * sc, saturate(frac(t * 0.3) * 1.5));
+        float x = (q.x - centre) / (26.0 * sc);
+        L = a * exp(-x * x) * 0.9 + b * exp(-x * x * 16.0) * 0.8;
+    }
+    else if (mode == 8)
+    {
+        // one possible sparkle per cell, kept inside the cell so its arms are never cut
+        float cell = 34.0 * sc;
+        float2 id = floor(p / cell);
+        float2 f  = frac(p / cell);
+        float  h  = hash21(id + 7.7);
+        float2 d  = (f - (0.3 + 0.4 * float2(hash21(id + 1.3), hash21(id + 5.1)))) * cell;
+        float2 ad = abs(d);
+        float  r  = 6.0 * sc * (0.7 + 0.6 * hash21(id + 3.3));
+        float  th = max(0.6, r * 0.08);
+        float  core = exp(-dot(d, d) / (r * r * 0.08));
+        float  arms = exp(-ad.x / th) * saturate(1.0 - ad.y / r) + exp(-ad.y / th) * saturate(1.0 - ad.x / r);
+        float  life = pow(saturate(sin(t * 1.7 + h * 6.2832)), 12.0) * step(0.55, h);
+        L = lerp(a, b, hash21(id + 9.1)) * (core * 1.5 + arms * 0.9) * life * (0.35 + 1.3 * luma(real));
+    }
+    else if (mode == 9)
+    {
+        float2 w  = q * 0.0035 / sc;
+        float  n1 = fbm(w * float2(1.0, 2.5) + float2(t * 0.12, -t * 0.05));
+        float  curtain = smoothstep(-0.2, 1.0, sin(w.x * 5.0 + n1 * 6.0 + t * 0.6)) * (0.4 + 0.6 * n1);
+        L = lerp(a, b, 0.5 + 0.5 * sin(n1 * 5.0 + w.y * 3.0 - t * 0.4)) * curtain * 0.75;
+    }
+    else if (mode == 10)
+    {
+        float breath = 0.5 + 0.5 * sin(t * 2.6);
+        L = a * (0.12 + 0.3 * breath) + b * pow(saturate(edge * 2.0), 1.5) * (0.5 + 0.9 * breath);
+    }
+    else if (mode == 11)
+    {
+        float period = 5.0 * sc;
+        float lines  = pow(0.5 + 0.5 * sin((q.y + t * 30.0) / period * 6.2832), 6.0);
+        float x = (q.y - lerp(-reach, reach, frac(t * 0.25))) / (40.0 * sc);
+        L = a * lines * 0.45 + b * exp(-x * x) * 0.8;
+    }
+    else if (mode == 12)
+    {
+        // animated cellular pattern: bright where the nearest two points are about equally far (F2 - F1 small)
+        float2 g  = q / (46.0 * sc);
+        float2 id = floor(g);
+        float2 f  = frac(g);
+        float  f1 = 8.0;
+        float  f2 = 8.0;
+        [unroll]
+        for (int y = -1; y <= 1; y++)
+        {
+            [unroll]
+            for (int x = -1; x <= 1; x++)
+            {
+                float2 o  = float2(x, y);
+                float2 h  = float2(hash21(id + o), hash21(id + o + 31.7));
+                float  dd = length(o + 0.5 + 0.42 * sin(t * 0.9 + 6.2832 * h) - f);
+                f2 = dd < f1 ? f1 : min(f2, dd);
+                f1 = min(f1, dd);
+            }
+        }
+        float web = pow(saturate(1.0 - (f2 - f1) * 3.5), 5.0) * (0.6 + 0.6 * vnoise(g * 0.7 + t * 0.2));
+        L = lerp(a, b, saturate(f1)) * web * 1.1;
+    }
+    else if (mode == 13)
+    {
+        // hue follows the gun's screen position and the edge normal, so it shifts as the gun sways and turns
+        float shift = dot(anchor / max(resolution, float2(1.0, 1.0)), float2(1.7, 1.1)) + dot(n.xy, float2(0.6, 0.4));
+        float h     = q.x * 0.0025 / sc + shift + t * 0.08;
+        float grain = 0.75 + 0.25 * sin(q.y * 0.9 / sc + h * 20.0);
+        L = lerp(rainbow(frac(h)), lerp(a, b, frac(h * 2.0)), 0.3) * grain * (0.25 + 0.9 * luma(real));
+    }
+    return L;
+}
+
+float3 blendOver(float3 base, float3 light, int blend)
+{
+    if (blend == 2) return 1.0 - (1.0 - base) * (1.0 - saturate(light));
+    if (blend == 3)
+    {
+        float3 s = saturate(0.5 + 0.5 * light);
+        return (1.0 - 2.0 * s) * base * base + 2.0 * s * base;
+    }
+    return base + light;
+}
+
+// One layer's colour at a keyed pixel. Paint modes replace the pixel; with a tinted key (alpha < 1) the
+// paint is blended over the unmixed real colour by mixv (aim fade). Overlay modes keep the real colour.
+float3 layerColor(int mode, float3 a, float3 b, float t, float2 s, float2 anchor, float edge, float3 n, float shade,
+                  float3 key, float alpha, float3 scene, float mixv, float sc, float angle, int blend, float rim)
+{
+    float3 real = alpha < 0.99 ? unmix(scene, key, alpha) : scene;
+    if (mode < 7)
+    {
+        float3 paint = styleColor(mode, a, b, t, s, s - anchor, edge, n, shade);
+        return alpha < 0.99 ? lerp(real, paint, saturate(mixv)) : paint;
+    }
+    float3 light = overlayLight(mode, a, b, t, s - anchor, anchor, edge, n, sc, angle, real);
+    light += b * rim * pow(saturate(edge * 2.0), 1.5) * 1.2;
+    return blendOver(real, light * mixv, blend);
+}
+
 // Soft halo outside the silhouette: share of keyed pixels on two rings of the glow radius.
 float haloAt(float2 uv, float2 px, float radius, int layer)
 {
@@ -11620,7 +13027,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
     float3 scene = Scene.SampleLevel(Linear, uv, 0).rgb;
     float2 px = 1.0 / max(rectSize, float2(1.0, 1.0));
     float2 s  = rectMin + uv * rectSize;
-    float2 m  = float2(gunMode > 0 ? keyed(scene, gunKey) : 0.0, armMode > 0 ? keyed(scene, armKey) : 0.0);
+    float2 m  = float2(gunMode > 0 ? keyed(scene, gunKey, gunAlpha) : 0.0, armMode > 0 ? keyed(scene, armKey, armAlpha) : 0.0);
     float  covered = saturate(m.x + m.y);
     float3 outC = scene;
 
@@ -11638,14 +13045,22 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
             aGrad  += DIRS[i] * r.y;
         }
         float2 edge = 1.0 - inside / RING;
-        float3 gCol = styleColor(gunMode, gunA, gunB, time * gunSpeed, s, s - gunAnchor, edge.x, normalize(float3(-gGrad * 1.2, 1.0)), gunShade);
-        float3 aCol = styleColor(armMode, armA, armB, time * armSpeed, s, s - armAnchor, edge.y, normalize(float3(-aGrad * 1.2, 1.0)), armShade);
+        float3 gCol = layerColor(gunMode, gunA, gunB, time * gunSpeed, s, gunAnchor, edge.x, normalize(float3(-gGrad * 1.2, 1.0)), gunShade,
+                                 gunKey, gunAlpha, scene, gunMix, gunScale, gunAngle, gunBlend, gunRim);
+        float3 aCol = layerColor(armMode, armA, armB, time * armSpeed, s, armAnchor, edge.y, normalize(float3(-aGrad * 1.2, 1.0)), armShade,
+                                 armKey, armAlpha, scene, armMix, armScale, armAngle, armBlend, armRim);
         float3 paint = (gCol * m.x + aCol * m.y) / max(m.x + m.y, 0.001);
 
         // never let the key colour itself show through a partly covered channel
         float3 under = lerp(scene, paint * 0.15, covered);
         float3 cover = covered.xxx;
         int mode = m.x >= m.y ? gunMode : armMode;
+        if ((m.x >= m.y ? gunAlpha : armAlpha) < 0.99)
+        {
+            // a half-covered tinted pixel is still tinted, so take the result sooner
+            under = scene;
+            cover = saturate(covered * 2.0).xxx;
+        }
         if (mode == 5)
         {
             float  t   = time * (m.x >= m.y ? gunSpeed : armSpeed);
@@ -11669,10 +13084,21 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET
 }
 ]]
 
-Local.Shader.STYLES = { "Gradient", "Hologram", "Energy", "Rim glow", "Chromatic", "Bevel" }
-Local.Shader.MODE = { Gradient = 1, Hologram = 2, Energy = 3, ["Rim glow"] = 4, Chromatic = 5, Bevel = 6 }
--- odd values so the rest of the frame almost never matches them
-Local.Shader.KEYS = { gun = Color3.fromRGB(253, 2, 251), arm = Color3.fromRGB(2, 253, 7) }
+-- names are saved in configs: append, never rename
+Local.Shader.PAINTS = { "Gradient", "Hologram", "Energy", "Rim glow", "Chromatic", "Bevel" }
+Local.Shader.OVERLAYS = { "Overlay: Light sweep", "Overlay: Glint", "Overlay: Aurora", "Overlay: Pulse", "Overlay: Scanlines", "Overlay: Caustics", "Overlay: Holo foil" }
+Local.Shader.STYLES = table.clone(Local.Shader.PAINTS)
+Local.Shader.MODE = {}
+for _, name in ipairs(Local.Shader.OVERLAYS) do table.insert(Local.Shader.STYLES, name) end
+for index, name in ipairs(Local.Shader.STYLES) do Local.Shader.MODE[name] = index end
+Local.Shader.BLENDS = { "Add", "Screen", "Soft light" }
+Local.Shader.BLEND = { Add = 1, Screen = 2, ["Soft light"] = 3 }
+Local.Shader.FIRST_OVERLAY = #Local.Shader.PAINTS + 1
+-- magenta and cyan corners of the RGB cube: the colours a game frame contains least, which matters most for the
+-- tinted overlay keys, whose match region is a whole corner box of side (1 - alpha)
+Local.Shader.KEYS = { gun = Color3.fromRGB(253, 2, 251), arm = Color3.fromRGB(2, 251, 253) }
+-- glass items whose names mark a reticle stay highlighted: PF shows those meshes itself and hiding them would remove the reticle
+Local.Shader.RETICLE_WORDS = { "reticle", "crosshair" }
 Local.Shader.CATS = { "gun", "arm" }
 Local.Shader.FALLBACK = { gun = { "gun" }, arm = { "arm", "glove", "cloth" } }
 
@@ -11681,7 +13107,9 @@ function Local.Shader.names(cat)
     local base = "local_" .. cat .. "_sh"
     return {
         on = base, style = base .. "_style", a = base .. "_a", b = base .. "_b", speed = base .. "_speed", shade = base .. "_shade", glow = base .. "_glow",
+        int = base .. "_int", scale = base .. "_scale", angle = base .. "_angle", blend = base .. "_blend", rim = base .. "_rim",
         Mode = cat .. "Mode", A = cat .. "A", B = cat .. "B", Speed = cat .. "Speed", Shade = cat .. "Shade", Glow = cat .. "Glow", Anchor = cat .. "Anchor",
+        Alpha = cat .. "Alpha", Mix = cat .. "Mix", Scale = cat .. "Scale", Angle = cat .. "Angle", Blend = cat .. "Blend", Rim = cat .. "Rim",
     }
 end
 Local.Shader.NAMES = { gun = Local.Shader.names("gun"), arm = Local.Shader.names("arm") }
@@ -11695,6 +13123,9 @@ function Local.Shader.layer(cat)
     cfg.mode = S.MODE[val(names.style)] or 1
     cfg.a, cfg.b = val(names.a) or WHITE, val(names.b) or WHITE
     cfg.speed, cfg.shade, cfg.glow = val(names.speed) or 1, val(names.shade) or 0.6, val(names.glow) or 0
+    cfg.overlay = cfg.mode >= S.FIRST_OVERLAY
+    cfg.int, cfg.scale, cfg.rim = val(names.int) or 1, val(names.scale) or 1, val(names.rim) or 0
+    cfg.angle, cfg.blend = math.rad(val(names.angle) or 35), S.BLEND[val(names.blend)] or 2
     return cfg
 end
 
@@ -11794,10 +13225,11 @@ function Local.Shader.models(gun, arm)
         end
     end
     local weapon = gun and Game.weapon()
+    Local.Shader.aim = 0
     if weapon then
         local aim = weapon._aimArmSpring
-        local aiming = type(aim) == "table" and type(aim.p) == "number" and aim.p > 0.5
-        if not (aiming and on("local_gun_sh_aim") ~= false) then
+        if type(aim) == "table" and type(aim.p) == "number" then Local.Shader.aim = math.clamp(aim.p, 0, 1) end
+        if not (Local.Shader.aim > 0.5 and on("local_gun_sh_aim") == true) then
             local okModel, model = pcall(Local.Shader.weaponModel, weapon)
             if okModel and typeof(model) == "Instance" and model.Parent then found.gun[1] = model end
         end
@@ -11864,7 +13296,7 @@ function Local.Shader.step(cam)
             if not centre then full = true end
             anchors[cat] = anchors[cat] or centre
             local light = S.light(model, S.KEYS[cat])
-            if light then used[light] = true end
+            if light then used[light] = cat end
         end
     end
     if not next(used) then return S.hide() end
@@ -11885,22 +13317,42 @@ function Local.Shader.step(cam)
     S.put("tolerance", val("local_sh_tol") or 0.08)
     S.put("gunKey", S.KEYS.gun)
     S.put("armKey", S.KEYS.arm)
+    S.put("linearMix", on("local_sh_linear") == true and 1 or 0)
+    local tint = val("local_sh_okey") or 0.75
     for _, cat in ipairs(S.CATS) do
         local cfg, names = arm, S.NAMES[cat]
         if cat == "gun" then cfg = gun end
         S.put(names.Mode, cfg and #found[cat] > 0 and cfg.mode or 0)
+        S.alpha[cat] = 1
         if cfg then
+            -- aim fade blends toward the real gun, which only a tinted key keeps in the frame; tinted whenever the
+            -- slider is up, so the key never switches on the frame the aim starts (a bare tint or key flash)
+            local aimFade = cat == "gun" and (val("local_gun_sh_aimfade") or 0) or 0
+            local mix = (cfg.overlay and cfg.int or 1) * (1 - aimFade * S.aim)
+            if cfg.overlay or aimFade > 0 then S.alpha[cat] = tint end
             S.put(names.A, cfg.a)
             S.put(names.B, cfg.b)
             S.put(names.Speed, cfg.speed)
             S.put(names.Shade, cfg.shade)
             S.put(names.Glow, cfg.glow)
             S.put(names.Anchor, anchors[cat] or position)
+            S.put(names.Alpha, S.alpha[cat])
+            S.put(names.Mix, math.floor(mix * 200 + 0.5) / 200)
+            S.put(names.Scale, cfg.scale)
+            S.put(names.Angle, cfg.angle)
+            S.put(names.Blend, cfg.blend)
+            S.put(names.Rim, cfg.rim)
         end
     end
 
     for model, light in pairs(S.lights) do
-        local want = used[light] == true
+        local cat = used[light]
+        local want = cat ~= nil
+        if want then
+            local fill = 1 - S.alpha[cat]
+            -- the property reads back as float32, so compare loosely or it would be rewritten every frame
+            if math.abs(light.FillTransparency - fill) > 0.001 then pcall(function() light.FillTransparency = fill end) end
+        end
         if light.Enabled ~= want then pcall(function() light.Enabled = want end) end
         if not model.Parent and not want then
             pcall(function() light:Destroy() end)
@@ -11933,9 +13385,34 @@ end
 
 Local.Shader.settings = Local.Shader.settings or Local.settings
 function Local.settings()
-    local state = Local.Shader.settings()
-    Local.Shader.fallback(state)
+    local S = Local.Shader
+    local state = S.settings()
+    S.fallback(state)
+    -- Highlights skip fully transparent parts, so the lens is kept out of the gun mask by clearing it (SHADERS.md 4)
+    if Compat.id == "potassium" and not S.failed and on("local_gun_sh") == true and on("local_gun_sh_lens") ~= false then
+        state.lensClear, state.any = true, true
+    end
     return state
+end
+
+Local.Shader.styleRec = Local.Shader.styleRec or Local.styleRec
+function Local.styleRec(rec, state)
+    Local.Shader.lensPass = state.lensClear == true
+    Local.Shader.styleRec(rec, state)
+    Local.Shader.lensPass = false
+end
+
+Local.Shader.applyItem = Local.Shader.applyItem or Local.applyItem
+function Local.applyItem(item, spec, hide, noglass, glassOff, interiorOff)
+    if Local.Shader.lensPass and (item.glass or item.aperture) then
+        if item.reticle == nil then item.reticle = Local.hasWord(propGet(item.inst, "Name"), Local.Shader.RETICLE_WORDS) end
+        if item.aperture then
+            interiorOff = true
+        elseif not item.reticle then
+            glassOff = true
+        end
+    end
+    return Local.Shader.applyItem(item, spec, hide, noglass, glassOff, interiorOff)
 end
 
 Util.onUnload(Local.Shader.release)
@@ -15716,6 +17193,960 @@ function KillFx.settings()
     }
 end
 
+-- vfx2 themed kill and corpse effects. Paste after `function KillFx.settings()` (its `end`), before function KillFx.free.
+-- Needs vfx2/kit.lua (Tracers.Theme). Signature as every KillFx.fx entry: { start = function(ev, corpse, pos, opts) }.
+-- Instances come from the Tracers.Theme pool through a lease in ev.group, so KillFx.free/destroy/clear return them.
+
+KillFx.themed = {
+    { theme = "Storm", kill = "Storm strike", corpse = "Storm residue" },
+    { theme = "Void", kill = "Void implosion", corpse = "Void singularity" },
+    { theme = "Inferno", kill = "Inferno burst", corpse = "Inferno char" },
+    { theme = "Frost", kill = "Frost shatter", corpse = "Frost creep" },
+    { theme = "Divine", kill = "Divine pillar", corpse = "Divine ascension" },
+    { theme = "Spirit", kill = "Spirit pulse", corpse = "Spirit release" },
+    { theme = "Cyber", kill = "Cyber scan", corpse = "Cyber de-rez" },
+}
+for _, entry in ipairs(KillFx.themed) do
+    if not table.find(KillFx.names, entry.kill) then KillFx.names[#KillFx.names + 1] = entry.kill end
+    if not table.find(KillFx.corpseNames, entry.corpse) then KillFx.corpseNames[#KillFx.corpseNames + 1] = entry.corpse end
+end
+KillFx.movers["Divine ascension"] = true
+
+-- "Match kill theme": the themed corpse effects follow the themed kill effects that are picked; other corpse picks stay.
+do
+    local base = KillFx.settings
+    function KillFx.settings()
+        local opts = base()
+        if on("kill_fx2_match") then
+            for _, entry in ipairs(KillFx.themed) do opts.corpse[entry.corpse] = opts.list[entry.kill] or nil end
+        end
+        opts.linger = math.clamp(val("kill_fx2_linger") or 6, 0, 20)
+        return opts
+    end
+end
+
+function KillFx.theme(name)
+    return Tracers.Theme.resolve(name, on("kill_fx2_custom") == true, val("kill_fx2_color1"), val("kill_fx2_color2"), val("kill_fx2_int") or 1)
+end
+
+function KillFx.lease(ev)
+    return Tracers.Theme.lease(ev.group, ev.sizeScale)
+end
+
+-- Drives the lease every frame and ends once `length` has passed (or the step set bag.done) and its particles
+-- have died, so nothing is cut off.
+function KillFx.loop(ev, bag, length, step)
+    ev.ticks[#ev.ticks + 1] = function(t)
+        if not bag.alive then return true end
+        local dt = Tracers.Theme.drive(bag, os.clock())
+        step(t, dt)
+        return ((t >= length or bag.done) and os.clock() >= bag.quiet) or t >= length + 3
+    end
+end
+
+-- Pooled anchors that follow the six body parts of a corpse (and double as material shells).
+function KillFx.followBody(bag, body)
+    local list, seen = {}, {}
+    for _, item in ipairs(body.parts) do
+        local size = PART_SIZES[item.name]
+        if size and item.top and not seen[item.name] then
+            seen[item.name] = true
+            local anchor = Tracers.Theme.follow(bag, item.inst, size * 1.06)
+            list[#list + 1] = { item = item, anchor = anchor, size = size, name = item.name }
+            list[item.name] = list[#list]
+        end
+    end
+    list.Torso = list.Torso or list[1]
+    return list
+end
+
+function KillFx.flatRing(bag, holder, props)
+    props.Texture = props.Texture or Tracers.ring
+    props.EmissionDirection, props.SpreadAngle, props.LockedToPart = Enum.NormalId.Top, Vector2.new(0, 0), true
+    props.Orientation, props.Speed, props.Rotation = Enum.ParticleOrientation.VelocityPerpendicular, NumberRange.new(0.01, 0.01), NumberRange.new(0, 360)
+    return Tracers.Theme.emitter(bag, holder, props, 1)
+end
+
+-- Neon voxels that step on a grid; each bit: { part, from, v, t0, life }.
+function KillFx.bits(bag, count, colors, size)
+    local list = {}
+    for index = 1, count do
+        list[index] = { part = Tracers.Theme.take(bag, "Part", { Material = Enum.Material.Neon, Size = Vector3.new(size, size, size), Color = colors[index % #colors + 1] }), t0 = math.huge, life = 1 }
+    end
+    return list
+end
+
+function KillFx.bitStep(list, t, grid)
+    for _, bit in ipairs(list) do
+        local k = (t - bit.t0) / bit.life
+        if k < 0 or k > 1 or not bit.from then
+            if bit.shown ~= false then
+                bit.shown = false
+                bit.part.Transparency = 1
+            end
+        else
+            bit.shown = true
+            local at = bit.from + bit.v * (Util.ease.outCubic(k) * bit.life)
+            bit.part.CFrame = CFrame.new(math.floor(at.X / grid + 0.5) * grid, math.floor(at.Y / grid + 0.5) * grid, math.floor(at.Z / grid + 0.5) * grid)
+            bit.part.Transparency = (k > 0.6 and math.random() < 0.4) and 1 or 0.1 + 0.9 * k * k
+        end
+    end
+end
+
+function KillFx.alive(corpse)
+    return propGet(corpse, "Parent") ~= nil
+end
+
+-- STORM -----------------------------------------------------------------------------------------------
+
+KillFx.fx["Storm strike"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Storm")
+        local int = th.int * opts.int
+        local bag = KillFx.lease(ev)
+        local ground = KillFx.ground(pos)
+        local base = T.anchor(bag, ground + Vector3.new(0, 0.2, 0))
+        local sky = ground + Vector3.new(fxRand(-6, 6), fxRand(50, 65), fxRand(-6, 6))
+        local main = T.bolt(bag, { from = sky, to = ground, depth = 4, rough = 0.1, width = 0.45 * math.sqrt(int), color = th.c1, core = th.c2, taper = 0.3, every = 0.05 })
+        local forks, crawls = {}, {}
+        if main then
+            for index = 1, 3 do
+                local at = math.random(4, 12)
+                local heading = Vector3.new(fxRand(-1, 1), fxRand(-1, -0.2), fxRand(-1, 1)).Unit
+                forks[index] = T.bolt(bag, {
+                    from = function() return main.points[at].WorldPosition end, to = function() return main.points[at].WorldPosition + heading * fxRand(8, 14) end,
+                    depth = 2, rough = 0.3, width = 0.18 * math.sqrt(int), color = th.c1, core = th.c2, every = 0.05,
+                })
+            end
+        end
+        for index = 1, 3 do
+            crawls[index] = T.bolt(bag, {
+                from = ground, to = function() return ground + Vector3.new(fxRand(-5, 5), 0.1, fxRand(-5, 5)) end, depth = 2, rough = 0.4, width = 0.1, color = th.c1, core = th.c2, every = 0.07,
+            })
+        end
+        local ring = T.circle(bag, base, th.c1, 0.4, 1)
+        local glow = T.circle(bag, base, th.c2, 1.4, 1)
+        T.burst(bag, T.emitter(bag, base, {
+            Texture = Tracers.flare, Lifetime = NumberRange.new(0.3, 0.3), Size = Tracers.curve(0, 2, 0.15, 14 * math.sqrt(int), 1, 0), Transparency = Tracers.curve(0, 0, 1, 1),
+            Color = ColorSequence.new(WHITE, th.c1),
+        }), 1)
+        T.burst(bag, T.emitter(bag, base, {
+            Orientation = Enum.ParticleOrientation.VelocityParallel, SpreadAngle = Vector2.new(70, 70), Lifetime = NumberRange.new(0.3, 0.8), Speed = NumberRange.new(20, 45), Drag = 3,
+            Acceleration = Vector3.new(0, -50, 0), Size = Tracers.curve(0, 0.28, 1, 0), Color = ColorSequence.new(WHITE, th.c1),
+        }), 32 * int)
+        T.burst(bag, T.emitter(bag, base, {
+            Texture = SMOKE, LightEmission = 0.1, LightInfluence = 0.8, SpreadAngle = Vector2.new(85, 85), Lifetime = NumberRange.new(0.8, 1.3), Speed = NumberRange.new(8, 14), Drag = 4,
+            Size = Tracers.curve(0, 1.5, 1, 5), Transparency = Tracers.curve(0, 0.6, 1, 1), Color = ColorSequence.new(Util.lerpColor(th.c1, Color3.fromRGB(150, 150, 160), 0.7)),
+        }), 8 * int)
+        local light = T.light(bag, base, th.c1, 45)
+        KillFx.loop(ev, bag, 1.6, function(t)
+            local strike = t < 0.35
+            local fade = strike and (math.random() < 0.25 and 0.7 or 0) or math.clamp((t - 0.35) / 0.55, 0, 1)
+            T.fadeBolt(main, fade)
+            for _, fork in ipairs(forks) do T.fadeBolt(fork, math.min(1, fade + 0.15 + (strike and math.random() * 0.3 or 0))) end
+            local crawling = math.clamp((t - 0.9) / 0.4, 0, 1)
+            for _, crawl in ipairs(crawls) do T.fadeBolt(crawl, (math.random() < 0.35) and 1 or 0.2 + 0.8 * crawling) end
+            local k = math.clamp(t / 0.6, 0, 1)
+            local e = Util.ease.outCubic(k)
+            T.shape(ring, 1 + 11 * e, nil, nil, nil, 0.05 + 0.4 * (1 - k))
+            T.shape(glow, 1 + 9 * e, nil, nil, nil, 1.4 * (1 - k) + 0.05)
+            T.fadeRing(ring, 0.1 + 0.9 * k)
+            T.fadeRing(glow, 0.6 + 0.4 * k)
+            T.shine(light, 12 * int * (strike and (0.6 + 0.4 * math.random()) or math.max(0, 1 - (t - 0.35) / 0.4)))
+        end)
+    end,
+}
+
+KillFx.fx["Storm residue"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Storm")
+        local body = KillFx.body(ev, corpse)
+        if #body.parts == 0 then return end
+        local bag = KillFx.lease(ev)
+        local parts = KillFx.followBody(bag, body)
+        if #parts == 0 then return end
+        local int = th.int * opts.cint
+        local length = opts.cdur + opts.linger
+        ev.limit = math.max(ev.limit, length + 2)
+        local function anyPoint()
+            local entry = parts[math.random(#parts)]
+            return T.inside(entry.anchor, entry.size)
+        end
+        local arcs = {}
+        for index = 1, 3 do
+            arcs[index] = T.bolt(bag, { from = anyPoint, to = anyPoint, depth = 2, rough = 0.5, width = 0.07 * math.sqrt(int), color = th.c1, core = th.c2, every = 0.07 })
+            if arcs[index] then arcs[index].window = 0 end
+        end
+        local sparks = T.stream(bag, T.emitter(bag, parts.Torso.anchor, {
+            Orientation = Enum.ParticleOrientation.VelocityParallel, Lifetime = NumberRange.new(0.15, 0.35), Speed = NumberRange.new(6, 14), Drag = 3, Acceleration = Vector3.new(0, -30, 0),
+            Size = Tracers.curve(0, 0.1, 1, 0), Color = ColorSequence.new(WHITE, th.c1), ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface,
+        }))
+        for _, entry in ipairs(parts) do
+            entry.anchor.Material, entry.anchor.Color = Enum.Material.ForceField, th.c1
+        end
+        local light = T.light(bag, parts.Torso.anchor, th.c1, 14)
+        local list = KillFx.visible(body)
+        KillFx.drive(ev, corpse, body, opts.cdur, 0.3, function(_, progress)
+            local flick = progress < 0.55 and math.random() < 0.08
+            for _, item in ipairs(list) do item.fade = flick and 0.6 or math.clamp((progress - 0.55) / 0.45, 0, 1) end
+            KillFx.paint(body)
+        end)
+        local gone = false
+        KillFx.loop(ev, bag, length, function(t)
+            gone = gone or not KillFx.alive(corpse)
+            bag.done = gone
+            -- Full crackle while the body fades, then sparse residual arcs that die out over the afterglow.
+            local energy = gone and 0 or (t < opts.cdur and 1 or (1 - math.clamp((t - opts.cdur) / math.max(opts.linger, 0.1), 0, 1)) ^ 1.5 * 0.6)
+            for _, arc in ipairs(arcs) do
+                if t >= arc.window then
+                    local live = math.random() < energy
+                    arc.window = t + (live and fxRand(0.08, 0.3) or fxRand(0.15, 0.7) / math.max(energy, 0.2))
+                    arc.live = live
+                end
+                T.fadeBolt(arc, arc.live and (math.random() < 0.2 and 1 or 1 - 0.9 * energy) or 1)
+            end
+            sparks.rate = 22 * int * energy
+            local shell = t < opts.cdur and energy * (math.random() < 0.3 and 0.7 or 0.25) or 0
+            for _, entry in ipairs(parts) do entry.anchor.Transparency = 1 - shell * (1 - math.clamp((t / opts.cdur - 0.55) / 0.45, 0, 1)) end
+            T.shine(light, 3 * th.int * energy * math.random())
+        end)
+    end,
+}
+
+-- VOID ------------------------------------------------------------------------------------------------
+
+KillFx.fx["Void implosion"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Void")
+        local int = th.int * opts.int
+        local bag = KillFx.lease(ev)
+        local center = pos + Vector3.new(0, 1.2, 0)
+        local holder = T.anchor(bag, center, Vector3.new(9, 9, 9))
+        local core = T.take(bag, "Part", { Shape = Enum.PartType.Ball, Material = Enum.Material.Neon, Color = th.c2, Transparency = 0, Size = Vector3.new(0.2, 0.2, 0.2), CFrame = CFrame.new(center) })
+        local rings = { T.circle(bag, holder, th.c1, 0.25, 1), T.circle(bag, holder, th.hot, 0.12, 1) }
+        local tilts = { CFrame.new(), CFrame.Angles(math.rad(70), math.rad(fxRand(0, 180)), 0) }
+        local pull = T.stream(bag, T.emitter(bag, holder, {
+            Lifetime = NumberRange.new(0.3, 0.35), Speed = NumberRange.new(13, 15), Size = Tracers.curve(0, 0.3, 1, 0), Color = ColorSequence.new(th.c1, th.c2),
+            Shape = Enum.ParticleEmitterShape.Sphere, ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface, ShapeInOut = Enum.ParticleEmitterShapeInOut.Inward,
+        }), 70 * int)
+        local wave = KillFx.flatRing(bag, holder, {
+            Lifetime = NumberRange.new(0.55, 0.55), Size = Tracers.curve(0, 1, 0.4, 12 * math.sqrt(int), 1, 16 * math.sqrt(int)), Transparency = Tracers.curve(0, 0, 1, 1),
+            Color = ColorSequence.new(th.hot, th.c1),
+        })
+        local flash = T.emitter(bag, holder, {
+            Texture = Tracers.flare, Lifetime = NumberRange.new(0.25, 0.25), Size = Tracers.curve(0, 1, 0.2, 9 * math.sqrt(int), 1, 0), Color = ColorSequence.new(th.hot, th.c1),
+        })
+        local shards = T.emitter(bag, holder, {
+            Lifetime = NumberRange.new(0.4, 0.8), Speed = NumberRange.new(18, 34), Drag = 4, Size = Tracers.curve(0, 0.3, 1, 0), Color = ColorSequence.new(th.hot, th.c1),
+        })
+        local light = T.light(bag, holder, th.c1, 30)
+        local popped = false
+        KillFx.loop(ev, bag, 1.5, function(t)
+            local k = math.clamp(t / 0.75, 0, 1)
+            local radius = 9 * (1 - Util.ease.outQuint(k)) + 0.2
+            for index, ring in ipairs(rings) do
+                T.shape(ring, radius * (index == 1 and 1 or 0.8), nil, tilts[index], t * 3 * index, (index == 1 and 0.25 or 0.12) * (0.5 + 1.5 * k))
+                T.fadeRing(ring, t < 0.8 and 0.1 + 0.3 * (1 - math.min(t / 0.1, 1)) or 1)
+            end
+            local grow = t < 0.8 and math.min(t / 0.5, 1) * (1 + 0.1 * math.sin(t * 30)) or math.max(0, 1 - (t - 0.8) / 0.1)
+            local size = 0.05 + 2.2 * grow
+            core.Size = Vector3.new(size, size, size)
+            pull.rate = t < 0.75 and 70 * int or 0
+            if t >= 0.85 and not popped then
+                popped = true
+                T.burst(bag, wave, 1)
+                T.burst(bag, flash, 1)
+                T.burst(bag, shards, 26 * int)
+            end
+            T.shine(light, popped and 10 * int * math.max(0, 1 - (t - 0.85) / 0.4) or 2 * int * k)
+            if popped and t > 0.95 then core.Transparency = 1 end
+        end)
+    end,
+}
+
+KillFx.fx["Void singularity"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Void")
+        local body = KillFx.body(ev, corpse)
+        local list = KillFx.visible(body)
+        if #list == 0 then return end
+        local bag = KillFx.lease(ev)
+        local parts = KillFx.followBody(bag, body)
+        local int = th.int * opts.cint
+        local length = opts.cdur + opts.linger
+        ev.limit = math.max(ev.limit, length + 2)
+        local center = pos + Vector3.new(0, 2.4, 0)
+        local holder = T.anchor(bag, center, Vector3.new(4, 4, 4))
+        local core = T.take(bag, "Part", { Shape = Enum.PartType.Ball, Material = Enum.Material.Neon, Color = th.c2, Transparency = 0, Size = Vector3.new(0.1, 0.1, 0.1), CFrame = CFrame.new(center) })
+        local rim = T.circle(bag, holder, th.c1, 0.1, 1)
+        local tilt = CFrame.Angles(math.rad(fxRand(15, 35)), math.rad(fxRand(0, 180)), 0)
+        local pull = T.stream(bag, T.emitter(bag, holder, {
+            Lifetime = NumberRange.new(0.5, 0.6), Speed = NumberRange.new(3.5, 4), Size = Tracers.curve(0, 0.18, 1, 0), Color = ColorSequence.new(th.c1, th.c2),
+            Shape = Enum.ParticleEmitterShape.Sphere, ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface, ShapeInOut = Enum.ParticleEmitterShapeInOut.Inward,
+        }))
+        local keys = { ["Left Leg"] = 0, ["Right Leg"] = 0.08, ["Left Arm"] = 0.18, ["Right Arm"] = 0.26, Torso = 0.38, Head = 0.5 }
+        for _, entry in ipairs(parts) do
+            local toward = center - entry.item.cf.Position
+            entry.key = keys[entry.name] or 0.3
+            entry.anchor.Material, entry.anchor.Color = Enum.Material.ForceField, th.c1
+            entry.drift = T.stream(bag, T.emitter(bag, entry.anchor, {
+                Lifetime = NumberRange.new(0.8, 1.4), Speed = NumberRange.new(0.5, 1.5), Drag = 1.2, Acceleration = (toward.Magnitude > 0.1 and toward.Unit or Vector3.new(0, 1, 0)) * 9,
+                Size = Tracers.curve(0, 0.22, 1, 0), Transparency = Tracers.curve(0, 0.1, 1, 1), Color = ColorSequence.new(th.hot, th.c1),
+            }))
+        end
+        for _, item in ipairs(list) do
+            local entry = item.top and parts[item.name]
+            item.key = entry and entry.key or fxRand(0.2, 0.45)
+        end
+        local light = T.light(bag, holder, th.c1, 16)
+        KillFx.drive(ev, corpse, body, opts.cdur, 0.3, function(_, progress)
+            for _, item in ipairs(list) do item.fade = math.clamp((progress - item.key) / 0.35, 0, 1) end
+            KillFx.paint(body)
+        end)
+        local flash = T.emitter(bag, holder, {
+            Texture = Tracers.flare, Lifetime = NumberRange.new(0.3, 0.3), Size = Tracers.curve(0, 1, 0.2, 6 * math.sqrt(int), 1, 0), Color = ColorSequence.new(th.hot, th.c1),
+        })
+        local popped, gone = false, false
+        KillFx.loop(ev, bag, length, function(t)
+            gone = gone or not KillFx.alive(corpse)
+            bag.done = gone
+            local progress = t / opts.cdur
+            for _, entry in ipairs(parts) do
+                local k = math.clamp((progress - entry.key) / 0.35, 0, 1)
+                entry.drift.rate = (k > 0 and k < 1 and not gone) and 28 * int or 0
+                entry.anchor.Transparency = 1 - 0.55 * math.sin(math.pi * k)
+            end
+            -- Grows while it feeds, then idles small through the afterglow and pops at the end.
+            local tail = length - t
+            local feed = math.clamp(progress, 0, 1)
+            local idle = (gone or tail < 0.25) and math.max(0, tail / 0.25) or 1
+            local size = (0.3 + 0.9 * feed) * idle * (1 + 0.12 * math.sin(t * 9))
+            core.Size = Vector3.new(size, size, size)
+            T.shape(rim, size * 0.9 + 0.3, nil, tilt, t * 2.5, 0.06 + 0.06 * feed)
+            T.fadeRing(rim, idle > 0 and 0.2 or 1)
+            pull.rate = idle > 0 and (t < opts.cdur and 30 or 8) * int or 0
+            if (idle <= 0 or gone) and not popped then
+                popped = true
+                core.Transparency = 1
+                T.burst(bag, flash, 1)
+            end
+            T.shine(light, idle * 1.5 * th.int * (0.8 + 0.2 * math.sin(t * 9)))
+        end)
+    end,
+}
+
+-- INFERNO ---------------------------------------------------------------------------------------------
+
+KillFx.fx["Inferno burst"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Inferno")
+        local int = th.int * opts.int
+        local bag = KillFx.lease(ev)
+        local ground = KillFx.ground(pos)
+        local holder = T.anchor(bag, pos)
+        local base = T.anchor(bag, ground + Vector3.new(0, 0.2, 0))
+        local dark = Util.lerpColor(th.c1, BLACK, 0.7)
+        local flames = ColorSequence.new({ ColorSequenceKeypoint.new(0, th.c2), ColorSequenceKeypoint.new(0.45, th.c1), ColorSequenceKeypoint.new(1, dark) })
+        T.burst(bag, T.emitter(bag, holder, {
+            Texture = Tracers.fire, LightEmission = 0.9, Lifetime = NumberRange.new(0.5, 0.9), Speed = NumberRange.new(10, 18), Drag = 4, RotSpeed = NumberRange.new(-90, 90),
+            Size = Tracers.curve(0, 1.5, 0.4, 3.5, 1, 1), Transparency = Tracers.curve(0, 0.2, 1, 1), Color = flames,
+        }), 26 * int)
+        local column = T.stream(bag, T.emitter(bag, base, {
+            Texture = Tracers.fire, LightEmission = 0.9, SpreadAngle = Vector2.new(12, 12), Lifetime = NumberRange.new(0.5, 0.8), Speed = NumberRange.new(14, 22), Drag = 1,
+            Size = Tracers.curve(0, 2, 1, 0.5), Transparency = Tracers.curve(0, 0.3, 1, 1), Color = flames,
+        }), 60 * int)
+        T.burst(bag, T.emitter(bag, holder, {
+            Lifetime = NumberRange.new(1, 1.6), Speed = NumberRange.new(6, 16), Drag = 1.5, Acceleration = Vector3.new(0, 10, 0), Size = Tracers.curve(0, 0.16, 1, 0),
+            Color = ColorSequence.new(th.c2, th.c1),
+        }), 40 * int)
+        local smoke = T.emitter(bag, holder, {
+            Texture = SMOKE, LightEmission = 0, LightInfluence = 0.8, Lifetime = NumberRange.new(1.2, 1.8), Speed = NumberRange.new(3, 6), Acceleration = Vector3.new(0, 4, 0),
+            RotSpeed = NumberRange.new(-30, 30), Size = Tracers.curve(0, 2, 1, 6), Transparency = Tracers.curve(0, 0.5, 1, 1), Color = ColorSequence.new(Util.lerpColor(dark, Color3.fromRGB(60, 55, 50), 0.5)),
+        })
+        T.burst(bag, KillFx.flatRing(bag, base, {
+            Lifetime = NumberRange.new(0.6, 0.6), Size = Tracers.curve(0, 1, 0.4, 11, 1, 14), Transparency = Tracers.curve(0, 0.1, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+        }), 1)
+        local light = T.light(bag, holder, th.c1, 30)
+        local smoked = false
+        KillFx.loop(ev, bag, 1.8, function(t)
+            column.rate = t < 0.45 and 60 * int * (1 - t / 0.45) or 0
+            if t >= 0.25 and not smoked then
+                smoked = true
+                T.burst(bag, smoke, 8 * int)
+            end
+            T.shine(light, 10 * int * (0.75 + 0.25 * math.random()) * math.max(0, 1 - t / 1.2))
+        end)
+    end,
+}
+
+KillFx.fx["Inferno char"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Inferno")
+        local body = KillFx.body(ev, corpse)
+        local list = KillFx.visible(body)
+        if #list == 0 then return end
+        local skin = KillFx.skin(ev, corpse, list)
+        local bag = KillFx.lease(ev)
+        local parts = KillFx.followBody(bag, body)
+        local int = th.int * opts.cint
+        local length = opts.cdur + opts.linger
+        ev.limit = math.max(ev.limit, length + 2)
+        local low, high = math.huge, -math.huge
+        for _, item in ipairs(list) do
+            low, high = math.min(low, item.cf.Position.Y), math.max(high, item.cf.Position.Y)
+        end
+        local span = math.max(high - low, 0.01)
+        -- Top down: the head lifts away first.
+        for _, item in ipairs(list) do item.key = 0.35 + 0.4 * (1 - (item.cf.Position.Y - low) / span) + fxRand(0, 0.05) end
+        local charred = Color3.fromRGB(38, 20, 14)
+        for _, entry in ipairs(parts) do
+            entry.key = 0.35 + 0.4 * (1 - (entry.item.cf.Position.Y - low) / span)
+            entry.embers = T.stream(bag, T.emitter(bag, entry.anchor, {
+                Lifetime = NumberRange.new(0.8, 1.5), Speed = NumberRange.new(1, 3), Acceleration = Vector3.new(fxRand(-1, 1), 8, fxRand(-1, 1)), Drag = 0.8,
+                Size = Tracers.curve(0, 0.14, 1, 0), Color = ColorSequence.new(th.c2, th.c1),
+            }))
+            entry.lick = T.stream(bag, T.emitter(bag, entry.anchor, {
+                Texture = Tracers.fire, LightEmission = 0.9, Lifetime = NumberRange.new(0.3, 0.5), Speed = NumberRange.new(1, 2), Acceleration = Vector3.new(0, 6, 0),
+                Size = Tracers.curve(0, 0.6, 1, 0.1), Transparency = Tracers.curve(0, 0.45, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+            }))
+            entry.burst = T.emitter(bag, entry.anchor, {
+                Lifetime = NumberRange.new(1, 1.8), Speed = NumberRange.new(2, 5), Acceleration = Vector3.new(0, 9, 0), Drag = 1, Size = Tracers.curve(0, 0.2, 1, 0),
+                Color = ColorSequence.new(th.c2, th.c1),
+            })
+        end
+        local ground = KillFx.ground(pos)
+        local base = T.anchor(bag, ground + Vector3.new(0, 0.2, 0), Vector3.new(3, 0.2, 3))
+        local smoulder = T.stream(bag, T.emitter(bag, base, {
+            Lifetime = NumberRange.new(0.8, 1.4), Speed = NumberRange.new(0.5, 1.5), Acceleration = Vector3.new(0, 4, 0), Size = Tracers.curve(0, 0.12, 1, 0), Color = ColorSequence.new(th.c2, th.c1),
+        }))
+        local haze = T.stream(bag, T.emitter(bag, base, {
+            Texture = SMOKE, LightEmission = 0, LightInfluence = 0.8, Lifetime = NumberRange.new(1.5, 2.5), Speed = NumberRange.new(1, 2), Acceleration = Vector3.new(0, 1.5, 0),
+            Size = Tracers.curve(0, 1, 1, 3.5), Transparency = Tracers.curve(0, 0.75, 1, 1), Color = ColorSequence.new(Color3.fromRGB(70, 64, 60)),
+        }))
+        local light = T.light(bag, base, th.c1, 14)
+        KillFx.drive(ev, corpse, body, opts.cdur, 0.3, function(_, progress)
+            if skin then skin.paint(Enum.Material.CrackedLava, 0, function() return charred end, math.min(progress / 0.3, 1)) end
+            for _, item in ipairs(list) do item.fade = math.clamp((progress - item.key) / 0.25, 0, 1) end
+            KillFx.paint(body)
+            if progress >= 1 and skin then skin.finish() end
+        end)
+        local gone = false
+        KillFx.loop(ev, bag, length, function(t)
+            gone = gone or not KillFx.alive(corpse)
+            bag.done = gone
+            local progress = t / opts.cdur
+            for _, entry in ipairs(parts) do
+                local k = math.clamp((progress - entry.key) / 0.25, 0, 1)
+                if k > 0 and not entry.lifted then
+                    entry.lifted = true
+                    T.burst(bag, entry.burst, 18 * int)
+                end
+                local live = not gone and k < 1
+                entry.embers.rate = live and (4 + 16 * math.min(progress / 0.35, 1)) * int or 0
+                entry.lick.rate = (live and progress < entry.key) and 6 * int or 0
+            end
+            local after = t < opts.cdur and 1 or 1 - math.clamp((t - opts.cdur) / math.max(opts.linger, 0.1), 0, 1)
+            smoulder.rate = gone and 0 or 10 * int * after
+            haze.rate = gone and 0 or 2.5 * after
+            T.shine(light, 2.2 * th.int * after * (0.7 + 0.3 * math.random()))
+        end)
+    end,
+}
+
+-- FROST -----------------------------------------------------------------------------------------------
+
+KillFx.fx["Frost shatter"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Frost")
+        local int = th.int * opts.int
+        local bag = KillFx.lease(ev)
+        local ground = KillFx.ground(pos)
+        local holder = T.anchor(bag, pos)
+        local base = T.anchor(bag, ground + Vector3.new(0, 0.15, 0))
+        local spikes = {}
+        for index = 1, 7 do
+            local angle = index / 7 * math.pi * 2 + fxRand(-0.3, 0.3)
+            local root = ground + Vector3.new(math.cos(angle), 0, math.sin(angle)) * fxRand(1.5, 3)
+            spikes[index] = {
+                height = fxRand(2.5, 4.5) * math.sqrt(int), width = fxRand(0.35, 0.6), at = fxRand(0, 0.08),
+                frame = CFrame.new(root) * CFrame.Angles(0, -angle, 0) * CFrame.Angles(0, 0, -math.rad(fxRand(15, 35))),
+                part = T.take(bag, "Part", { Material = Enum.Material.Ice, Color = th.c1, Transparency = 0.15, Reflectance = 0.3, Size = Vector3.new(0.1, 0.1, 0.1), CFrame = CFrame.new(root) }),
+            }
+        end
+        local ring = T.circle(bag, base, th.c2, 0.25, 1)
+        T.burst(bag, T.emitter(bag, holder, {
+            Texture = Impacts.shard, LightEmission = 0.6, Lifetime = NumberRange.new(0.6, 1.2), Speed = NumberRange.new(14, 26), Acceleration = Vector3.new(0, -40, 0), Drag = 1,
+            RotSpeed = NumberRange.new(-400, 400), Size = Tracers.curve(0, 0.4, 1, 0.15), Color = ColorSequence.new(th.c2, th.c1),
+        }), 30 * int)
+        T.burst(bag, T.emitter(bag, holder, {
+            Texture = SMOKE, LightEmission = 0.3, Lifetime = NumberRange.new(0.8, 1.4), Speed = NumberRange.new(3, 7), Drag = 3, Size = Tracers.curve(0, 1.5, 1, 5),
+            Transparency = Tracers.curve(0, 0.55, 1, 1), Color = ColorSequence.new(th.c1, th.c2),
+        }), 10 * int)
+        T.burst(bag, T.emitter(bag, holder, {
+            Texture = Tracers.flare, Lifetime = NumberRange.new(0.25, 0.25), Size = Tracers.curve(0, 1, 0.2, 8 * math.sqrt(int), 1, 0), Color = ColorSequence.new(WHITE, th.c1),
+        }), 1)
+        T.burst(bag, KillFx.flatRing(bag, base, {
+            Lifetime = NumberRange.new(0.7, 0.7), Size = Tracers.curve(0, 1, 0.4, 10, 1, 12), Transparency = Tracers.curve(0, 0.1, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+        }), 1)
+        local light = T.light(bag, holder, th.c1, 24)
+        KillFx.loop(ev, bag, 1.6, function(t)
+            for _, spike in ipairs(spikes) do
+                local rise = Util.ease.outBack(math.clamp((t - spike.at) / 0.15, 0, 1))
+                local sink = Util.ease.inCubic(math.clamp((t - 0.9) / 0.5, 0, 1))
+                local h = math.max(0.05, spike.height * rise * (1 - 0.6 * sink))
+                spike.part.Size = Vector3.new(spike.width * (1 - 0.5 * sink), h, spike.width * (1 - 0.5 * sink))
+                spike.part.CFrame = spike.frame * CFrame.new(0, h / 2 - sink * 0.5, 0)
+                spike.part.Transparency = 0.15 + 0.85 * sink
+            end
+            local k = math.clamp(t / 0.5, 0, 1)
+            T.shape(ring, 0.5 + 6.5 * Util.ease.outCubic(k), nil, nil, nil, 0.25 * (1 - k) + 0.04)
+            T.fadeRing(ring, 0.2 + 0.8 * math.clamp((t - 0.3) / 0.8, 0, 1))
+            T.shine(light, 6 * int * math.max(0, 1 - t / 0.6))
+        end)
+    end,
+}
+
+KillFx.fx["Frost creep"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Frost")
+        local body = KillFx.body(ev, corpse)
+        local list = KillFx.visible(body)
+        if #list == 0 then return end
+        local skin = KillFx.skin(ev, corpse, list)
+        local bag = KillFx.lease(ev)
+        local parts = KillFx.followBody(bag, body)
+        local int = th.int * opts.cint
+        local length = opts.cdur + opts.linger
+        ev.limit = math.max(ev.limit, length + 2)
+        local low, high = math.huge, -math.huge
+        for _, item in ipairs(list) do
+            low, high = math.min(low, item.cf.Position.Y), math.max(high, item.cf.Position.Y)
+        end
+        local span = math.max(high - low, 0.01)
+        local byInst = {}
+        for _, item in ipairs(list) do
+            item.creep = 0.5 * (item.cf.Position.Y - low) / span
+            item.key = 0.75 + fxRand(0, 0.12)
+            byInst[item.inst] = item
+        end
+        for _, entry in ipairs(parts) do
+            entry.creep = 0.5 * (entry.item.cf.Position.Y - low) / span
+            entry.crack = 0.75 + fxRand(0, 0.12)
+            if byInst[entry.item.inst] then byInst[entry.item.inst].key = entry.crack end
+            entry.crystals = T.stream(bag, T.emitter(bag, entry.anchor, {
+                Texture = Impacts.shard, LightEmission = 0.5, Lifetime = NumberRange.new(0.8, 1.4), LockedToPart = true, RotSpeed = NumberRange.new(-15, 15),
+                Size = Tracers.curve(0, 0, 0.25, 0.32, 1, 0), Transparency = Tracers.curve(0, 0.2, 0.75, 0.35, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+                ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface,
+            }))
+            entry.shatter = T.emitter(bag, entry.anchor, {
+                Texture = Impacts.shard, LightEmission = 0.6, Lifetime = NumberRange.new(0.6, 1.1), Speed = NumberRange.new(5, 11), Acceleration = Vector3.new(0, -35, 0),
+                RotSpeed = NumberRange.new(-300, 300), Size = Tracers.curve(0, 0.3, 1, 0.1), Color = ColorSequence.new(th.c2, th.c1),
+            })
+        end
+        local ground = KillFx.ground(pos)
+        local base = T.anchor(bag, ground + Vector3.new(0, 0.1, 0), Vector3.new(4, 0.2, 4))
+        local frost = T.circle(bag, base, th.c2, 0.2, 1)
+        local mist = T.stream(bag, T.emitter(bag, base, {
+            Texture = SMOKE, LightEmission = 0.3, Lifetime = NumberRange.new(1.5, 2.5), Speed = NumberRange.new(0.3, 0.8), Acceleration = Vector3.new(0, 0.3, 0),
+            Size = Tracers.curve(0, 1.2, 1, 3.5), Transparency = Tracers.curve(0, 1, 0.3, 0.78, 1, 1), Color = ColorSequence.new(th.c1),
+        }))
+        local light = T.light(bag, base, th.c1, 12)
+        KillFx.drive(ev, corpse, body, opts.cdur, 0.3, function(_, progress)
+            if skin then
+                for _, entry in ipairs(skin.list) do
+                    local item = byInst[entry.inst]
+                    local k = math.clamp((progress / 0.6 - (item and item.creep or 0)) / 0.35, 0, 1)
+                    if k > 0 and entry.k ~= k then
+                        entry.k = k
+                        propSet(entry.inst, "Material", Enum.Material.Ice)
+                        propSet(entry.inst, "Reflectance", 0.3 * k)
+                        propSet(entry.inst, "Color", Util.lerpColor(entry.color, th.c1, k))
+                    end
+                end
+            end
+            for _, item in ipairs(list) do item.fade = math.clamp((progress - item.key) / 0.12, 0, 1) end
+            KillFx.paint(body)
+            if progress >= 1 and skin then skin.finish() end
+        end)
+        local gone = false
+        KillFx.loop(ev, bag, length, function(t)
+            gone = gone or not KillFx.alive(corpse)
+            bag.done = gone
+            local progress = t / opts.cdur
+            for _, entry in ipairs(parts) do
+                local creeping = math.clamp((progress / 0.6 - entry.creep) / 0.35, 0, 1)
+                entry.crystals.rate = (not gone and creeping > 0 and progress < entry.crack) and 10 * int or 0
+                if progress >= entry.crack and not entry.cracked then
+                    entry.cracked = true
+                    T.burst(bag, entry.shatter, 14 * int)
+                end
+            end
+            local after = t < opts.cdur and math.min(progress * 2, 1) or 1 - math.clamp((t - opts.cdur) / math.max(opts.linger, 0.1), 0, 1)
+            T.shape(frost, 2.2 + 0.6 * math.min(progress, 1), nil, nil, t * 0.2, 0.25)
+            T.fadeRing(frost, gone and 1 or 1 - 0.6 * after)
+            mist.rate = gone and 0 or 3 * int * after
+            T.shine(light, 1.4 * th.int * after)
+        end)
+    end,
+}
+
+-- DIVINE ----------------------------------------------------------------------------------------------
+
+KillFx.fx["Divine pillar"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Divine")
+        local int = th.int * opts.int
+        local bag = KillFx.lease(ev)
+        local ground = KillFx.ground(pos)
+        local base = T.anchor(bag, ground + Vector3.new(0, 0.15, 0))
+        local top = T.take(bag, "Attachment", {})
+        local front = T.take(bag, "Attachment", {})
+        top.WorldPosition, front.WorldPosition = ground + Vector3.new(0, 90, 0), ground + Vector3.new(0, 90, 0)
+        local width = 3 * math.sqrt(int)
+        local core = T.take(bag, "Beam", { Attachment0 = top, Attachment1 = front, Width0 = width * 0.35, Width1 = width * 0.35, Color = ColorSequence.new(WHITE), Brightness = 3 })
+        local halo = T.take(bag, "Beam", { Attachment0 = top, Attachment1 = front, Width0 = width * 1.8, Width1 = width * 1.8, Texture = Tracers.flare, Color = ColorSequence.new(th.c2, th.c1), Brightness = 2 })
+        local haze = T.take(bag, "Beam", { Attachment0 = top, Attachment1 = front, Width0 = width * 4, Width1 = width * 4, Texture = Tracers.flare, Color = ColorSequence.new(th.c1), Transparency = NumberSequence.new(0.85) })
+        local crowns = {}
+        for index, height in ipairs({ 2, 6, 11 }) do
+            crowns[index] = { ring = T.circle(bag, base, index == 1 and th.c2 or th.c1, 0.15, 1), height = height, radius = 1.6 + index * 0.9 }
+        end
+        local floor = T.circle(bag, base, th.c2, 0.4, 1)
+        local motes = T.stream(bag, T.emitter(bag, base, {
+            EmissionDirection = Enum.NormalId.Top, SpreadAngle = Vector2.new(15, 15), Lifetime = NumberRange.new(0.9, 1.6), Speed = NumberRange.new(6, 14), Drag = 0.5,
+            Size = Tracers.curve(0, 0.25, 1, 0), Color = ColorSequence.new(WHITE, th.c1),
+        }))
+        local flash = T.emitter(bag, base, {
+            Texture = Tracers.flare, Lifetime = NumberRange.new(0.35, 0.35), Size = Tracers.curve(0, 2, 0.2, 12 * math.sqrt(int), 1, 0), Color = ColorSequence.new(WHITE, th.c1),
+        })
+        local light = T.light(bag, base, th.c1, 32)
+        local struck, length = false, 1.8
+        KillFx.loop(ev, bag, length, function(t)
+            -- The column comes down from the sky, then thins and drains upward.
+            local drop = Util.ease.outExpo(math.clamp(t / 0.18, 0, 1))
+            front.WorldPosition = ground + Vector3.new(0, 90 * (1 - drop), 0)
+            if drop >= 0.99 and not struck then
+                struck = true
+                T.burst(bag, flash, 1)
+            end
+            local k = math.clamp(t / 1.6, 0, 1)
+            local thin = 1 - 0.85 * Util.ease.inCubic(k)
+            core.Width0, core.Width1 = width * 0.35 * thin, width * 0.35 * thin
+            halo.Width0, halo.Width1 = width * 1.8 * thin, width * 1.8 * thin
+            haze.Width0, haze.Width1 = width * 4 * (0.6 + 0.4 * thin), width * 4 * (0.6 + 0.4 * thin)
+            local f = Util.ease.inOutSine(k)
+            core.Transparency = Tracers.curve(0, math.min(1, f + 0.3), 0.6, f, 1, f)
+            halo.Transparency = Tracers.curve(0, math.min(1, 0.6 + 0.6 * f), 1, 0.35 + 0.65 * f)
+            for index, crown in ipairs(crowns) do
+                local c = math.clamp((t - 0.15 - index * 0.08) / 1.2, 0, 1)
+                T.shape(crown.ring, crown.radius * (0.4 + 0.6 * Util.ease.outCubic(c)), Vector3.new(0, crown.height + 3 * c, 0), nil, t * (index % 2 == 0 and -1 or 1), 0.15)
+                T.fadeRing(crown.ring, c <= 0 and 1 or 0.15 + 0.85 * c)
+            end
+            local g = math.clamp((t - 0.18) / 0.7, 0, 1)
+            T.shape(floor, 0.5 + 6 * Util.ease.outCubic(g), nil, nil, nil, 0.4 * (1 - g) + 0.05)
+            T.fadeRing(floor, struck and 0.1 + 0.9 * g or 1)
+            motes.rate = (struck and k < 0.7) and 24 * int or 0
+            T.shine(light, (struck and 8 or 3) * int * (1 - f))
+        end)
+    end,
+}
+
+KillFx.fx["Divine ascension"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Divine")
+        local body = KillFx.body(ev, corpse)
+        if #body.parts == 0 then return end
+        local bag = KillFx.lease(ev)
+        local int = th.int * opts.cint
+        local length = opts.cdur + opts.linger
+        ev.limit = math.max(ev.limit, length + 2)
+        local center = T.anchor(bag, pos, Vector3.new(2, 3, 1))
+        local target = T.take(bag, "Attachment", {}, center)
+        local rays = {}
+        for index = 1, 5 do
+            local sky = T.take(bag, "Attachment", {})
+            local angle = index / 5 * math.pi * 2
+            sky.WorldPosition = pos + Vector3.new(math.cos(angle) * 9, 45, math.sin(angle) * 9)
+            rays[index] = { sky = sky, phase = fxRand(0, 6), beam = T.take(bag, "Beam", {
+                Attachment0 = sky, Attachment1 = target, Width0 = 5, Width1 = 1.2, Texture = Tracers.flare, Color = ColorSequence.new(th.c2, th.c1), Transparency = NumberSequence.new(1),
+            }) }
+        end
+        local crown = T.circle(bag, center, th.c1, 0.12, 1)
+        local motes = T.stream(bag, T.emitter(bag, center, {
+            Lifetime = NumberRange.new(1.2, 2), Speed = NumberRange.new(0.3, 1), Acceleration = Vector3.new(0, -1.2, 0), Drag = 0.5, RotSpeed = NumberRange.new(-60, 60),
+            Size = Tracers.curve(0, 0.18, 0.5, 0.22, 1, 0), Color = ColorSequence.new(th.c2, th.c1),
+        }))
+        local ground = KillFx.ground(pos)
+        local base = T.anchor(bag, ground)
+        local up = T.take(bag, "Attachment", {}, base)
+        local sky = T.take(bag, "Attachment", {})
+        sky.WorldPosition = ground + Vector3.new(0, 70, 0)
+        local column = T.take(bag, "Beam", { Attachment0 = up, Attachment1 = sky, Width0 = 3, Width1 = 3, Texture = Tracers.flare, Color = ColorSequence.new(th.c1), Transparency = NumberSequence.new(1) })
+        local flash = T.emitter(bag, center, {
+            Texture = Tracers.flare, Lifetime = NumberRange.new(0.4, 0.4), Size = Tracers.curve(0, 1, 0.25, 7, 1, 0), Color = ColorSequence.new(WHITE, th.c1),
+        })
+        local light = T.light(bag, center, th.c1, 16)
+        local list = KillFx.visible(body)
+        local lifted = pos
+        KillFx.drive(ev, corpse, body, opts.cdur, 0.3, function(t, progress)
+            lifted = pos + Vector3.new(0, opts.height * progress ^ 1.4, 0)
+            KillFx.rigid(body, pos, lifted, CFrame.Angles(0, t * 0.8, 0))
+            for _, item in ipairs(list) do item.fade = math.clamp((progress - 0.6) / 0.4, 0, 1) end
+            KillFx.paint(body)
+        end)
+        local flashed, gone = false, false
+        KillFx.loop(ev, bag, length, function(t)
+            gone = gone or not KillFx.alive(corpse)
+            bag.done = gone
+            local progress = math.clamp(t / opts.cdur, 0, 1)
+            center.CFrame = CFrame.new(lifted)
+            local rise = math.min(t / 0.4, 1) * (1 - math.clamp((progress - 0.85) / 0.15, 0, 1))
+            for _, ray in ipairs(rays) do
+                local breathe = 0.5 + 0.5 * math.sin(t * 2 + ray.phase)
+                ray.beam.Transparency = NumberSequence.new(1 - 0.35 * rise * (0.6 + 0.4 * breathe), 1 - 0.55 * rise)
+            end
+            T.shape(crown, 0.9, Vector3.new(0, 2.6, 0), nil, t * 1.5, 0.1 + 0.05 * math.sin(t * 4))
+            T.fadeRing(crown, 1 - 0.85 * rise)
+            motes.rate = gone and 0 or (t < opts.cdur and 14 or 4) * int * (t < opts.cdur and 1 or 1 - math.clamp((t - opts.cdur) / math.max(opts.linger, 0.1), 0, 1))
+            if progress >= 0.95 and not flashed then
+                flashed = true
+                T.burst(bag, flash, 1)
+            end
+            -- Afterglow: a faint column where the body rose.
+            local glow = gone and 0 or (t < opts.cdur and progress or 1 - math.clamp((t - opts.cdur) / math.max(opts.linger, 0.1), 0, 1))
+            column.Transparency = NumberSequence.new(1 - 0.3 * glow, 1)
+            T.shine(light, 2.5 * th.int * math.max(rise, 0.3 * glow))
+        end)
+    end,
+}
+
+-- SPIRIT ----------------------------------------------------------------------------------------------
+
+KillFx.fx["Spirit pulse"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Spirit")
+        local int = th.int * opts.int
+        local bag = KillFx.lease(ev)
+        local holder = T.anchor(bag, pos + Vector3.new(0, 0.5, 0))
+        local pulse = T.emitter(bag, holder, {
+            Texture = Tracers.ring, Lifetime = NumberRange.new(0.6, 0.6), Rotation = NumberRange.new(0, 0), Size = Tracers.curve(0, 1, 1, 14 * math.sqrt(int)),
+            Transparency = Tracers.curve(0, 0.3, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+        }, 1)
+        local rings = { T.circle(bag, holder, th.c1, 0.3, 1), T.circle(bag, holder, th.c2, 0.15, 1) }
+        T.burst(bag, T.emitter(bag, holder, {
+            Texture = SMOKE, LightEmission = 1, Lifetime = NumberRange.new(1, 1.4), Speed = NumberRange.new(6, 10), Drag = 3, Acceleration = Vector3.new(0, 3, 0),
+            RotSpeed = NumberRange.new(-40, 40), Size = Tracers.curve(0, 0.8, 1, 2.4), Transparency = Tracers.curve(0, 0.5, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+        }), 16 * int)
+        T.burst(bag, T.emitter(bag, holder, {
+            Lifetime = NumberRange.new(1, 1.6), Speed = NumberRange.new(2, 5), Drag = 1, Acceleration = Vector3.new(0, 4, 0), Size = Tracers.curve(0, 0.2, 1, 0),
+            Color = ColorSequence.new(WHITE, th.c1),
+        }), 20 * int)
+        local light = T.light(bag, holder, th.c1, 24)
+        local beats = { 0, 0.16, 0.32 }
+        local fired = 0
+        KillFx.loop(ev, bag, 1.5, function(t)
+            while fired < #beats and t >= beats[fired + 1] do
+                fired = fired + 1
+                T.burst(bag, pulse, 1)
+            end
+            for index, ring in ipairs(rings) do
+                local k = math.clamp((t - (index - 1) * 0.16) / 0.8, 0, 1)
+                T.shape(ring, 0.5 + 8 * Util.ease.outQuint(k), Vector3.new(0, 0.6 + 0.8 * k, 0), nil, nil, 0.3 * (1 - k) + 0.04)
+                T.fadeRing(ring, k <= 0 and 1 or 0.1 + 0.9 * k)
+            end
+            local beat = math.exp(-t * 9) + 0.7 * math.exp(-math.max(t - 0.32, 0) * 9) * (t >= 0.32 and 1 or 0)
+            T.shine(light, 5 * int * beat)
+        end)
+    end,
+}
+
+KillFx.fx["Spirit release"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Spirit")
+        local body = KillFx.body(ev, corpse)
+        if #body.parts == 0 then return end
+        local bag = KillFx.lease(ev)
+        local int = th.int * opts.cint
+        local length = opts.cdur + opts.linger
+        ev.limit = math.max(ev.limit, length + 2)
+        local souls, seen = {}, {}
+        for _, item in ipairs(body.parts) do
+            local size = PART_SIZES[item.name]
+            if size and item.top and not seen[item.name] then
+                seen[item.name] = true
+                souls[#souls + 1] = { name = item.name, size = size, cf = item.cf, part = T.take(bag, "Part", {
+                    Material = Enum.Material.ForceField, Color = th.c1, Transparency = 1, Size = size, CFrame = item.cf,
+                }) }
+                souls[item.name] = souls[#souls]
+            end
+        end
+        if #souls == 0 then return end
+        local chest = (souls.Torso or souls[1]).part
+        local top = T.take(bag, "Attachment", { CFrame = CFrame.new(0, 0.9, 0) }, chest)
+        local bottom = T.take(bag, "Attachment", { CFrame = CFrame.new(0, -0.9, 0) }, chest)
+        local trail = T.take(bag, "Trail", {
+            Attachment0 = top, Attachment1 = bottom, Lifetime = 0.6, Color = ColorSequence.new(th.c2, th.c1), Transparency = NumberSequence.new(0.5, 1), WidthScale = NumberSequence.new(1, 0.2),
+        }, chest)
+        local wisps = T.stream(bag, T.emitter(bag, chest, {
+            Texture = SMOKE, LightEmission = 1, Lifetime = NumberRange.new(0.8, 1.4), Speed = NumberRange.new(0.3, 1), EmissionDirection = Enum.NormalId.Bottom,
+            RotSpeed = NumberRange.new(-30, 30), Size = Tracers.curve(0, 0.8, 1, 2), Transparency = Tracers.curve(0, 0.6, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+        }))
+        local residue = T.stream(bag, T.emitter(bag, T.anchor(bag, pos, Vector3.new(2, 1, 2)), {
+            Texture = SMOKE, LightEmission = 1, Lifetime = NumberRange.new(1.4, 2.2), Speed = NumberRange.new(0.5, 1), Acceleration = Vector3.new(0, 1.5, 0),
+            Size = Tracers.curve(0, 0.5, 1, 1.6), Transparency = Tracers.curve(0, 1, 0.3, 0.8, 1, 1), Color = ColorSequence.new(th.c2, th.c1),
+        }))
+        local light = T.light(bag, chest, th.c1, 14)
+        local list = KillFx.visible(body)
+        KillFx.drive(ev, corpse, body, opts.cdur, 0.3, function(_, progress)
+            for _, item in ipairs(list) do item.fade = 0.45 * math.min(progress / 0.3, 1) end
+            KillFx.paint(body)
+        end)
+        local rise = math.max(5, opts.height * 0.8)
+        local gone = false
+        KillFx.loop(ev, bag, length, function(t)
+            gone = gone or not KillFx.alive(corpse)
+            bag.done = gone
+            local progress = math.clamp(t / opts.cdur, 0, 1)
+            local stand = Util.ease.inOutSine(math.min(progress * 2.5, 1))
+            local lift = Vector3.new(0.5 * math.sin(t * 2.6), rise * Util.ease.inOutSine(progress), 0.3 * math.cos(t * 2.1))
+            for _, soul in ipairs(souls) do
+                local spot = soul.cf.Position
+                -- Straightens out of the ragdoll pose while it rises and stretches.
+                local upright = CFrame.new(spot.X, pos.Y + (spot.Y - pos.Y) * (1 - stand) + (spot.Y - pos.Y + 1.5) * stand * 0.6, spot.Z)
+                soul.part.CFrame = CFrame.new(lift) * upright * CFrame.new(-spot) * soul.cf
+                soul.part.Size = soul.size * (1 + 0.3 * progress)
+                soul.part.Transparency = gone and 1 or 0.25 + 0.75 * progress ^ 1.6
+            end
+            wisps.rate = (not gone and progress < 0.85) and 12 * int or 0
+            trail.Enabled = not gone and progress < 0.95
+            local after = t < opts.cdur and 1 or 1 - math.clamp((t - opts.cdur) / math.max(opts.linger, 0.1), 0, 1)
+            residue.rate = gone and 0 or 2 * int * after
+            T.shine(light, 2 * th.int * (1 - progress) + 0.4 * after)
+        end)
+    end,
+}
+
+-- CYBER -----------------------------------------------------------------------------------------------
+
+KillFx.fx["Cyber scan"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Cyber")
+        local int = th.int * opts.int
+        local bag = KillFx.lease(ev)
+        local ground = KillFx.ground(pos)
+        local base = T.anchor(bag, ground + Vector3.new(0, 0.05, 0))
+        local scan = T.circle(bag, base, th.c2, 0.08, 1)
+        local echo = T.circle(bag, base, th.c1, 0.05, 1)
+        local cage = {}
+        for index = 1, 8 do
+            local angle = index / 8 * math.pi * 2
+            local low = T.take(bag, "Attachment", { CFrame = CFrame.new(math.cos(angle) * 2.2, 0, math.sin(angle) * 2.2) }, base)
+            local high = T.take(bag, "Attachment", { CFrame = CFrame.new(math.cos(angle) * 2.2, 7, math.sin(angle) * 2.2) }, base)
+            cage[index] = T.take(bag, "Beam", { Attachment0 = low, Attachment1 = high, Width0 = 0.04, Width1 = 0.04, Color = ColorSequence.new(th.c1, th.c2), Transparency = NumberSequence.new(1), Brightness = 2 })
+        end
+        local bits = KillFx.bits(bag, math.clamp(math.floor(16 * int + 0.5), 4, 24), { th.c1, th.c2 }, 0.22)
+        for _, bit in ipairs(bits) do
+            local direction = T.perp(Vector3.new(0, 1, 0)) + Vector3.new(0, fxRand(-0.2, 0.8), 0)
+            bit.from, bit.v, bit.t0, bit.life = pos + Vector3.new(fxRand(-0.6, 0.6), fxRand(-1.5, 1.5), fxRand(-0.6, 0.6)), direction.Unit * fxRand(6, 12), fxRand(0, 0.15), fxRand(0.5, 0.9)
+        end
+        T.burst(bag, T.emitter(bag, base, {
+            Texture = Tracers.flare, Lifetime = NumberRange.new(0.15, 0.15), Size = Tracers.curve(0, 1, 0.3, 7, 1, 0), Color = ColorSequence.new(WHITE, th.c2),
+        }), 1)
+        local light = T.light(bag, base, th.c1, 22)
+        local step = -1
+        KillFx.loop(ev, bag, 1.2, function(t)
+            local y = t < 0.35 and 7 * Util.ease.outCubic(t / 0.35) or 7 * (1 - Util.ease.inOutSine(math.clamp((t - 0.35) / 0.35, 0, 1)))
+            local fade = math.clamp((t - 0.7) / 0.35, 0, 1)
+            T.shape(scan, 2.2, Vector3.new(0, y, 0), nil, nil, 0.08)
+            T.shape(echo, 2.35, Vector3.new(0, math.max(0, y - 0.6), 0), nil, nil, 0.05)
+            T.fadeRing(scan, 0.05 + 0.95 * fade)
+            T.fadeRing(echo, 0.4 + 0.6 * fade)
+            local frame = math.floor(t / 0.04)
+            if frame ~= step then
+                step = frame
+                for _, beam in ipairs(cage) do
+                    beam.Transparency = NumberSequence.new((math.random() < 0.2 or t < 0.05) and 1 or 0.35 + 0.65 * fade)
+                end
+            end
+            KillFx.bitStep(bits, t, 0.25)
+            T.shine(light, 5 * int * (1 - fade) * (math.random() < 0.15 and 0.3 or 1))
+        end)
+    end,
+}
+
+KillFx.fx["Cyber de-rez"] = {
+    start = function(ev, corpse, pos, opts)
+        local T, th = Tracers.Theme, KillFx.theme("Cyber")
+        local body = KillFx.body(ev, corpse)
+        local list = KillFx.visible(body)
+        if #list == 0 then return end
+        local bag = KillFx.lease(ev)
+        local parts = KillFx.followBody(bag, body)
+        local int = th.int * opts.cint
+        local length = opts.cdur + opts.linger
+        ev.limit = math.max(ev.limit, length + 2)
+        for _, entry in ipairs(parts) do
+            entry.key = fxRand(0.25, 0.7)
+            entry.anchor.Material, entry.anchor.Color = Enum.Material.ForceField, th.c1
+        end
+        local keyOf = {}
+        for _, entry in ipairs(parts) do keyOf[entry.item.inst] = entry.key end
+        for _, item in ipairs(list) do item.key = keyOf[item.inst] or fxRand(0.25, 0.7) end
+        local bits = KillFx.bits(bag, math.clamp(math.floor(20 * int + 0.5), 6, 24), { th.c1, th.c2 }, 0.18)
+        local spare = 1
+        local ground = KillFx.ground(pos)
+        local base = T.anchor(bag, ground + Vector3.new(0, 0.05, 0))
+        local scan = T.circle(bag, base, th.c2, 0.06, 1)
+        local grid = T.circle(bag, base, th.c1, 0.04, 1)
+        T.shape(grid, 2.4)
+        local light = T.light(bag, base, th.c1, 12)
+        KillFx.drive(ev, corpse, body, opts.cdur, 0.3, function(_, progress)
+            -- Stepped fade so parts drop out in digital increments.
+            for _, item in ipairs(list) do item.fade = math.floor(math.clamp((progress - item.key) / 0.25, 0, 1) * 4) / 4 end
+            KillFx.paint(body)
+        end)
+        local gone, step = false, -1
+        KillFx.loop(ev, bag, length, function(t)
+            gone = gone or not KillFx.alive(corpse)
+            bag.done = gone
+            local progress = t / opts.cdur
+            local frame = math.floor(t / 0.05)
+            local tick = frame ~= step
+            step = frame
+            for _, entry in ipairs(parts) do
+                local k = math.clamp((progress - entry.key) / 0.25, 0, 1)
+                if tick then entry.anchor.Transparency = (gone or k >= 1) and 1 or (math.random() < 0.25 and 1 or 0.45 + 0.4 * k) end
+                if k > 0 and not entry.derez then
+                    entry.derez = true
+                    local at = propGet(entry.anchor, "Position") or pos
+                    for _ = 1, 3 do
+                        local bit = bits[spare]
+                        if bit then
+                            spare = spare + 1
+                            bit.from, bit.v, bit.t0, bit.life = at, Vector3.new(fxRand(-1, 1), fxRand(1.5, 3), fxRand(-1, 1)), t, fxRand(0.8, 1.4)
+                        end
+                    end
+                end
+            end
+            -- Afterglow: recycle spent bits as slow pixels drifting up off the ground.
+            local after = t < opts.cdur and 1 or 1 - math.clamp((t - opts.cdur) / math.max(opts.linger, 0.1), 0, 1)
+            if tick and t > opts.cdur and not gone and math.random() < 0.25 * after then
+                for _, bit in ipairs(bits) do
+                    if t - bit.t0 > bit.life then
+                        bit.from, bit.v, bit.t0, bit.life = ground + Vector3.new(fxRand(-1.5, 1.5), 0.2, fxRand(-1.5, 1.5)), Vector3.new(0, fxRand(0.8, 1.5), 0), t, fxRand(1.2, 2)
+                        break
+                    end
+                end
+            end
+            KillFx.bitStep(bits, t, 0.18)
+            local sweep = (t * 0.7) % 1
+            T.shape(scan, 1.6, Vector3.new(0, 6 * sweep, 0), nil, nil, 0.06)
+            T.fadeRing(scan, (gone or t > opts.cdur) and 1 or 0.2 + 0.8 * sweep)
+            T.fadeRing(grid, gone and 1 or 1 - 0.5 * after)
+            T.shine(light, 1.5 * th.int * after * (math.random() < 0.15 and 0.3 or 1))
+        end)
+    end,
+}
+
 function KillFx.free(group)
     for index = #group, 1, -1 do
         local object = group[index]
@@ -16400,17 +18831,32 @@ do
                 local function layer(label, cat, tooltip, style, a, b)
                     local base = "local_" .. cat .. "_sh"
                     local popup = Shade:Toggle({ Name = label, Flag = base, Tooltip = tooltip }):Settings(label, 240)
-                    popup:Dropdown({ Name = "Style", Flag = base .. "_style", Items = Local.Shader.STYLES, Default = style })
+                    popup:Dropdown({ Name = "Style", Flag = base .. "_style", Items = Local.Shader.STYLES, Default = style, Tooltip = "Overlay styles keep the real look and add moving light on top; the others repaint it" })
                     pickColor(popup, "Colour", base .. "_a", a)
                     pickColor(popup, "Colour 2", base .. "_b", b)
                     popup:Slider({ Name = "Speed", Flag = base .. "_speed", Min = 0, Max = 5, Default = 1, Decimals = 0.05 })
-                    popup:Slider({ Name = "Shading", Flag = base .. "_shade", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01, Tooltip = "Fake lighting from the silhouette's edges; Bevel always uses full shading" })
+                    popup:Depends({ { base .. "_style", Local.Shader.PAINTS } }, function(box)
+                        box:Slider({ Name = "Shading", Flag = base .. "_shade", Min = 0, Max = 1, Default = 0.6, Decimals = 0.01, Tooltip = "Fake lighting from the silhouette's edges; Bevel always uses full shading" })
+                    end)
+                    popup:Depends({ { base .. "_style", Local.Shader.OVERLAYS } }, function(box)
+                        box:Slider({ Name = "Intensity", Flag = base .. "_int", Min = 0, Max = 2, Default = 1, Decimals = 0.05 })
+                        box:Slider({ Name = "Width / scale", Flag = base .. "_scale", Min = 0.25, Max = 4, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Size of the band, sparkles, lines or pattern" })
+                        box:Slider({ Name = "Angle", Flag = base .. "_angle", Min = -90, Max = 90, Default = 35, Decimals = 1, Suffix = " deg", Tooltip = "Direction of Light sweep, Scanlines, Aurora, Caustics and Holo foil" })
+                        box:Dropdown({ Name = "Blend", Flag = base .. "_blend", Items = Local.Shader.BLENDS, Default = "Screen", Tooltip = "Add is strongest and can clip to white, Screen brightens without clipping, Soft light is subtle and keeps contrast" })
+                        box:Slider({ Name = "Rim glow", Flag = base .. "_rim", Min = 0, Max = 1, Default = 0, Decimals = 0.05, Tooltip = "Extra light on the silhouette's edge in Colour 2" })
+                    end)
                     popup:Slider({ Name = "Glow", Flag = base .. "_glow", Min = 0, Max = 24, Default = 8, Decimals = 1, Suffix = " px", Tooltip = "Halo outside the silhouette in Colour; 0 turns it off" })
-                    if cat == "gun" then popup:Toggle({ Name = "Hide while aiming", Flag = "local_gun_sh_aim", Default = true, Tooltip = "The mask would also cover the scope lens" }) end
+                    if cat == "gun" then
+                        popup:Toggle({ Name = "Clear sight glass", Flag = "local_gun_sh_lens", Default = true, Tooltip = "Makes lenses and the scope interior shadow fully clear while the gun shader is on, so the mask leaves the sight picture alone; reticles stay" })
+                        popup:Toggle({ Name = "Hide while aiming", Flag = "local_gun_sh_aim", Tooltip = "Turns the gun layer off when aiming. Without it, a sight part the lens check misses (unusual names, solid reticle meshes) is painted over" })
+                        popup:Slider({ Name = "Aim fade", Flag = "local_gun_sh_aimfade", Min = 0, Max = 1, Default = 0, Decimals = 0.05, Tooltip = "Fades the gun shader toward the real gun as you aim; 1 shows the plain gun fully aimed" })
+                    end
                 end
                 layer("Gun shader", "gun", "Screen-space shader on the weapon in your hands (Potassium only)", "Hologram", Color3.fromRGB(120, 255, 170), Color3.fromRGB(40, 140, 255))
                 layer("Arm shader", "arm", "Screen-space shader on your first-person arms, gloves and sleeves (Potassium only)", "Energy", Color3.fromRGB(255, 120, 160), Color3.fromRGB(255, 220, 120))
-                Shade:Slider({ Name = "Key tolerance", Flag = "local_sh_tol", Min = 0.02, Max = 0.4, Default = 0.08, Decimals = 0.01, Tooltip = "Raise it if colour correction or bloom leaves bare magenta or green pixels on the viewmodel; lower it if other things on screen get painted" })
+                Shade:Slider({ Name = "Key tolerance", Flag = "local_sh_tol", Min = 0.02, Max = 0.4, Default = 0.08, Decimals = 0.01, Tooltip = "Raise it if colour correction or bloom leaves bare magenta or cyan pixels on the viewmodel; lower it if other things on screen get painted" })
+                Shade:Slider({ Name = "Overlay key", Flag = "local_sh_okey", Min = 0.6, Max = 0.9, Default = 0.75, Decimals = 0.01, Tooltip = "Tint strength overlay styles use to find the model. Higher means fewer false matches on pink or cyan scenery but coarser colour (banding); lower is the reverse" })
+                Shade:Toggle({ Name = "Linear tint maths", Flag = "local_sh_linear", Tooltip = "Turn on if overlay styles leave the gun with a strong pink or teal cast, or miss parts of it" })
                 Shade:Toggle({ Name = "Classic fallback", Flag = "local_sh_fallback", Default = true, Tooltip = "Without shader support, an enabled shader layer uses ForceField chams in its first colour instead" })
             end
 
@@ -16901,6 +19347,12 @@ do
             HfMore:Slider({ Name = "Lifetime", Flag = "hit_fx_time", Min = 0.3, Max = 2.5, Default = 1, Decimals = 0.05, Suffix = "x" })
             HfMore:Dropdown({ Name = "Position", Flag = "hit_fx_at", Items = { "Hit point", "Body centre" }, Default = "Hit point" })
             HfMore:Slider({ Name = "Max at once", Flag = "hit_fx_max", Min = 1, Max = 16, Default = 12, Decimals = 1, Tooltip = "The oldest effect is removed first" })
+            HfMore:Slider({ Name = "Theme intensity", Flag = "hit_fx2_int", Min = 0.2, Max = 2, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Storm aura to Cyber glitch: particle rate and light strength" })
+            HfMore:Toggle({ Name = "Custom theme colours", Flag = "hit_fx2_custom", Tooltip = "Off uses each theme's own palette" })
+            HfMore:Depends({ { "hit_fx2_custom", true } }, function(box)
+                pickColor(box, "Theme colour 1", "hit_fx2_color1", Color3.fromRGB(110, 180, 255))
+                pickColor(box, "Theme colour 2", "hit_fx2_color2", Color3.fromRGB(230, 242, 255))
+            end)
         elseif sub == "Kills" then
             local Kill = Page:Section({ Name = "Kill Effects", Column = 1 })
             local Fx = Kill:Toggle({ Name = "Enabled", Flag = "kill_fx", Tooltip = "Plays local effects on the corpse of players you kill (from the game's death event). Visual only, nothing is sent to the server" }):Settings("Kill effects", 260)
@@ -16910,11 +19362,19 @@ do
             Fx:Slider({ Name = "Intensity", Flag = "kill_fx_int", Min = 0.3, Max = 3, Default = 1, Decimals = 0.1 })
             Fx:Slider({ Name = "Duration", Flag = "kill_fx_dur", Min = 0.5, Max = 6, Default = 2.5, Decimals = 0.1, Suffix = " s", Tooltip = "Length of Dissolve, Pillar, Tombstone, Crystallize and Holo-scan" })
             Fx:Slider({ Name = "Screen flash only near", Flag = "kill_fx_flash_dist", Min = 20, Max = 500, Default = 150, Decimals = 1, Suffix = " studs" })
+            Fx:Slider({ Name = "Theme intensity", Flag = "kill_fx2_int", Min = 0.2, Max = 2, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Themed kill and corpse effects (Storm to Cyber)" })
+            Fx:Toggle({ Name = "Custom theme colours", Flag = "kill_fx2_custom", Tooltip = "Off uses each theme's own palette" })
+            Fx:Depends({ { "kill_fx2_custom", true } }, function(box)
+                pickColor(box, "Theme colour 1", "kill_fx2_color1", Color3.fromRGB(110, 180, 255))
+                pickColor(box, "Theme colour 2", "kill_fx2_color2", Color3.fromRGB(230, 242, 255))
+            end)
             Fx:Toggle({ Name = "Play sound", Flag = "kill_fx_sound" })
             Fx:Depends({ { "kill_fx_sound", true } }, function(box)
                 box:Input({ Name = "Sound id", Flag = "kill_fx_sound_id", Placeholder = "rbxassetid or number" })
             end)
-            Kill:Dropdown({ Name = "Corpse effects", Flag = "kill_fx_corpse", Items = KillFx.corpseNames, Multi = true, Tooltip = "Act on the body itself, locally. Only one movement effect (everything except Disintegrate, Ghost, Freeze, Confetti and Vaporize) runs per corpse: the first one in this list" })
+            Kill:Dropdown({ Name = "Corpse effects", Flag = "kill_fx_corpse", Items = KillFx.corpseNames, Multi = true, Tooltip = "Act on the body itself, locally. Only one movement effect runs per corpse: the first one in this list. These do not move the body and always run: Disintegrate, Ghost, Freeze, Confetti, Vaporize, Storm residue, Void singularity, Inferno char, Frost creep, Spirit release and Cyber de-rez" })
+            Kill:Toggle({ Name = "Match kill theme", Flag = "kill_fx2_match", Tooltip = "Each themed kill effect also plays its corpse effect (Storm strike with Storm residue, and so on); themed corpse picks without their kill effect are skipped" })
+            Kill:Slider({ Name = "Theme afterglow", Flag = "kill_fx2_linger", Min = 0, Max = 20, Default = 6, Decimals = 0.5, Suffix = " s", Tooltip = "How long themed corpse effects keep residual arcs, embers, frost or pixels after the corpse effect time; ends early when the game removes the body" })
             Kill:Slider({ Name = "Corpse effect time", Flag = "kill_fx_corpse_dur", Min = 1, Max = 8, Default = 3, Decimals = 0.1, Suffix = " s" })
             Kill:Slider({ Name = "Corpse particles", Flag = "kill_fx_corpse_int", Min = 0.3, Max = 3, Default = 1, Decimals = 0.1 })
             Kill:Slider({ Name = "Float height", Flag = "kill_fx_corpse_height", Min = 2, Max = 30, Default = 10, Decimals = 1, Suffix = " studs", Tooltip = "How high Zero-G float, Ascend, Ghost, Ragdoll launch, Balloon and Puppet carry the body" })
@@ -16981,7 +19441,7 @@ do
             Trace:Toggle({ Name = "Team bullets", Flag = "trace_team_on" }):Colorpicker({ Name = "Tracer", Flag = "trace_team_color", Default = Color3.fromRGB(90, 220, 130) })
             local traceItems = { "Obelus", "Lightning", "DNA", "Beam", "Bolt", "Trail", "Zigzag", "Heartrate", "Chain", "Glitch", "Swirl" }
             for _, name in ipairs(Tracers.particleNames) do traceItems[#traceItems + 1] = name end
-            Trace:Dropdown({ Name = "Texture", Flag = "trace_texture", Items = traceItems, Default = "Lightning", Tooltip = "Comet to Void are particle tracers that follow the bullet's real path" })
+            Trace:Dropdown({ Name = "Texture", Flag = "trace_texture", Items = traceItems, Default = "Lightning", Tooltip = "Comet and everything after it are particle tracers that follow the bullet's real path" })
             Trace:Slider({ Name = "Lifetime", Flag = "trace_time", Min = 0.5, Max = 10, Default = 4, Decimals = 0.1, Suffix = " s" })
             Trace:Slider({ Name = "Width", Flag = "trace_width", Min = 0.2, Max = 3, Default = 1, Decimals = 0.1, Suffix = "x" })
             Trace:Toggle({ Name = "Hide game beam", Flag = "trace_hide_beam", Default = true, Tooltip = "Turns off the game's own tracer beam on bullets that get a custom tracer" })
@@ -17005,6 +19465,9 @@ do
                 box:Slider({ Name = "Particle size", Flag = "trace_fx_size", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Particle tracers only; Tracer width sets their core beam" })
                 box:Slider({ Name = "Particle density", Flag = "trace_fx_density", Min = 0.25, Max = 3, Default = 1, Decimals = 0.05, Suffix = "x", Tooltip = "Particle tracers only" })
                 box:Toggle({ Name = "Particle impact burst", Flag = "trace_fx_impact", Default = true, Tooltip = "Particle tracers burst where the bullet hits" })
+            end)
+            Style:Depends({ { "trace_texture", Tracers.Theme.themedTracers } }, function(box)
+                box:Toggle({ Name = "Theme tracer colours", Flag = "trace_fx2_theme", Default = true, Tooltip = "Storm arc to Cyber glitch use their theme palette; off uses the tracer colour or gradient" })
             end)
 
             local Imp = Page:Section({ Name = "Bullet Impacts", Column = 2 })
